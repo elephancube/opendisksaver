@@ -349,6 +349,116 @@ fn walk_cancelled_and_bad_root() {
     );
 }
 
+/// Sink that cancels the scan when the first batch arrives and counts batches.
+struct CancelOnFirstBatch<'a> {
+    cancel: &'a CancelToken,
+    batches: std::sync::atomic::AtomicUsize,
+}
+
+impl ods_core::scan::ScanSink for CancelOnFirstBatch<'_> {
+    fn root(&self, _: &[u8], _: ods_core::scan::RawEntry) -> Result<(), ScanError> {
+        Ok(())
+    }
+    fn batch(&self, _: ods_core::scan::DirBatch) -> Result<(), ScanError> {
+        self.batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.cancel();
+        Ok(())
+    }
+}
+
+/// Cancellation is noticed inside a directory, not only between directories: after the first
+/// (full) batch of a large directory nothing else is reported.
+#[test]
+fn walk_cancel_within_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    for i in 0..(super::FLUSH_ENTRIES + 500) {
+        std::fs::write(r.join(format!("f{i}")), b"").unwrap();
+    }
+    std::fs::create_dir(r.join("sub")).unwrap();
+    let cancel = CancelToken::new();
+    let sink = CancelOnFirstBatch {
+        cancel: &cancel,
+        batches: 0.into(),
+    };
+    let scanner = WalkScanner::new(volume_of(r)).threads(1);
+    let res = ods_core::scan::Scanner::scan(
+        &scanner,
+        &ScanRoot::new(r),
+        &sink,
+        &ScanProgress::new(),
+        &cancel,
+    );
+    assert!(matches!(res, Err(ScanError::Cancelled)), "{res:?}");
+    assert_eq!(sink.batches.into_inner(), 1);
+}
+
+/// A junction used as the scan root is reported, not enumerated.
+#[test]
+fn walk_junction_root_not_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    std::fs::create_dir(r.join("target")).unwrap();
+    std::fs::write(r.join("target/t.bin"), [0u8; 10]).unwrap();
+    assert!(run("cmd", &["/c", "mklink", "/J", "j", "target"], r));
+    let t = scan(&r.join("j"));
+    assert_eq!(t.table.len(), 1, "{:#?}", lines(&t));
+    assert!(t.table.flags(t.root).contains(NodeFlags::NOT_FOLLOWED));
+    assert_eq!(t.outcome.not_followed_links, 1);
+}
+
+/// If the root's reparse tag cannot be read at all, it is treated as an unknown reparse point
+/// (never followed), unless it is `RECALL_ON_OPEN` (unexpanded).
+#[test]
+fn walk_root_with_unknown_reparse_tag_not_followed() {
+    use ods_core::attrs::{FileAttrs, ReparseTag};
+    use ods_core::scan::{OutcomeTally, RawEntry, TempDirRefAlloc};
+
+    struct Nop;
+    impl ods_core::scan::ScanSink for Nop {
+        fn root(&self, _: &[u8], _: RawEntry) -> Result<(), ScanError> {
+            Ok(())
+        }
+        fn batch(&self, _: ods_core::scan::DirBatch) -> Result<(), ScanError> {
+            Ok(())
+        }
+    }
+    let (progress, cancel) = (ScanProgress::new(), CancelToken::new());
+    let ctx = super::Ctx {
+        sink: &Nop,
+        progress: &progress,
+        cancel: &cancel,
+        tally: OutcomeTally::new(),
+        alloc: TempDirRefAlloc::new(),
+        method: 0.into(),
+        cluster: 0,
+        with_fs_id: false,
+        stop: false.into(),
+        fatal: std::sync::Mutex::new(None),
+    };
+    let entry = |attrs: FileAttrs, tag: u32| RawEntry {
+        attrs: FileAttrs::DIRECTORY | attrs,
+        reparse_tag: ReparseTag(tag),
+        ..RawEntry::dir()
+    };
+
+    let mut e = entry(FileAttrs::REPARSE_POINT, 0);
+    assert!(!super::root_decision(&ctx, &mut e));
+    assert_eq!(e.flags, NodeFlags::NOT_FOLLOWED);
+    assert_eq!(ctx.tally.outcome().unknown_reparse, 1);
+
+    let mut e = entry(FileAttrs::REPARSE_POINT | FileAttrs::RECALL_ON_OPEN, 0);
+    assert!(!super::root_decision(&ctx, &mut e));
+    assert_eq!(e.flags, NodeFlags::UNEXPANDED);
+
+    let mut e = entry(FileAttrs::NONE, 0);
+    assert!(super::root_decision(&ctx, &mut e));
+    let mut e = entry(FileAttrs::REPARSE_POINT, 0xA000_0003);
+    assert!(!super::root_decision(&ctx, &mut e));
+    assert_eq!(ctx.tally.outcome().not_followed_links, 1);
+}
+
 #[test]
 fn walk_single_thread_matches_parallel() {
     let tmp = tempfile::tempdir().unwrap();

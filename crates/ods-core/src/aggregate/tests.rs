@@ -52,8 +52,9 @@ fn is_link_extra(t: &AggregatedTree, id: NodeId) -> bool {
 }
 
 #[test]
-fn hardlink_owner_smallest_parent() {
-    // Ids: root 0, b 1, a 2, b/x 3, a/z 4, a/y 5. Owner = smallest parent id = b.
+fn hardlink_owner_smallest_parent_path() {
+    // Ids: root 0, b 1, a 2, b/x 3, a/z 4, a/y 5. Owner = smallest (parent path, name) = a/y,
+    // although `b` has the smaller id (ids depend on arrival order).
     let t = agg(
         true,
         dir(
@@ -67,32 +68,104 @@ fn hardlink_owner_smallest_parent() {
     assert!(t.hardlinks_merged());
     let (x, y, z) = (find(&t, "b/x"), find(&t, "a/y"), find(&t, "a/z"));
     assert!(find(&t, "b") < find(&t, "a"));
-    assert!(!is_link_extra(&t, x));
-    assert!(is_link_extra(&t, y) && is_link_extra(&t, z));
-    assert!(t.table().flags(x).contains(NodeFlags::HAS_EXTRA_NAMES));
-    assert_eq!(t.link_owner(y), Some(x));
-    assert_eq!(t.link_owner(z), Some(x));
-    assert_eq!(t.link_owner(x), None);
-    assert_eq!(t.table().names_of(x).count(), 3);
+    assert!(!is_link_extra(&t, y));
+    assert!(is_link_extra(&t, x) && is_link_extra(&t, z));
+    assert!(t.table().flags(y).contains(NodeFlags::HAS_EXTRA_NAMES));
+    assert_eq!(t.link_owner(x), Some(y));
+    assert_eq!(t.link_owner(z), Some(y));
+    assert_eq!(t.link_owner(y), None);
+    assert_eq!(t.table().names_of(y).count(), 3);
 
     let s = root_stats(&t);
     assert_eq!(
         (s.logical, s.allocated, s.file_count, s.dir_count),
         (100, 100, 1, 2)
     );
-    assert_eq!(t.size(find(&t, "b"), SizeMode::Allocated), 100);
-    assert_eq!(t.size(find(&t, "a"), SizeMode::Allocated), 0);
-    assert_eq!(t.stats(find(&t, "a")).unwrap().file_count, 0);
+    assert_eq!(t.size(find(&t, "a"), SizeMode::Allocated), 100);
+    assert_eq!(t.size(find(&t, "b"), SizeMode::Allocated), 0);
+    assert_eq!(t.stats(find(&t, "b")).unwrap().file_count, 0);
+    assert_eq!(t.stats(find(&t, "a")).unwrap().file_count, 1);
     for mode in [SizeMode::Logical, SizeMode::Allocated] {
-        assert_eq!(t.size(y, mode), 0);
+        assert_eq!(t.size(x, mode), 0);
         assert_eq!(t.size(z, mode), 0);
-        assert_eq!(t.size(x, mode), 100);
+        assert_eq!(t.size(y, mode), 100);
     }
     // Link-extra rows stay visible.
     assert_eq!(
         names(&t, t.children(find(&t, "a"), SizeMode::Logical)),
         ["y", "z"]
     );
+    assert_eq!(
+        names(&t, t.children(find(&t, "b"), SizeMode::Logical)),
+        ["x"]
+    );
+}
+
+#[test]
+fn hardlink_owner_compares_full_parent_path() {
+    // Same immediate parent name "p" under different grandparents: the grandparent decides.
+    // Also a shorter path ("q/...") vs a longer one ("q/r/...") with a common prefix.
+    let t = agg(
+        true,
+        dir(
+            "",
+            [
+                dir("z", [dir("p", [hardlink("f", 3, 5)])]),
+                dir("m", [dir("p", [hardlink("f", 3, 5)])]),
+                dir("q", [dir("r", [hardlink("a", 4, 5)]), hardlink("z", 4, 5)]),
+            ],
+        ),
+    );
+    let owner = find(&t, "m/p/f");
+    assert!(!is_link_extra(&t, owner));
+    assert_eq!(t.link_owner(find(&t, "z/p/f")), Some(owner));
+    let owner = find(&t, "q/z");
+    assert!(!is_link_extra(&t, owner));
+    assert_eq!(t.link_owner(find(&t, "q/r/a")), Some(owner));
+}
+
+#[test]
+fn hardlink_owner_charged_with_max_sizes() {
+    // Directory entries of other names can carry stale sizes; the entity is as large as the
+    // largest one, per mode independently.
+    let t = agg(
+        true,
+        dir(
+            "",
+            [
+                hardlink("a", 9, 10).allocated(8192),
+                hardlink("b", 9, 300).allocated(4096),
+            ],
+        ),
+    );
+    let (a, b) = (find(&t, "a"), find(&t, "b"));
+    assert!(is_link_extra(&t, b));
+    assert_eq!(t.size(a, SizeMode::Logical), 300);
+    assert_eq!(t.size(a, SizeMode::Allocated), 8192);
+    let s = root_stats(&t);
+    assert_eq!((s.logical, s.allocated, s.file_count), (300, 8192, 1));
+}
+
+#[test]
+fn invalid_fs_ids_are_not_merged() {
+    let t = agg(
+        true,
+        dir(
+            "",
+            [
+                hardlink("a", 0, 10),
+                hardlink("b", 0, 10),
+                hardlink("c", u128::MAX, 10),
+                hardlink("d", u128::MAX, 10),
+            ],
+        ),
+    );
+    assert!(t.hardlinks_merged());
+    for n in ["a", "b", "c", "d"] {
+        assert!(!is_link_extra(&t, find(&t, n)), "{n}");
+    }
+    let s = root_stats(&t);
+    assert_eq!((s.logical, s.file_count), (40, 4));
 }
 
 #[test]
@@ -378,7 +451,7 @@ impl Spec {
                 Kind::Plain(l, a) => file(name, l).allocated(a),
                 Kind::Link(id) => {
                     let (l, a) = link_sizes(id);
-                    hardlink(name, u128::from(id), l).allocated(a)
+                    hardlink(name, u128::from(id) + 1, l).allocated(a)
                 }
                 Kind::Online(l) => online_only(name, l),
                 Kind::Unexpanded => unexpanded(name),
@@ -417,6 +490,29 @@ impl Spec {
     }
 }
 
+/// Name bytes from below the root down to `id`.
+fn path_parts(t: &AggregatedTree, id: NodeId) -> Vec<Vec<u8>> {
+    let tab = t.table();
+    let mut parts = Vec::new();
+    let mut cur = id;
+    while tab.parent(cur).is_some() {
+        parts.push(tab.name_bytes(cur).to_vec());
+        cur = tab.parent(cur);
+    }
+    parts.reverse();
+    parts
+}
+
+/// Path of the owner of every merged hardlink group, by fs_id.
+fn owner_paths(t: &AggregatedTree) -> BTreeMap<FsId, Vec<Vec<u8>>> {
+    let tab = t.table();
+    (0..t.len())
+        .map(|i| NodeId(i as u32))
+        .filter(|&id| tab.flags(id).contains(NodeFlags::HAS_EXTRA_NAMES))
+        .map(|id| (tab.fs_id(id).unwrap(), path_parts(t, id)))
+        .collect()
+}
+
 fn check_invariants(t: &AggregatedTree) {
     let tab = t.table();
     let n = t.len();
@@ -447,7 +543,7 @@ fn check_invariants(t: &AggregatedTree) {
     }
     assert_eq!(total_children, n - 1);
 
-    // Ownership: exactly one owner per fs_id group, the smallest (parent, name).
+    // Ownership: exactly one owner per fs_id group, the smallest (parent path, name).
     let mut groups: BTreeMap<FsId, Vec<NodeId>> = BTreeMap::new();
     for i in 0..n {
         let id = NodeId(i as u32);
@@ -468,7 +564,7 @@ fn check_invariants(t: &AggregatedTree) {
         assert_eq!(owners.len(), 1);
         let expect = *g
             .iter()
-            .min_by_key(|&&id| (tab.parent(id), tab.name_bytes(id)))
+            .min_by_key(|&&id| (path_parts(t, tab.parent(id)), tab.name_bytes(id)))
             .unwrap();
         assert_eq!(owners[0], expect);
         assert_eq!(tab.names_of(expect).count(), g.len());
@@ -494,6 +590,10 @@ proptest! {
             .threads(threads);
         let t = scan(&scanner);
         prop_assert_eq!(t.hardlinks_merged(), stable);
+        // The owner does not depend on arrival order (node ids).
+        let other = if reverse { EmitOrder::DepthFirst } else { EmitOrder::Reverse };
+        let t2 = scan(&MockScanner::new(mock_volume(stable), spec.build(0)).order(other).threads(threads));
+        prop_assert_eq!(owner_paths(&t), owner_paths(&t2));
         let s = root_stats(&t);
         let (l, a, files, dirs) = spec.expected(stable);
         prop_assert_eq!((s.logical, s.allocated, s.file_count, s.dir_count), (l, a, files, dirs));

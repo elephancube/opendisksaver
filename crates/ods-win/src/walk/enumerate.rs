@@ -15,13 +15,19 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FileAttributeTagInfo,
     FileBasicInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
     FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx,
-    OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceW,
+    GetFileInformationByHandleEx, GetVolumePathNameW, OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
+use super::path;
+
 /// `FILE_ATTRIBUTE_REPARSE_POINT`.
 const ATTR_REPARSE_POINT: u32 = 0x400;
+/// `FILE_ATTRIBUTE_OFFLINE`.
+const ATTR_OFFLINE: u32 = 0x1000;
+/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`.
+const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 /// Win32 `ERROR_FILE_NOT_FOUND` (`FindFirstFileExW` on an empty root without `.`/`..`).
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 /// Win32 `ERROR_INVALID_DATA`: the returned buffer is malformed.
@@ -139,12 +145,13 @@ pub(super) struct DirEntry {
     pub reparse_tag: u32,
     /// End of file.
     pub logical: u64,
-    /// Allocation size (equal to `logical` with the `FindFirstFileExW` fallback, which cannot
-    /// report it).
+    /// Allocation size (estimated with the `FindFirstFileExW` fallback, which cannot report
+    /// it; see [`estimate_allocated`]).
     pub allocated: u64,
     /// Timestamps.
     pub times: Times,
-    /// File ID (128-bit, or 64-bit zero-extended), `None` with `FindFirstFileExW`.
+    /// File ID (128-bit, or 64-bit zero-extended), `None` with `FindFirstFileExW` or when the
+    /// file system reports an invalid id (0 / all ones).
     pub file_id: Option<u128>,
 }
 
@@ -186,12 +193,15 @@ pub(super) type Visit<'a> = dyn FnMut(&[u16], &DirEntry) -> bool + 'a;
 /// calling `visit` for each entry except `.` and `..` until it returns `false`.
 ///
 /// `handle` may be a handle already opened with [`open_dir`]. `method` is the scan-wide
-/// method; it is downgraded when the volume rejects an information class. Returns the Win32
-/// error code on failure (possibly after some entries were visited).
+/// method; it is downgraded when the volume rejects an information class. `cluster` is the
+/// volume's bytes per cluster (0 if unknown), used only to estimate allocation sizes with the
+/// `FindFirstFileExW` fallback. Returns the Win32 error code on failure (possibly after some
+/// entries were visited).
 pub(super) fn enumerate(
     path_nul: &[u16],
     handle: Option<Handle>,
     method: &AtomicU8,
+    cluster: u64,
     visit: &mut Visit<'_>,
 ) -> Result<(), u32> {
     let mut m = Method::load(method);
@@ -216,7 +226,7 @@ pub(super) fn enumerate(
             }
         }
     }
-    find_enumerate(path_nul, visit)
+    find_enumerate(path_nul, cluster, visit)
 }
 
 enum HandleEnumError {
@@ -300,6 +310,16 @@ fn handle_enumerate(
     }
 }
 
+/// A 64-bit file id, or `None` for 0 and `FILE_INVALID_FILE_ID` (all ones).
+fn valid_id64(id: u64) -> Option<u128> {
+    (id != 0 && id != u64::MAX).then_some(u128::from(id))
+}
+
+/// A 128-bit file id, or `None` for 0 and the all-ones invalid id.
+fn valid_id128(id: u128) -> Option<u128> {
+    (id != 0 && id != u128::MAX).then_some(id)
+}
+
 fn reparse_of(attrs: u32, tag: u32) -> u32 {
     if attrs & ATTR_REPARSE_POINT != 0 {
         tag
@@ -341,7 +361,7 @@ unsafe fn parse_extd(
             modified: info.LastWriteTime,
             accessed: info.LastAccessTime,
         },
-        file_id: Some(u128::from_le_bytes(info.FileId.Identifier)),
+        file_id: valid_id128(u128::from_le_bytes(info.FileId.Identifier)),
     };
     Some((entry, info.NextEntryOffset))
 }
@@ -379,7 +399,7 @@ unsafe fn parse_both(
             modified: info.LastWriteTime,
             accessed: info.LastAccessTime,
         },
-        file_id: Some(u128::from(info.FileId as u64)),
+        file_id: valid_id64(info.FileId as u64),
     };
     Some((entry, info.NextEntryOffset))
 }
@@ -398,13 +418,30 @@ fn filetime(ft: windows::Win32::Foundation::FILETIME) -> i64 {
     ((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)) as i64
 }
 
-fn find_entry(d: &WIN32_FIND_DATAW) -> DirEntry {
+/// Allocation size estimate for the `FindFirstFileExW` fallback, which does not report it:
+/// 0 for content that is not local (`RECALL_ON_DATA_ACCESS` / `OFFLINE`), otherwise `logical`
+/// rounded up to the cluster size (`cluster == 0`: unknown, `logical` as is). Compressed,
+/// sparse and MFT-resident files are over-estimated.
+pub(super) fn estimate_allocated(attrs: u32, logical: u64, cluster: u64) -> u64 {
+    if attrs & (ATTR_RECALL_ON_DATA_ACCESS | ATTR_OFFLINE) != 0 {
+        return 0;
+    }
+    if cluster == 0 {
+        return logical;
+    }
+    logical
+        .div_ceil(cluster)
+        .checked_mul(cluster)
+        .unwrap_or(logical)
+}
+
+fn find_entry(d: &WIN32_FIND_DATAW, cluster: u64) -> DirEntry {
     let size = (u64::from(d.nFileSizeHigh) << 32) | u64::from(d.nFileSizeLow);
     DirEntry {
         attrs: d.dwFileAttributes,
         reparse_tag: reparse_of(d.dwFileAttributes, d.dwReserved0),
         logical: size,
-        allocated: size,
+        allocated: estimate_allocated(d.dwFileAttributes, size, cluster),
         times: Times {
             created: filetime(d.ftCreationTime),
             modified: filetime(d.ftLastWriteTime),
@@ -415,7 +452,7 @@ fn find_entry(d: &WIN32_FIND_DATAW) -> DirEntry {
 }
 
 /// Enumerates with `FindFirstFileExW(path\*, FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
-fn find_enumerate(path_nul: &[u16], visit: &mut Visit<'_>) -> Result<(), u32> {
+fn find_enumerate(path_nul: &[u16], cluster: u64, visit: &mut Visit<'_>) -> Result<(), u32> {
     #[cfg(test)]
     record_open(path_nul);
     let path = path_nul.strip_suffix(&[0]).unwrap_or(path_nul);
@@ -455,7 +492,7 @@ fn find_enumerate(path_nul: &[u16], visit: &mut Visit<'_>) -> Result<(), u32> {
             .position(|&c| c == 0)
             .unwrap_or(data.cFileName.len());
         let name = &data.cFileName[..end];
-        if !is_dot(name) && !visit(name, &find_entry(&data)) {
+        if !is_dot(name) && !visit(name, &find_entry(&data, cluster)) {
             return Ok(());
         }
         // SAFETY: `h` is a valid find handle; `data` is writable.
@@ -468,9 +505,116 @@ fn find_enumerate(path_nul: &[u16], visit: &mut Visit<'_>) -> Result<(), u32> {
     }
 }
 
+/// Reparse tag of the entry at `path` itself (no wildcard), read from the directory listing of
+/// its parent with `FindFirstFileExW` (`dwReserved0`). Opens nothing at `path`, so a link is
+/// not followed and a cloud folder is not recalled. `None` if the lookup fails or the entry is
+/// not a reparse point.
+pub(super) fn find_self_reparse_tag(path: &[u16]) -> Option<u32> {
+    let mut p: Vec<u16> = path.strip_suffix(&[0]).unwrap_or(path).to_vec();
+    while p.len() > 1 && p.last() == Some(&u16::from(b'\\')) {
+        p.pop();
+    }
+    p.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `p` is NUL-terminated and outlives the call; `data` is a writable
+    // `WIN32_FIND_DATAW` as required by `FindExInfoBasic`.
+    let h = unsafe {
+        FindFirstFileExW(
+            PCWSTR(p.as_ptr()),
+            FindExInfoBasic,
+            ptr::from_mut(&mut data).cast(),
+            FindExSearchNameMatch,
+            None,
+            Default::default(),
+        )
+    }
+    .ok()?;
+    drop(FindHandle(h));
+    let tag = reparse_of(data.dwFileAttributes, data.dwReserved0);
+    (tag != 0).then_some(tag)
+}
+
+/// Bytes per cluster of the volume containing `path` (`\\?\` path, with or without NUL), or 0
+/// if unknown.
+pub(super) fn cluster_size(path: &[u16]) -> u64 {
+    let p = path::with_nul(path.strip_suffix(&[0]).unwrap_or(path));
+    let mut root = [0u16; 1024];
+    // SAFETY: `p` is NUL-terminated and outlives the call; `root` is writable and its length is
+    // passed implicitly.
+    if unsafe { GetVolumePathNameW(PCWSTR(p.as_ptr()), &mut root) }.is_err() {
+        return 0;
+    }
+    let (mut sectors, mut bytes) = (0u32, 0u32);
+    // SAFETY: `root` is NUL-terminated (written by the call above); the out pointers are valid
+    // `u32`s, the unused ones are null.
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut sectors),
+            Some(&mut bytes),
+            None,
+            None,
+        )
+    };
+    if ok.is_err() {
+        return 0;
+    }
+    u64::from(sectors) * u64::from(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_invalid_file_ids_are_none() {
+        assert_eq!(valid_id64(0), None);
+        assert_eq!(valid_id64(u64::MAX), None);
+        assert_eq!(valid_id64(42), Some(42));
+        assert_eq!(valid_id128(0), None);
+        assert_eq!(valid_id128(u128::MAX), None);
+        assert_eq!(
+            valid_id128(u128::from(u64::MAX)),
+            Some(u128::from(u64::MAX))
+        );
+    }
+
+    #[test]
+    fn walk_find_fallback_allocated_estimate() {
+        assert_eq!(estimate_allocated(0x20, 1, 4096), 4096);
+        assert_eq!(estimate_allocated(0x20, 4096, 4096), 4096);
+        assert_eq!(estimate_allocated(0x20, 4097, 4096), 8192);
+        assert_eq!(estimate_allocated(0x20, 0, 4096), 0);
+        assert_eq!(estimate_allocated(0x20, 5, 0), 5);
+        assert_eq!(estimate_allocated(0x20, u64::MAX, 4096), u64::MAX);
+        assert_eq!(
+            estimate_allocated(ATTR_RECALL_ON_DATA_ACCESS, 5000, 4096),
+            0
+        );
+        assert_eq!(estimate_allocated(ATTR_OFFLINE, 5000, 4096), 0);
+    }
+
+    #[test]
+    fn walk_cluster_size_and_self_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = super::super::path::verbatim(dir.path()).unwrap();
+        let c = cluster_size(&path);
+        assert!(c >= 512 && c.is_power_of_two(), "{c}");
+        assert_eq!(find_self_reparse_tag(&path), None, "plain dir");
+        std::fs::create_dir(dir.path().join("t")).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", "j", "t"])
+            .current_dir(dir.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "mklink /J failed");
+        let j = super::super::path::join(&path, &"j".encode_utf16().collect::<Vec<_>>());
+        // IO_REPARSE_TAG_MOUNT_POINT
+        assert_eq!(find_self_reparse_tag(&j), Some(0xA000_0003));
+        let mut j_slash = j.clone();
+        j_slash.push(u16::from(b'\\'));
+        assert_eq!(find_self_reparse_tag(&j_slash), Some(0xA000_0003));
+    }
 
     /// All three methods report the same names, attributes and logical sizes.
     #[test]
@@ -484,7 +628,7 @@ mod tests {
         for m in [Method::Extd, Method::Both, Method::Find] {
             let a = AtomicU8::new(m as u8);
             let mut seen = Vec::new();
-            enumerate(&path_nul, None, &a, &mut |n, e| {
+            enumerate(&path_nul, None, &a, 4096, &mut |n, e| {
                 seen.push((String::from_utf16_lossy(n), e.attrs & 0x10 != 0, e.logical));
                 true
             })

@@ -7,7 +7,7 @@ use ods_core::model::{FsKind, VolumeInfo};
 use ods_core::volume::{DriveType, VolumeEntry, VolumeError, VolumeProvider};
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    GetVolumeNameForVolumeMountPointW,
+    GetVolumeNameForVolumeMountPointW, QueryDosDeviceW,
 };
 use windows::core::HSTRING;
 
@@ -26,6 +26,30 @@ fn wide_to_string(buf: &[u16]) -> String {
 /// HRESULT low word (Win32 code) of a `windows` error, if it is a Win32-facility error.
 fn win32_code(e: &windows::core::Error) -> u32 {
     (e.code().0 as u32) & 0xFFFF
+}
+
+/// Whether file ids on this volume may be trusted for hardlink merging and identity.
+///
+/// Only local fixed / removable volumes with a file system that has stable ids qualify. Network
+/// drives are excluded even when they report "NTFS" (SMB servers often do, but the ids are the
+/// server's and may be synthesized or unstable), as are `subst` drives (an alias of a folder,
+/// not a volume), RAM disks, optical and unknown drives, and locked volumes.
+fn fs_id_stable_for(drive_type: DriveType, fs_kind: &FsKind, locked: bool, subst: bool) -> bool {
+    !locked
+        && !subst
+        && matches!(drive_type, DriveType::Fixed | DriveType::Removable)
+        && fs_kind.has_stable_ids()
+}
+
+/// `true` if the drive letter is a `subst` alias: its DOS device target is `\??\<path>`
+/// rather than a `\Device\...` volume.
+fn is_subst(letter: char) -> bool {
+    let dev = HSTRING::from(format!("{letter}:").as_str());
+    let mut buf = [0u16; 1024];
+    // SAFETY: `dev` is a valid NUL-terminated wide string; `buf` is writable and its length is
+    // passed implicitly.
+    let n = unsafe { QueryDosDeviceW(&dev, Some(&mut buf)) } as usize;
+    n > 0 && wide_to_string(&buf[..n.min(buf.len())]).starts_with(r"\??\")
 }
 
 fn query(letter: char) -> Option<VolumeEntry> {
@@ -85,7 +109,7 @@ fn query(letter: char) -> Option<VolumeEntry> {
     } else {
         FsKind::from_fs_name(&fs_name)
     };
-    let fs_id_stable = !locked && fs_kind.has_stable_ids();
+    let fs_id_stable = fs_id_stable_for(drive_type, &fs_kind, locked, is_subst(letter));
     Some(VolumeEntry {
         info: VolumeInfo {
             guid,
@@ -123,6 +147,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fs_id_stable_only_for_local_unlocked_volumes() {
+        let ntfs = FsKind::Ntfs;
+        assert!(fs_id_stable_for(DriveType::Fixed, &ntfs, false, false));
+        assert!(fs_id_stable_for(
+            DriveType::Removable,
+            &FsKind::Refs,
+            false,
+            false
+        ));
+        // Mapped SMB shares often report "NTFS".
+        assert!(!fs_id_stable_for(DriveType::Network, &ntfs, false, false));
+        for t in [DriveType::CdRom, DriveType::Ram, DriveType::Unknown] {
+            assert!(!fs_id_stable_for(t, &ntfs, false, false), "{t:?}");
+        }
+        assert!(!fs_id_stable_for(DriveType::Fixed, &ntfs, true, false));
+        assert!(!fs_id_stable_for(DriveType::Fixed, &ntfs, false, true));
+        assert!(!fs_id_stable_for(
+            DriveType::Fixed,
+            &FsKind::from_fs_name("FAT32"),
+            false,
+            false
+        ));
+    }
+
+    #[test]
     fn c_drive_is_listed_with_expected_properties() {
         let vols = WinVolumeProvider.list().expect("list");
         let c = vols
@@ -132,6 +181,7 @@ mod tests {
         assert!(matches!(c.info.fs_kind, FsKind::Ntfs | FsKind::Refs));
         assert!(c.info.guid.starts_with("\\\\?\\Volume{") && c.info.guid.ends_with("}\\"));
         assert!(c.info.fs_id_stable);
+        assert!(!is_subst('C'));
         assert!(!c.locked);
         assert_eq!(c.drive_type, DriveType::Fixed);
         assert!(c.info.total > c.info.free && c.info.free > 0);

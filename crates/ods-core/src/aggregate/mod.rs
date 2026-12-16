@@ -4,12 +4,19 @@
 //!
 //! 1. **Hardlink merging** (only when the volume has stable file ids *and* the table carries the
 //!    `fs_id` column): nodes that are not directories and share an `fs_id` are names of one
-//!    entity. The **owner** is the name with the smallest `(parent NodeId, name WTF-8 bytes)`
-//!    (node id as a last resort); its folder is charged with the size. Every other name keeps
-//!    its row but is flagged [`NodeFlags::LINK_EXTRA`] and contributes 0 bytes and 0 files; it is
-//!    also recorded as an extra name of the owner ([`NodeTable::push_extra_name`], which sets
+//!    entity (ids 0 and all-ones are invalid and never merged). The **owner** is the name with
+//!    the smallest `(parent path, name)`, comparing WTF-8 bytes component by component from the
+//!    root (node id as a last resort). Node ids follow the nondeterministic arrival order of a
+//!    parallel scan, so ordering by path keeps the owner stable across scans. The owner's folder
+//!    is charged with the entity's size: the maximum logical and allocated size over all names
+//!    (directory entries of other names can be stale). Every other name keeps its row but is
+//!    flagged [`NodeFlags::LINK_EXTRA`] and contributes 0 bytes and 0 files; it is also recorded
+//!    as an extra name of the owner ([`NodeTable::push_extra_name`], which sets
 //!    [`NodeFlags::HAS_EXTRA_NAMES`]), so [`NodeTable::names_of`] lists all names of the owner.
 //!    On volumes without stable ids nothing is merged (every name counts).
+//!
+//!    Note for the spec: §6.4 says "smallest parent id"; this refines it to the parent *path*
+//!    for determinism (TODO(spec): update §6.4 accordingly).
 //! 2. **Bottom-up totals** per directory ([`DirStats`]): logical and allocated bytes, cloud
 //!    placeholder bytes, online-only bytes, file and directory counts. Ids are visited in
 //!    reverse, which is a valid post-order because parents always have smaller ids than their
@@ -24,13 +31,14 @@
 //! On top of the node table: 12 B per node (`dir_index` u32 + two child orders of `NodeId`)
 //! plus 44 B per directory ([`DirStats`] 40 B + `child_start` u32) plus 8 B per link-extra row
 //! (owner lookup) and 16 B per extra name in the table. With ~10 % directories that is about
-//! 16–17 B per node. The raw per-entry sizes in the table are left untouched.
+//! 16–17 B per node. The raw per-entry sizes in the table are left untouched, except that a
+//! hardlink owner's sizes are raised to the maximum over its names.
 
 use std::mem::size_of;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{NodeFlags, NodeId, NodeTable, VolumeInfo};
+use crate::model::{FsId, NodeFlags, NodeId, NodeTable, VolumeInfo};
 use crate::scan::{ScanOutcome, ScanTree};
 
 #[cfg(test)]
@@ -151,31 +159,60 @@ pub fn aggregate(tree: ScanTree) -> AggregatedTree {
     t
 }
 
-/// Marks every non-owner name of a multi-name entity as `LINK_EXTRA` and returns
-/// `(row, owner)` pairs sorted by row.
+/// Names (WTF-8) of the directories from the root (excluded) down to `dir` (included).
+fn dir_path(table: &NodeTable, dir: NodeId) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut cur = dir;
+    while cur.is_some() {
+        let p = table.parent(cur);
+        if !p.is_some() {
+            break; // the root's own name is the same for every node
+        }
+        parts.push(table.name_bytes(cur));
+        cur = p;
+    }
+    parts.reverse();
+    parts
+}
+
+/// Valid file id for hardlink merging: present and not 0 / all ones (invalid ids reported by
+/// some file systems would otherwise merge unrelated files).
+fn merge_key(table: &NodeTable, id: NodeId) -> Option<FsId> {
+    table.fs_id(id).filter(|f| f.0 != 0 && f.0 != u128::MAX)
+}
+
+/// Marks every non-owner name of a multi-name entity as `LINK_EXTRA`, charges the owner with
+/// the largest sizes of the group and returns `(row, owner)` pairs sorted by row.
 fn merge_hardlinks(table: &mut NodeTable) -> Vec<(NodeId, NodeId)> {
     // Sorting 4-byte ids by their fs_id keeps the temporary memory at 4 B per file.
     let mut ids: Vec<NodeId> = (0..table.len())
         .map(|i| NodeId(i as u32))
-        .filter(|&id| !table.flags(id).contains(NodeFlags::IS_DIR) && table.fs_id(id).is_some())
+        .filter(|&id| {
+            !table.flags(id).contains(NodeFlags::IS_DIR) && merge_key(table, id).is_some()
+        })
         .collect();
     ids.sort_unstable_by_key(|&id| (table.fs_id(id), id));
 
     let mut link_owner = Vec::new();
+    let mut owner_sizes = Vec::new();
     for group in ids.chunk_by(|&a, &b| table.fs_id(a) == table.fs_id(b)) {
         if group.len() < 2 {
             continue;
         }
-        let owner = *group
+        // Paths are computed only for multi-name groups (rare), not for every file.
+        let owner = group
             .iter()
-            .min_by(|&&a, &&b| {
-                table
-                    .parent(a)
-                    .cmp(&table.parent(b))
-                    .then_with(|| table.name_bytes(a).cmp(table.name_bytes(b)))
-                    .then(a.cmp(&b))
-            })
-            .expect("group is non-empty");
+            .map(|&id| (dir_path(table, table.parent(id)), table.name_bytes(id), id))
+            .min()
+            .expect("group is non-empty")
+            .2;
+        let logical = group.iter().map(|&id| table.logical(id)).max().unwrap_or(0);
+        let allocated = group
+            .iter()
+            .map(|&id| table.allocated(id))
+            .max()
+            .unwrap_or(0);
+        owner_sizes.push((owner, logical, allocated));
         link_owner.extend(
             group
                 .iter()
@@ -184,6 +221,9 @@ fn merge_hardlinks(table: &mut NodeTable) -> Vec<(NodeId, NodeId)> {
         );
     }
     drop(ids);
+    for (owner, logical, allocated) in owner_sizes {
+        table.set_sizes(owner, logical, allocated);
+    }
     for &(id, owner) in &link_owner {
         table.flags_mut(id).insert(NodeFlags::LINK_EXTRA);
         let (parent, name) = (table.parent(id), table.name(id));

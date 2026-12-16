@@ -10,7 +10,9 @@
 //! - Cloud placeholders are exposed process-wide on creation ([`expose_placeholders`]).
 //! - Paths are built as UTF-16 below a `\\?\` root, so `MAX_PATH` does not apply.
 //! - Subdirectories are scheduled on a rayon pool (work stealing); cancellation is checked
-//!   per directory; per-directory errors are counted as skips.
+//!   per directory and per entry; per-directory errors are counted as skips.
+//! - With the `FindFirstFileExW` fallback, allocation sizes are estimated (logical size rounded
+//!   up to the cluster size, 0 for content that is not local).
 //! - Link counts and alternate streams are unknown in this mode; `fs_id` is reported only on
 //!   volumes with stable ids. Directory entries carry size 0.
 
@@ -86,6 +88,8 @@ struct Ctx<'a> {
     tally: OutcomeTally,
     alloc: TempDirRefAlloc,
     method: AtomicU8,
+    /// Bytes per cluster of the scanned volume (0 if unknown).
+    cluster: u64,
     with_fs_id: bool,
     stop: AtomicBool,
     fatal: Mutex<Option<ScanError>>,
@@ -180,21 +184,37 @@ fn run_dir<'s>(ctx: &'s Ctx<'s>, scope: &rayon::Scope<'s>, job: Job, handle: Opt
     let mut batch = DirBatch::with_capacity(job.dir, 64);
     let mut children = Vec::new();
     let mut sink_ok = true;
-    let result = enumerate::enumerate(&path_nul, handle, &ctx.method, &mut |name, e| {
-        let (raw, follow) = ctx.classify(e);
-        if follow && let Some(r) = raw.dir_ref {
-            children.push(Job {
-                path: path::join(&job.path, name),
-                dir: r,
-            });
-        }
-        batch.push_utf16(name, raw);
-        if batch.len() >= FLUSH_ENTRIES {
-            let full = std::mem::replace(&mut batch, DirBatch::with_capacity(job.dir, 64));
-            sink_ok = ctx.send(full);
-        }
-        sink_ok && !ctx.stopped()
-    });
+    let result = enumerate::enumerate(
+        &path_nul,
+        handle,
+        &ctx.method,
+        ctx.cluster,
+        &mut |name, e| {
+            // Per entry (an atomic load), so a huge directory does not delay cancellation.
+            if let Err(err) = ctx.cancel.check() {
+                ctx.fail(err);
+                return false;
+            }
+            let (raw, follow) = ctx.classify(e);
+            if follow && let Some(r) = raw.dir_ref {
+                // TODO(security-hardening): child paths are rebuilt as strings and reopened by
+                // path, so a directory swapped for a link between listing and opening (TOCTOU) is
+                // opened by name. `FILE_FLAG_OPEN_REPARSE_POINT` keeps the swapped-in link itself
+                // from being followed, but a future version should open children relative to the
+                // parent handle (`NtCreateFile` with `RootDirectory`).
+                children.push(Job {
+                    path: path::join(&job.path, name),
+                    dir: r,
+                });
+            }
+            batch.push_utf16(name, raw);
+            if batch.len() >= FLUSH_ENTRIES {
+                let full = std::mem::replace(&mut batch, DirBatch::with_capacity(job.dir, 64));
+                sink_ok = ctx.send(full);
+            }
+            sink_ok && !ctx.stopped()
+        },
+    );
     if !sink_ok || ctx.stopped() {
         return;
     }
@@ -208,6 +228,21 @@ fn run_dir<'s>(ctx: &'s Ctx<'s>, scope: &rayon::Scope<'s>, job: Job, handle: Opt
     for child in children {
         scope.spawn(move |s| run_dir(ctx, s, child, None));
     }
+}
+
+/// [`Ctx::apply_decision`] for the scan root, except that a reparse point whose tag is still
+/// unknown is never followed (it may be a junction or symlink): it is reported as an unknown
+/// reparse point. `RECALL_ON_OPEN` keeps its precedence (unexpanded).
+fn root_decision(ctx: &Ctx<'_>, root: &mut RawEntry) -> bool {
+    if root.attrs.contains(FileAttrs::REPARSE_POINT)
+        && !root.reparse_tag.is_some()
+        && !root.attrs.contains(FileAttrs::RECALL_ON_OPEN)
+    {
+        root.flags = NodeFlags::NOT_FOLLOWED;
+        ctx.tally.unknown_reparse();
+        return false;
+    }
+    ctx.apply_decision(root)
 }
 
 fn last_error() -> u32 {
@@ -254,6 +289,7 @@ impl Scanner for WalkScanner {
             tally: OutcomeTally::new(),
             alloc: TempDirRefAlloc::new(),
             method: AtomicU8::new(Method::Extd as u8),
+            cluster: enumerate::cluster_size(&root_path),
             with_fs_id: self.columns().fs_id,
             stop: AtomicBool::new(false),
             fatal: Mutex::new(None),
@@ -279,7 +315,15 @@ impl Scanner for WalkScanner {
             }
             Some(h)
         };
-        let follow = ctx.apply_decision(&mut root_entry);
+        if root_entry.attrs.contains(FileAttrs::REPARSE_POINT) && !root_entry.reparse_tag.is_some()
+        {
+            // The tag could not be read from the handle (e.g. FILE_READ_ATTRIBUTES denied):
+            // read it from the parent's listing, which does not open the target.
+            if let Some(tag) = enumerate::find_self_reparse_tag(&root_path) {
+                root_entry.reparse_tag = ReparseTag(tag);
+            }
+        }
+        let follow = root_decision(&ctx, &mut root_entry);
         sink.root(&[], root_entry)?;
 
         if let (true, Some(h), Some(dir)) = (follow, handle, root_entry.dir_ref) {
