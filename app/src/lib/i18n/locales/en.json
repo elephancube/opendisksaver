@@ -1,0 +1,10 @@
+{
+  "app.title": "OpenDiskSaver",
+  "app.subtitle": "Free up disk space safely.",
+  "settings.language": "Language",
+  "settings.language.en": "English",
+  "settings.language.ja": "Japanese (日本語)",
+  "demo.itemCount.one": "{count} item",
+  "demo.itemCount.other": "{count} items",
+  "demo.freeSpace": "{size} free"
+}

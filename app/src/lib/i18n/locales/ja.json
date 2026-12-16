@@ -1,0 +1,10 @@
+{
+  "app.title": "OpenDiskSaver",
+  "app.subtitle": "ディスクの空き容量を、安全に増やします。",
+  "settings.language": "言語",
+  "settings.language.en": "English (英語)",
+  "settings.language.ja": "日本語",
+  "demo.itemCount.one": "{count} 件",
+  "demo.itemCount.other": "{count} 件",
+  "demo.freeSpace": "空き {size}"
+}
