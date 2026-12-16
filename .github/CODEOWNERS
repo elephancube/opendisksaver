@@ -1,0 +1,21 @@
+# CODEOWNERS for OpenDiskSaver
+#
+# Every change to this repository is expected to be reviewed by a maintainer
+# before it is merged. Changes to the files below are safety-critical: they
+# decide which files may be deleted, moved, or replaced, so they require
+# review from the maintainers team (@opendisksaver/maintainers) in addition
+# to the normal review process. Do not bypass these rules.
+#
+# Syntax reference: https://docs.github.com/en/repositories/managing-your-repositories-and-their-settings-and-features/customizing-your-repository/about-code-owners
+
+# Rule definitions (what is safe to delete, what needs review, etc.)
+/rules/ @opendisksaver/maintainers
+
+# Denylist: paths that must never be acted upon
+/crates/ods-core/src/deny* @opendisksaver/maintainers
+
+# Scan / action pipeline: validation, re-checks, and file-action execution
+/crates/ods-core/src/pipeline* @opendisksaver/maintainers
+
+# Windows integration: MFT access, Recycle Bin, online-only and hardlink handling
+/crates/ods-win/ @opendisksaver/maintainers

@@ -1,0 +1,96 @@
+name: Bug report
+description: Report a problem with OpenDiskSaver
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please do not include personal file names or private data in this form.
+        If you believe a bug has caused data loss or lets the app act on files it should not touch, please report it privately through the repository's Security tab instead of filing a public issue.
+
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      description: Windows version and build number (for example, Windows 11 Home 10.0.26100).
+      placeholder: Windows 11 Home 10.0.26100
+    validations:
+      required: true
+
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: Shown in the About dialog, or the version in the release you installed.
+      placeholder: 1.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scan-mode
+    attributes:
+      label: Scan mode
+      description: Which scanning method was used when the problem happened?
+      options:
+        - MFT (fast scan, requires the helper)
+        - Walk (standard directory walk)
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Describe exactly what you did, step by step.
+      placeholder: |
+        1. Open OpenDiskSaver
+        2. Run a scan on drive C:
+        3. Select ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened? Include any error messages, verbatim if possible.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: data-affected
+    attributes:
+      label: Was any data affected?
+      description: Select the option that best describes the outcome. If any file was deleted, moved, or changed unexpectedly, choose the second option and describe it in detail below.
+      options:
+        - No, no files were affected
+        - Yes, files were deleted, moved, or changed unexpectedly
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: data-affected-details
+    attributes:
+      label: Details of affected data (if any)
+      description: Which kind of files or folders were affected, and were they recovered from the Recycle Bin or a backup? Do not paste private file names.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Optional. Attach the journal or log output if it helps. Redact personal information first.
+    validations:
+      required: false

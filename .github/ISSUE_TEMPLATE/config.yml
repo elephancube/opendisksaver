@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+# Security reports must not be filed as public issues. Use the repository's private
+# vulnerability reporting form. The URL below is absolute because GitHub contact_links
+# entries are expected to be full URLs.
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/elephancube/opendisksaver/security/advisories/new
+    about: Report vulnerabilities or data-loss risks privately through the Security tab. Do not file them as public issues.
