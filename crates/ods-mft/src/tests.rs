@@ -158,6 +158,21 @@ fn attributes_and_sizes_are_finalized() {
     let ea = RecordBuilder::new(RS)
         .si(0x20, [0; 3])
         .name_full(ROOT, "ea", NS_WIN32, 0x40);
+    // Directory with extended attributes: 0x4_0000 is FILE_ATTRIBUTE_EA, not RECALL_ON_OPEN.
+    let ea_dir = RecordBuilder::new(RS)
+        .dir()
+        .si(0x1004_0016, [0; 3])
+        .name(ROOT, "System32", NS_WIN32);
+    let ea_file =
+        RecordBuilder::new(RS)
+            .si(0x0004_0020, [0; 3])
+            .name(ROOT, "kernel32.dll", NS_WIN32);
+    // Cloud placeholder directory whose listing is not local: the bit is RECALL_ON_OPEN.
+    let recall_dir = RecordBuilder::new(RS)
+        .dir()
+        .si(0x0004_0410, [0; 3])
+        .name(ROOT, "online", NS_WIN32)
+        .reparse(0x9000_601A);
     let (e, stats) = run(&[
         (20, wof.build()),
         (21, not_wof.build()),
@@ -166,7 +181,21 @@ fn attributes_and_sizes_are_finalized() {
         (24, nr_reparse.build()),
         (25, no_si.build()),
         (26, ea.build()),
+        (27, ea_dir.build()),
+        (28, ea_file.build()),
+        (29, recall_dir.build()),
     ]);
+    assert_eq!(
+        by_record(&e, 27).attrs,
+        0x16,
+        "EA bit cleared on a directory"
+    );
+    assert_eq!(by_record(&e, 28).attrs, 0x20, "EA bit cleared on a file");
+    assert_eq!(
+        by_record(&e, 29).attrs,
+        0x0004_0410,
+        "RECALL_ON_OPEN kept on a placeholder"
+    );
     let w = by_record(&e, 20);
     assert_eq!(w.reparse_tag, IO_REPARSE_TAG_WOF);
     assert_eq!((w.logical, w.allocated), (10000, 4096));

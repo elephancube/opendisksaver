@@ -57,6 +57,16 @@ pub const MAX_EARLY_EXTENSIONS: usize = 65_536;
 /// (`DUP_FILE_NAME_INDEX_PRESENT`, `DUP_VIEW_INDEX_PRESENT`).
 const INTERNAL_ATTRS: u32 = 0x1000_0000 | 0x2000_0000;
 
+/// `FILE_ATTRIBUTE_EA`: NTFS sets this bit in `$STANDARD_INFORMATION` of files and
+/// directories that have extended attributes (e.g. `$KERNEL.PURGE.ESBCACHE`, WSL metadata).
+/// Directory enumeration and `GetFileAttributes` do not report it. It has the same value as
+/// `FILE_ATTRIBUTE_RECALL_ON_OPEN`, which only cloud / projected-file-system placeholders
+/// carry, and placeholders always have a reparse point, while NTFS never lets a file have both
+/// extended attributes and a reparse point. So without a reparse point the bit means "has
+/// EAs" and is cleared; with one it is kept as `RECALL_ON_OPEN`. (Reading it as
+/// `RECALL_ON_OPEN` made scans skip every directory with EAs, e.g. `Windows\System32`.)
+const FILE_ATTRIBUTE_EA: u32 = 0x0004_0000;
+
 /// Consumer of parsed entries.
 ///
 /// Returning [`ControlFlow::Break`] from any method stops the scan with
@@ -413,6 +423,9 @@ fn finalize(record: u64, seq: u16, is_dir: bool, a: Accum) -> Option<MftEntry> {
         None => 0,
     };
     let mut attrs = si.attrs & !INTERNAL_ATTRS;
+    if reparse_tag == 0 {
+        attrs &= !FILE_ATTRIBUTE_EA;
+    }
     if is_dir {
         attrs |= FILE_ATTRIBUTE_DIRECTORY;
     }

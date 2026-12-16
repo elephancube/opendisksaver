@@ -60,7 +60,9 @@ pub struct MftEntry {
     pub is_dir: bool,
     /// `FILE_ATTRIBUTE_*` bits from `$STANDARD_INFORMATION`, with `DIRECTORY` set for
     /// directories, `REPARSE_POINT` set when a reparse tag is reported, the NTFS-internal bits
-    /// 0x1000_0000 / 0x2000_0000 cleared, and `NORMAL` (0x80) when nothing else is set.
+    /// 0x1000_0000 / 0x2000_0000 cleared, 0x4_0000 cleared unless there is a reparse point
+    /// (without one it is `FILE_ATTRIBUTE_EA`, with one `RECALL_ON_OPEN`), and `NORMAL` (0x80)
+    /// when nothing else is set.
     pub attrs: u32,
     /// Reparse tag, 0 if none.
     pub reparse_tag: u32,

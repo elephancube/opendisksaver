@@ -1,26 +1,37 @@
 //! Maps MFT records onto the scan sink protocol.
 //!
+//! # Directory keys
+//!
+//! Directories are keyed by their full 64-bit file reference number (record number **and**
+//! sequence number), which is also their [`TempDirRef`]. A `$FILE_NAME` refers to its parent
+//! by full reference too, so a name whose parent record has since been reused (sequence number
+//! changed; possible for records read while the live volume changes) never attaches to the
+//! unrelated directory that now occupies the record: it is dropped like a name whose parent is
+//! missing.
+//!
 //! # Memory and batching
 //!
 //! Records arrive in MFT order, so a file often precedes its parent directory. Entries are
-//! therefore collected per parent record (`buffers`, keyed by the parent's record number, which
-//! is also the [`TempDirRef`] of that directory - record numbers are unique per volume, so refs
-//! cannot collide) and handed to the sink when a buffer reaches [`FLUSH_ENTRIES`] or the total
-//! buffered entry count reaches [`MAX_BUFFERED`]. The tree builder parks batches whose
-//! directory is not declared yet, so flushing early never breaks the batch protocol.
+//! therefore collected per parent (`buffers`) and handed to the sink when a buffer reaches
+//! [`FLUSH_ENTRIES`] or the total buffered entry count reaches [`MAX_BUFFERED`]. The tree
+//! builder parks batches whose directory is not declared yet, so flushing early never breaks
+//! the batch protocol.
 //!
-//! The only per-volume state kept is one `HashMap` entry per *directory* seen (record number to
-//! "followed?"); files are forgotten as soon as they are flushed.
+//! The only per-volume state kept is one `HashMap` entry per *directory* seen (reference to
+//! [`DirState`]); files are forgotten as soon as they are flushed.
 //!
 //! # Traversal and unreachable records
 //!
 //! The same [`traversal_decision`] as the walk scanner decides whether a directory gets a
 //! `dir_ref`. Children of directories that are not followed (links, unknown reparse points,
-//! `RECALL_ON_OPEN`) are dropped here when the directory is known, and children whose parent
-//! record never shows up as a directory are dropped when the stream ends. Whatever else cannot
-//! be reached from the root (dangling parents that were already flushed, parent cycles) stays
-//! parked in the builder and is counted there as orphaned. Every drop is counted in
+//! `RECALL_ON_OPEN`) are dropped here, and so is everything below a directory whose own entry
+//! was dropped (its subtree is hidden, transitively, also for entries that were buffered
+//! before the reason became known). Children whose parent never shows up as a directory are
+//! dropped when the stream ends. Whatever else cannot be reached from the root (entries that
+//! were already flushed when their directory turned out to be unreachable, parent cycles) stays
+//! parked in the builder and is counted there as orphaned. Every drop here is counted in
 //! [`Ingest::dropped`], which the scanner reports through `ScanOutcome::orphaned`.
+//! `super::diag` explains drops of a real volume by reason.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -32,7 +43,7 @@ use ods_core::scan::{
 };
 use ods_core::traversal::{Traversal, traversal_decision};
 use ods_ipc::{WarningKind, WireRecord};
-use ods_mft::{FRN_RECORD_MASK, ROOT_RECORD, frn_record};
+use ods_mft::{ROOT_RECORD, frn_record};
 
 /// A directory's buffer is sent once it holds this many entries.
 pub(super) const FLUSH_ENTRIES: usize = 4096;
@@ -42,8 +53,12 @@ pub(super) const MAX_BUFFERED: usize = 262_144;
 /// Whether the children of a directory are reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirState {
+    /// Declared (or about to be): children are reported.
     Followed,
+    /// Shown, but not traversed: children are dropped.
     NotFollowed,
+    /// The directory's own entry was dropped: its whole subtree is dropped.
+    Hidden,
 }
 
 /// Converts [`WireRecord`]s into sink calls.
@@ -52,7 +67,9 @@ pub(super) struct Ingest<'a> {
     progress: &'a ScanProgress,
     with_fs_id: bool,
     tally: OutcomeTally,
+    /// Directories by full file reference number.
     dirs: HashMap<u64, DirState>,
+    /// Pending entries by the full reference number of their parent.
     buffers: HashMap<u64, DirBatch>,
     buffered: usize,
     root_seen: bool,
@@ -88,7 +105,7 @@ impl<'a> Ingest<'a> {
 
     /// Handles one record. All fields are untrusted; nothing here can panic or overflow.
     pub(super) fn record(&mut self, r: &WireRecord) -> Result<(), ScanError> {
-        let rec = frn_record(r.frn);
+        let frn = r.frn;
         let mut attrs = FileAttrs(r.attrs);
         // The directory flag is authoritative from the record header, not from the attributes.
         if r.is_dir {
@@ -107,7 +124,7 @@ impl<'a> Ingest<'a> {
                 modified: filetime(r.modified),
                 accessed: filetime(r.accessed),
             },
-            fs_id: self.with_fs_id.then_some(FsId(u128::from(r.frn))),
+            fs_id: self.with_fs_id.then_some(FsId(u128::from(frn))),
             link_count: Some(r.link_count),
             streams: Some(StreamInfo {
                 count: r.ads_count,
@@ -116,69 +133,73 @@ impl<'a> Ingest<'a> {
             ..RawEntry::default()
         };
 
-        if rec == ROOT_RECORD {
-            return self.root(&raw);
+        if frn_record(frn) == ROOT_RECORD {
+            return self.root(&raw, frn);
         }
 
-        let state = if r.is_dir {
-            if self.dirs.contains_key(&rec) {
-                // A second record with the same number: never declare a directory twice.
-                self.dropped = self.dropped.saturating_add(r.names.len().max(1) as u64);
+        let is_dir = if r.is_dir {
+            if self.dirs.contains_key(&frn) {
+                // A second record with the same reference: never declare a directory twice.
+                self.drop_n(r.names.len().max(1));
                 return Ok(());
             }
-            let state = self.decide(&mut raw, rec);
-            self.dirs.insert(rec, state);
+            let state = self.decide(&mut raw, frn);
+            self.dirs.insert(frn, state);
             if state == DirState::NotFollowed {
-                self.drop_buffer(rec);
+                self.drop_subtree(frn);
             }
-            Some(state)
+            true
         } else {
-            self.decide(&mut raw, rec);
-            None
+            self.decide(&mut raw, frn);
+            false
         };
 
         if r.names.is_empty() {
-            self.dropped = self.dropped.saturating_add(1);
+            self.drop_n(1);
+            if is_dir {
+                self.hide(frn);
+            }
             return Ok(());
         }
         let mut dir_ref = raw.dir_ref;
         for (i, n) in r.names.iter().enumerate() {
-            let parent = n.parent_frn & FRN_RECORD_MASK;
             // A directory has exactly one parent; further names would declare it twice.
-            if state.is_some() && i > 0 {
-                self.dropped = self.dropped.saturating_add(1);
+            if is_dir && i > 0 {
+                self.drop_n(1);
                 continue;
             }
             let mut entry = raw;
             entry.dir_ref = dir_ref.take();
-            self.add(parent, &n.name, entry)?;
+            if !self.add(n.parent_frn, &n.name, entry)? && is_dir {
+                self.hide(frn);
+            }
         }
         Ok(())
     }
 
-    fn root(&mut self, raw: &RawEntry) -> Result<(), ScanError> {
-        if self.root_seen || !raw.is_dir {
+    fn root(&mut self, raw: &RawEntry, frn: u64) -> Result<(), ScanError> {
+        if self.root_seen || !raw.is_dir || self.dirs.contains_key(&frn) {
             // A second or non-directory record 5 cannot be the root.
-            self.dropped = self.dropped.saturating_add(1);
+            self.drop_n(1);
             return Ok(());
         }
         self.root_seen = true;
         let mut entry = *raw;
-        let state = self.decide(&mut entry, ROOT_RECORD);
-        self.dirs.insert(ROOT_RECORD, state);
+        let state = self.decide(&mut entry, frn);
+        self.dirs.insert(frn, state);
         self.sink.root(&[], entry)?;
         if state == DirState::NotFollowed {
-            self.drop_buffer(ROOT_RECORD);
+            self.drop_subtree(frn);
         }
         Ok(())
     }
 
     /// Applies the walk scanner's traversal rules to `raw` and returns the directory state.
-    fn decide(&mut self, raw: &mut RawEntry, rec: u64) -> DirState {
+    fn decide(&mut self, raw: &mut RawEntry, frn: u64) -> DirState {
         match traversal_decision(raw.is_dir, raw.attrs, raw.reparse_tag) {
             Traversal::File => DirState::NotFollowed,
             Traversal::Follow => {
-                raw.dir_ref = Some(TempDirRef(rec));
+                raw.dir_ref = Some(TempDirRef(frn));
                 DirState::Followed
             }
             Traversal::NotFollowedLink => {
@@ -199,10 +220,15 @@ impl<'a> Ingest<'a> {
         }
     }
 
-    fn add(&mut self, parent: u64, name: &[u16], entry: RawEntry) -> Result<(), ScanError> {
-        if self.dirs.get(&parent) == Some(&DirState::NotFollowed) {
-            self.dropped = self.dropped.saturating_add(1);
-            return Ok(());
+    /// Buffers one entry below `parent` (a full reference number). Returns `false` if the
+    /// entry was dropped because the parent is known not to show its children.
+    fn add(&mut self, parent: u64, name: &[u16], entry: RawEntry) -> Result<bool, ScanError> {
+        if matches!(
+            self.dirs.get(&parent),
+            Some(DirState::NotFollowed | DirState::Hidden)
+        ) {
+            self.drop_n(1);
+            return Ok(false);
         }
         self.progress.add_entry(&entry);
         let buf = self
@@ -216,13 +242,35 @@ impl<'a> Ingest<'a> {
         } else if self.buffered >= MAX_BUFFERED {
             self.flush_pressure()?;
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn drop_buffer(&mut self, parent: u64) {
-        if let Some(b) = self.buffers.remove(&parent) {
+    fn drop_n(&mut self, n: usize) {
+        self.dropped = self.dropped.saturating_add(n as u64);
+    }
+
+    /// The entry of directory `frn` was dropped: hide its subtree.
+    fn hide(&mut self, frn: u64) {
+        self.dirs.insert(frn, DirState::Hidden);
+        self.drop_subtree(frn);
+    }
+
+    /// Drops the entries buffered below `dir` and, transitively, below every directory among
+    /// them (those directories become [`DirState::Hidden`]).
+    fn drop_subtree(&mut self, dir: u64) {
+        let mut work = vec![dir];
+        while let Some(p) = work.pop() {
+            let Some(b) = self.buffers.remove(&p) else {
+                continue;
+            };
             self.buffered -= b.len();
-            self.dropped = self.dropped.saturating_add(b.len() as u64);
+            self.drop_n(b.len());
+            for (_, e) in b.iter() {
+                if let Some(TempDirRef(child)) = e.dir_ref {
+                    self.dirs.insert(child, DirState::Hidden);
+                    work.push(child);
+                }
+            }
         }
     }
 
@@ -268,15 +316,21 @@ impl<'a> Ingest<'a> {
     }
 
     /// Sends what is left and returns the outcome. Buffers whose parent never appeared as a
-    /// directory (or is not followed) are dropped instead of sent.
+    /// directory (or is not followed) are dropped with their subtrees first, so nothing below
+    /// them is sent; then the remaining buffers are flushed.
     pub(super) fn finish(mut self) -> Result<ScanOutcome, ScanError> {
-        let parents: Vec<u64> = self.buffers.keys().copied().collect();
-        for p in parents {
-            if self.dirs.get(&p) == Some(&DirState::Followed) {
-                self.flush_one(p)?;
-            } else {
-                self.drop_buffer(p);
-            }
+        let doomed: Vec<u64> = self
+            .buffers
+            .keys()
+            .copied()
+            .filter(|p| self.dirs.get(p) != Some(&DirState::Followed))
+            .collect();
+        for p in doomed {
+            self.drop_subtree(p);
+        }
+        let rest: Vec<u64> = self.buffers.keys().copied().collect();
+        for p in rest {
+            self.flush_one(p)?;
         }
         let mut outcome = self.tally.outcome();
         for (reason, count) in self.warnings {

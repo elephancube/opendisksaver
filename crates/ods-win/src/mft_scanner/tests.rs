@@ -479,3 +479,245 @@ impl ScanSink for NullSink {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Parent keys, hidden subtrees and the drop diagnostics
+// ---------------------------------------------------------------------------------------------
+
+use super::diag::{DropAnalysis, DropReason, NotFollowedKind, PathMask};
+
+fn name_seq(parent: u64, seq: u16, n: &str) -> WireName {
+    WireName {
+        parent_frn: make_frn(parent, seq),
+        name: n.encode_utf16().collect(),
+    }
+}
+
+fn unknown_tag_dir(record: u64, parent: u64, n: &str) -> WireRecord {
+    let mut d = dir(record, parent, n);
+    d.attrs |= FileAttrs::REPARSE_POINT.0;
+    d.reparse_tag = 0x9000_1018; // WCI_1: not in the spec table, so not followed
+    d
+}
+
+/// Remembers which directories batches were sent for.
+#[derive(Default)]
+struct BatchLog(std::sync::Mutex<Vec<u64>>);
+
+impl ScanSink for BatchLog {
+    fn root(&self, _: &[u8], _: ods_core::scan::RawEntry) -> Result<(), ScanError> {
+        Ok(())
+    }
+    fn batch(&self, b: ods_core::scan::DirBatch) -> Result<(), ScanError> {
+        self.0.lock().unwrap().push(b.dir.0);
+        Ok(())
+    }
+}
+
+fn ingest_only(records: &[WireRecord]) -> (ScanOutcome, Vec<u64>) {
+    let log = BatchLog::default();
+    let progress = ScanProgress::new();
+    let mut ing = Ingest::new(&log, &progress, true);
+    for r in records {
+        ing.record(r).unwrap();
+    }
+    let outcome = ing.finish().unwrap();
+    (outcome, log.0.into_inner().unwrap())
+}
+
+fn analyze(records: &[WireRecord]) -> DropAnalysis {
+    DropAnalysis::analyze(records, &PathMask::default())
+}
+
+#[test]
+fn names_with_a_stale_parent_sequence_are_not_attached() {
+    // Record 20 is directory "a" with sequence 1; record 21 still names (20, seq 2), i.e. a
+    // directory that no longer exists in that record.
+    let stale = base(21, false, vec![name_seq(20, 2, "stale")]);
+    let mut stale_dir = base(22, true, vec![name_seq(20, 7, "stale-dir")]);
+    stale_dir.attrs = 0x10;
+    let recs = vec![
+        root(),
+        dir(20, 5, "a"),
+        stale,
+        stale_dir,
+        file(23, 22, "below-stale-dir"),
+        file(24, 20, "ok"),
+    ];
+    let t = run(recs.clone());
+    let paths: Vec<String> = tree_lines(&t.table, t.root)
+        .iter()
+        .map(|l| l.split(' ').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(paths, ["/", "/a", "/a/ok"]);
+    assert_eq!(t.outcome.orphaned, 3);
+    let a = analyze(&recs);
+    assert_eq!(a.total_dropped(), 3);
+    assert_eq!(a.by_reason[&(DropReason::ParentSeqMismatch, true)].names, 2);
+    // The file below the stale directory is cut off one level up.
+    assert_eq!(
+        a.by_reason[&(DropReason::ParentSeqMismatch, false)].names,
+        1
+    );
+}
+
+#[test]
+fn root_children_need_the_root_sequence() {
+    let mut r = root();
+    r.frn = make_frn(5, 5);
+    r.names = vec![name_seq(5, 5, ".")];
+    let recs = vec![
+        r,
+        base(20, false, vec![name_seq(5, 5, "good")]),
+        base(21, false, vec![name_seq(5, 4, "stale")]),
+    ];
+    let t = run(recs.clone());
+    assert_eq!(t.table.len(), 2);
+    assert_eq!(t.outcome.orphaned, 1);
+    assert_eq!(analyze(&recs).total_dropped(), 1);
+}
+
+#[test]
+fn subtrees_below_unfollowed_directories_never_reach_the_builder() {
+    // odd (unknown tag) <- sub <- deep <- file, in an order where descendants arrive before
+    // their ancestors and before the reason to hide them is known.
+    let recs = vec![
+        root(),
+        file(70, 41, "deep-file"),
+        dir(41, 40, "deep"),
+        file(71, 40, "sub-file"),
+        dir(40, 22, "sub"),
+        unknown_tag_dir(22, 5, "odd"),
+        // After the parent is known: dropped at once.
+        file(72, 41, "late-deep-file"),
+        dir(42, 41, "late-dir"),
+        file(73, 42, "late-dir-file"),
+    ];
+    let (outcome, batches) = ingest_only(&recs);
+    // sub, deep, deep-file, sub-file, late-deep-file, late-dir, late-dir-file
+    assert_eq!(outcome.orphaned, 7);
+    assert_eq!(outcome.unknown_reparse, 1);
+    for hidden in [22, 40, 41, 42] {
+        assert!(
+            !batches.contains(&make_frn(hidden, 1)),
+            "batch sent below hidden directory {hidden}: {batches:?}"
+        );
+    }
+    let a = analyze(&recs);
+    assert_eq!(a.total_dropped(), 7);
+    let reason = DropReason::ParentNotFollowed {
+        kind: NotFollowedKind::UnknownReparse,
+        tag: 0x9000_1018,
+        attrs: FileAttrs::REPARSE_POINT.0,
+    };
+    assert_eq!(a.by_reason[&(reason, true)].names, 1); // sub
+    assert_eq!(a.by_reason[&(reason, false)].names, 6);
+    assert_eq!(a.top[0].path, r"\odd");
+    assert_eq!(a.top[0].tally.names, 7);
+    assert_eq!(a.top[0].tally.dirs, 3);
+    // Every record below "odd" is lost entirely.
+    assert_eq!(a.lost[&reason].records, 7);
+}
+
+#[test]
+fn nameless_and_misplaced_directories_hide_their_subtrees() {
+    let mut nameless = dir(30, 5, "x");
+    nameless.names.clear();
+    let recs = vec![
+        file(60, 30, "under-nameless"),
+        root(),
+        nameless,
+        file(61, 30, "under-nameless-2"),
+        file(50, 5, "a-file"),
+        dir(31, 50, "dir-under-file"),
+        file(62, 31, "f"),
+    ];
+    let (outcome, batches) = ingest_only(&recs);
+    assert_eq!(outcome.orphaned, 5);
+    assert!(!batches.contains(&make_frn(30, 1)));
+    assert!(!batches.contains(&make_frn(31, 1)));
+    let a = analyze(&recs);
+    assert_eq!(a.total_dropped(), 5);
+    assert_eq!(a.by_reason[&(DropReason::NoName, true)].names, 1);
+    assert_eq!(a.by_reason[&(DropReason::ParentNameless, true)].names, 2);
+    assert_eq!(a.by_reason[&(DropReason::ParentIsFile, true)].names, 1);
+    assert_eq!(a.by_reason[&(DropReason::ParentIsFile, false)].names, 1);
+}
+
+#[test]
+fn diagnostics_match_the_scan_on_mixed_streams() {
+    let mut junction = dir(20, 5, "junction");
+    junction.attrs |= FileAttrs::REPARSE_POINT.0;
+    junction.reparse_tag = ReparseTag::MOUNT_POINT.0;
+    let mut cloud = dir(21, 5, "cloud");
+    cloud.attrs |= FileAttrs::RECALL_ON_OPEN.0;
+    let mut multi = dir(25, 5, "multi");
+    multi.names.push(name(5, "multi-second"));
+    let mut hl = file(80, 24, "h1");
+    hl.names.push(name(20, "h2-under-junction"));
+    let mut big = vec![
+        file(60, 20, "before"),
+        root(),
+        junction,
+        file(61, 20, "after"),
+        cloud,
+        file(62, 21, "hidden"),
+        unknown_tag_dir(22, 5, "odd"),
+        dir(23, 22, "odd-sub"),
+        file(63, 23, "x"),
+        dir(24, 5, "plain"),
+        hl,
+        multi,
+        dir(25, 5, "again"),
+        root(),
+        dir(30, 31, "c1"),
+        dir(31, 30, "c2"),
+        file(32, 30, "in-cycle"),
+        file(33, 999, "dangling"),
+        dir(34, 34, "self"),
+    ];
+    // Enough files to force pressure flushes before their directories are known.
+    big.extend((0..(FLUSH_ENTRIES as u64 + 10)).map(|i| file(100_000 + i, 26, "f")));
+    big.push(dir(26, 24, "late"));
+    let t = run(big.clone());
+    let a = analyze(&big);
+    assert_eq!(a.total_dropped(), t.outcome.orphaned);
+    // before, after, hidden, odd-sub, x, h2, multi-second, again, second root, c1, c2,
+    // in-cycle, dangling, self
+    assert_eq!(t.outcome.orphaned, 14);
+    let cycle: u64 = [true, false]
+        .iter()
+        .filter_map(|&d| a.by_reason.get(&(DropReason::Cycle, d)))
+        .map(|t| t.names)
+        .sum();
+    assert_eq!(cycle, 4);
+    // h1 survives through its first name, so only "dangling" is lost of the plain files.
+    assert_eq!(a.lost[&DropReason::ParentMissing].records, 1);
+}
+
+#[test]
+fn path_mask_hides_profiles_and_depth() {
+    let m = PathMask {
+        user: Some("Alice".into()),
+    };
+    let p = |c: &[&str]| m.mask(&c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    assert_eq!(p(&[]), r"\");
+    assert_eq!(p(&["Windows", "WinSxS"]), r"\Windows\WinSxS");
+    assert_eq!(
+        p(&["Users", "alice", "AppData"]),
+        r"\Users\%USERNAME%\AppData"
+    );
+    assert_eq!(
+        p(&["Users", "Bob", "AppData"]),
+        r"\Users\%OTHER_USER%\AppData"
+    );
+    assert_eq!(
+        p(&["Users", "Public", "Documents"]),
+        r"\Users\Public\Documents"
+    );
+    assert_eq!(
+        p(&["users", "ALICE", "AppData", "Local", "Secret"]),
+        r"\users\%USERNAME%\AppData\..."
+    );
+    assert_eq!(p(&["a", "b", "c", "d"]), r"\a\b\c\...");
+}

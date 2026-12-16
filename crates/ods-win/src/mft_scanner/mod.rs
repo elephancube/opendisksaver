@@ -17,6 +17,7 @@
 //! [`MftFailure::from_scan_error`] recovers it so the app can fall back to the walk scanner.
 //! User cancellation is `ScanError::Cancelled`, never a failure.
 
+pub mod diag;
 mod ingest;
 mod synthetic;
 #[cfg(test)]

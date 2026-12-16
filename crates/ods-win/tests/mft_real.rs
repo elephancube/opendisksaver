@@ -21,12 +21,31 @@
 //!
 //! Run one test per process (`--test-threads=1` and a name filter), because the peak working
 //! set is a per-process figure. `ODS_MFT_VOLUME` selects another drive (default `C:`).
+//!
+//! Drop diagnostics and the MFT vs walk differential (ONE UAC prompt for the helper; the walk
+//! runs non-elevated in the test process; prints masked directory paths only):
+//!
+//! ```text
+//! cargo build --profile profiling -p ods-mft-helper
+//! cargo test --profile profiling -p ods-win --test mft_real real_drop_diagnostics -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! `ODS_DIFF_MIN_FILES` / `ODS_DIFF_MIN_MIB` set the differential's print thresholds
+//! (default 50 files / 64 MiB), `ODS_DIAG_TOP` the number of cut-off directories (default 20).
+//! The walk half alone (no UAC) prints the per-folder table:
+//!
+//! ```text
+//! cargo test --profile profiling -p ods-win --test mft_real walk_folder_summary -- --ignored --nocapture --test-threads=1
+//! ```
 #![cfg(windows)]
 #![allow(unsafe_code, clippy::print_stdout)]
 
+mod common;
+
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ods_core::aggregate::aggregate;
@@ -35,10 +54,11 @@ use ods_core::scan::{
     BuildLimits, CancelToken, DirBatch, RawEntry, ScanError, ScanOutcome, ScanProgress, ScanRoot,
     ScanSink, Scanner, run_scan_with,
 };
-use ods_core::volume::VolumeProvider;
-use ods_ipc::{WireName, WireRecord};
+use ods_core::volume::{VolumeEntry, VolumeProvider};
+use ods_ipc::{ScanOptions, ServerMsg, VolumeSpec, WireName, WireRecord};
 use ods_mft::make_frn;
 use ods_win::mft_pipe::{ClientConfig, HelperLauncher, MftSession, default_helper_path};
+use ods_win::mft_scanner::diag::{DropAnalysis, PathMask};
 use ods_win::mft_scanner::{MftScanner, RecordStreamScanner};
 use ods_win::volume::WinVolumeProvider;
 
@@ -312,7 +332,11 @@ fn synthetic_records(files: u64, late_parent_pct: u64) -> impl Iterator<Item = W
         let is_dir = r % 10 == 0;
         let (parent, name) = if is_dir {
             let j = r / 10 - 2;
-            let p = if j == 0 { 5 } else { dir_record((j - 1) / 8) };
+            let p = if j == 0 {
+                make_frn(5, 5)
+            } else {
+                make_frn(dir_record((j - 1) / 8), 1)
+            };
             (p, format!("dir_{j:07}"))
         } else {
             let earlier = (r / 10).saturating_sub(2).max(1).min(ndirs);
@@ -321,10 +345,13 @@ fn synthetic_records(files: u64, late_parent_pct: u64) -> impl Iterator<Item = W
             } else {
                 h % earlier
             };
-            (dir_record(j), format!("file_{r:08}_{:04x}.dat", h & 0xffff))
+            (
+                make_frn(dir_record(j), 1),
+                format!("file_{r:08}_{:04x}.dat", h & 0xffff),
+            )
         };
         let mut names = vec![WireName {
-            parent_frn: make_frn(parent, 1),
+            parent_frn: parent,
             name: utf16(&name),
         }];
         if !is_dir && h % 100 < 3 {
@@ -400,25 +427,9 @@ fn synthetic_volume_pipeline() {
 #[test]
 #[ignore = "measurement; shows a UAC prompt and reads the real MFT"]
 fn real_c_drive_elevated() {
-    let mount = std::env::var("ODS_MFT_VOLUME").unwrap_or_else(|_| "C:".into());
-    let upper = mount.to_ascii_uppercase();
-    let vol = WinVolumeProvider
-        .list()
-        .expect("volumes")
-        .into_iter()
-        .find(|v| v.mount_path.to_ascii_uppercase().starts_with(&upper))
-        .expect("volume")
-        .info;
-    // The helper is built into the same directory as the cargo output; test executables live
-    // in `deps/`, so look one level up when it is not next to the test binary.
-    let mut helper = default_helper_path().expect("helper path");
-    if !helper.exists() {
-        let up = helper
-            .parent()
-            .and_then(|d| d.parent())
-            .map(|d| d.join("ods-mft-helper.exe"));
-        helper = up.filter(|p| p.exists()).unwrap_or(helper);
-    }
+    let (mount, vol) = test_volume();
+    let vol = vol.info;
+    let helper = helper_path();
     println!("helper: {}", helper.display());
 
     let connected = std::sync::Arc::new(Mutex::new(None::<Instant>));
@@ -446,4 +457,167 @@ fn real_c_drive_elevated() {
         Instant::now(),
         Some(&connected),
     );
+}
+
+/// The volume under test (`ODS_MFT_VOLUME`, default `C:`) and its entry.
+fn test_volume() -> (String, VolumeEntry) {
+    let mount = std::env::var("ODS_MFT_VOLUME").unwrap_or_else(|_| "C:".into());
+    let upper = mount.to_ascii_uppercase();
+    let vol = WinVolumeProvider
+        .list()
+        .expect("volumes")
+        .into_iter()
+        .find(|v| v.mount_path.to_ascii_uppercase().starts_with(&upper))
+        .expect("volume");
+    (mount, vol)
+}
+
+/// The helper is built into the same directory as the cargo output; test executables live in
+/// `deps/`, so look one level up when it is not next to the test binary.
+fn helper_path() -> PathBuf {
+    let mut helper = default_helper_path().expect("helper path");
+    if !helper.exists() {
+        let up = helper
+            .parent()
+            .and_then(|d| d.parent())
+            .map(|d| d.join("ods-mft-helper.exe"));
+        helper = up.filter(|p| p.exists()).unwrap_or(helper);
+    }
+    helper
+}
+
+/// Reads all records of `mount` through the elevated helper (UAC prompt).
+fn collect_records(mount: &str) -> Vec<WireRecord> {
+    let helper = helper_path();
+    println!("helper: {}", helper.display());
+    let config = ClientConfig {
+        connect_timeout: Duration::from_secs(120),
+        // A development build runs from `target\`; this is a measurement, not the product.
+        verify_helper_location: false,
+        ..ClientConfig::default()
+    };
+    let mut session = MftSession::launch(
+        &HelperLauncher::Elevated {
+            helper,
+            parent_window: None,
+        },
+        &config,
+    )
+    .expect("launch helper");
+    session
+        .start_scan(
+            VolumeSpec::parse(mount).expect("volume spec"),
+            ScanOptions::default(),
+        )
+        .expect("start scan");
+    let mut records = Vec::new();
+    loop {
+        match session.next_message().expect("helper stream") {
+            Some(ServerMsg::RecordBatch(b)) => records.extend(b.records),
+            Some(ServerMsg::Warning(w)) => println!("helper warning: {:?} x{}", w.kind, w.count),
+            Some(ServerMsg::Error(e)) => panic!("helper error: {:?} {}", e.kind, e.detail),
+            Some(ServerMsg::Done(d)) => {
+                println!(
+                    "helper done: read {} slots, sent {} records, skipped {}",
+                    d.records_read, d.records_sent, d.records_skipped
+                );
+                break;
+            }
+            Some(_) => {}
+            None => panic!("stream ended early"),
+        }
+    }
+    let _ = session.close_and_wait(Duration::from_secs(10));
+    records
+}
+
+fn used_space(mount: &str) -> u64 {
+    let upper = mount.to_ascii_uppercase();
+    WinVolumeProvider
+        .list()
+        .expect("volumes")
+        .into_iter()
+        .find(|v| v.mount_path.to_ascii_uppercase().starts_with(&upper))
+        .map_or(0, |v| v.info.total.saturating_sub(v.info.free))
+}
+
+#[test]
+#[ignore = "diagnostics; shows a UAC prompt, reads the real MFT and walks the whole volume"]
+fn real_drop_diagnostics() {
+    let (mount, vol) = test_volume();
+    let root = format!(r"{mount}\");
+    let mask = PathMask::current_user();
+    let user = std::env::var("USERNAME").ok();
+    let top: usize = std::env::var("ODS_DIAG_TOP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+
+    let t = Instant::now();
+    let records = collect_records(&mount);
+    println!(
+        "=== MFT {mount}: {} records in {:.1} s",
+        records.len(),
+        t.elapsed().as_secs_f64()
+    );
+    let analysis = DropAnalysis::analyze(&records, &mask);
+    print!("{}", analysis.report(top));
+
+    let records = Arc::new(records);
+    let tree = common::scan_records(vol.info.clone(), Arc::clone(&records), &root);
+    let orphaned = tree.outcome.orphaned;
+    println!(
+        "scan orphaned {orphaned}, analysis {} -> {}",
+        analysis.total_dropped(),
+        if orphaned == analysis.total_dropped() {
+            "MATCH"
+        } else {
+            "MISMATCH (diagnostics do not explain every drop)"
+        }
+    );
+    drop(records);
+    let mft = common::agg(tree);
+    let mft_sum = common::folder_summary(&mft, &mask, user.as_deref());
+    let mft_total = common::root_stats(&mft);
+    drop(mft);
+
+    let t = Instant::now();
+    let walk = common::agg(common::walk_tree(vol.info.clone(), &root));
+    println!(
+        "=== Walk {mount}: {:.1} s, skipped {}, not followed {}, unexpanded {}, unknown reparse {}",
+        t.elapsed().as_secs_f64(),
+        walk.outcome().skipped_total(),
+        walk.outcome().not_followed_links,
+        walk.outcome().unexpanded_dirs,
+        walk.outcome().unknown_reparse,
+    );
+    let walk_sum = common::folder_summary(&walk, &mask, user.as_deref());
+    let walk_total = common::root_stats(&walk);
+    drop(walk);
+
+    common::print_diff(&mft_sum, &walk_sum, common::DiffThreshold::from_env());
+    let used = used_space(&mount);
+    common::print_totals("MFT", mft_total, used);
+    common::print_totals("Walk", walk_total, used);
+}
+
+#[test]
+#[ignore = "walks the whole real volume"]
+fn walk_folder_summary() {
+    let (mount, vol) = test_volume();
+    let mask = PathMask::current_user();
+    let user = std::env::var("USERNAME").ok();
+    let t = Instant::now();
+    let walk = common::agg(common::walk_tree(vol.info.clone(), &format!(r"{mount}\")));
+    println!(
+        "=== Walk {mount}: {:.1} s, skipped {}, not followed {}, unexpanded {}, unknown reparse {}",
+        t.elapsed().as_secs_f64(),
+        walk.outcome().skipped_total(),
+        walk.outcome().not_followed_links,
+        walk.outcome().unexpanded_dirs,
+        walk.outcome().unknown_reparse,
+    );
+    let sum = common::folder_summary(&walk, &mask, user.as_deref());
+    common::print_summary("Walk", &sum);
+    common::print_totals("Walk", common::root_stats(&walk), used_space(&mount));
 }
