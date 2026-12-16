@@ -1,6 +1,8 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod logging;
+
 fn main() {
     // Held for the lifetime of `main` so the single-instance mutex stays owned.
     #[cfg(windows)]
@@ -16,6 +18,19 @@ fn main() {
             None
         }
     };
+
+    // Keep the guard alive so buffered log lines are flushed on exit.
+    let _log_guard = match logging::init(&logging::default_log_dir()) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("OpenDiskSaver: logging disabled: {e}");
+            None
+        }
+    };
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "OpenDiskSaver starting"
+    );
 
     tauri::Builder::default()
         .run(tauri::generate_context!())
