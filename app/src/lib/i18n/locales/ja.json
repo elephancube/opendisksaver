@@ -42,6 +42,7 @@
   "scan.summary.skippedReasons": "スキップの内訳",
   "scan.summary.notFollowed": "たどらなかったリンク",
   "scan.summary.cloudUnexpanded": "未展開のクラウドフォルダ",
+  "scan.summary.unknownReparse": "不明なリパースポイント（たどらず）",
   "scan.skip.accessDenied": "アクセス拒否",
   "scan.skip.sharingViolation": "他のプログラムが使用中",
   "scan.skip.notFound": "スキャン中に消えた項目",

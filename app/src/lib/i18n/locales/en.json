@@ -42,6 +42,7 @@
   "scan.summary.skippedReasons": "Skipped by reason",
   "scan.summary.notFollowed": "Links not followed",
   "scan.summary.cloudUnexpanded": "Unexpanded cloud folders",
+  "scan.summary.unknownReparse": "Unknown reparse points not followed",
   "scan.skip.accessDenied": "Access denied",
   "scan.skip.sharingViolation": "In use by another program",
   "scan.skip.notFound": "Disappeared during scan",

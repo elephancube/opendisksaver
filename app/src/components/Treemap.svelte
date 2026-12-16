@@ -4,7 +4,7 @@
   import type { TreemapNode } from '../lib/bindings/TreemapNode';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
-  import { fileColor, hitTest, layoutNested, type LayoutRect } from '../lib/treemap/nested';
+  import { hitTest, layoutNested, rectFileColor, type LayoutRect } from '../lib/treemap/nested';
 
   const HEADER = 16;
 
@@ -77,7 +77,7 @@
   function fill(r: LayoutRect): string {
     switch (r.kind) {
       case 'file':
-        return fileColor(r.name);
+        return rectFileColor(r);
       case 'linkExtra':
         return '#56b4e9';
       case 'unexpanded':

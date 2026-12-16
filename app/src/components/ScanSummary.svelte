@@ -3,24 +3,9 @@
   import { formatElapsed } from '../lib/scan';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
 
-  export type SkipReasonKey =
-    'accessDenied' | 'sharingViolation' | 'notFound' | 'pathTooLong' | 'other';
+  let { summary }: { summary: ScanSummary } = $props();
 
-  /** Optional extras the backend may report beyond the base summary. */
-  export interface SummaryExtras {
-    skippedByReason?: Partial<Record<SkipReasonKey, number>>;
-    notFollowedLinks?: number;
-    cloudUnexpanded?: number;
-  }
-
-  let { summary, extras = {} }: { summary: ScanSummary; extras?: SummaryExtras } = $props();
-
-  const reasons = $derived(
-    Object.entries(extras.skippedByReason ?? {}).filter(([, n]) => (n ?? 0) > 0) as [
-      SkipReasonKey,
-      number,
-    ][],
-  );
+  const reasons = $derived(summary.skippedByReason.filter((r) => r.count > 0));
 </script>
 
 <section class="summary">
@@ -42,19 +27,23 @@
     <dd>{fmt.bytes(summary.totals.bytesAllocated)}</dd>
     <dt>{t('scan.summary.skipped')}</dt>
     <dd>{fmt.number(summary.skipped)}</dd>
-    {#if extras.notFollowedLinks !== undefined}
+    {#if summary.notFollowedLinks > 0}
       <dt>{t('scan.summary.notFollowed')}</dt>
-      <dd>{fmt.number(extras.notFollowedLinks)}</dd>
+      <dd>{fmt.number(summary.notFollowedLinks)}</dd>
     {/if}
-    {#if extras.cloudUnexpanded !== undefined}
+    {#if summary.unexpandedDirs > 0}
       <dt>{t('scan.summary.cloudUnexpanded')}</dt>
-      <dd>{fmt.number(extras.cloudUnexpanded)}</dd>
+      <dd>{fmt.number(summary.unexpandedDirs)}</dd>
+    {/if}
+    {#if summary.unknownReparse > 0}
+      <dt>{t('scan.summary.unknownReparse')}</dt>
+      <dd>{fmt.number(summary.unknownReparse)}</dd>
     {/if}
   </dl>
   {#if reasons.length > 0}
     <h4>{t('scan.summary.skippedReasons')}</h4>
     <ul>
-      {#each reasons as [reason, count] (reason)}
+      {#each reasons as { reason, count } (reason)}
         <li>{t(`scan.skip.${reason}` as MessageKey)}: {fmt.number(count)}</li>
       {/each}
     </ul>

@@ -22,6 +22,8 @@ export interface LayoutRect extends Rect {
   name: string;
   size: number;
   otherCount: number | null;
+  cloud: boolean;
+  onlineOnly: boolean;
   /** True when children were laid out inside this rect. */
   framed: boolean;
 }
@@ -75,6 +77,8 @@ function place(
       name: node.name,
       size: node.size,
       otherCount: node.otherCount,
+      cloud: node.cloud,
+      onlineOnly: node.onlineOnly,
       framed,
     });
     if (framed) place(node, inner, depth + 1, o, out);
@@ -88,6 +92,18 @@ export function hitTest(rects: readonly LayoutRect[], x: number, y: number): Lay
     if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return r;
   }
   return null;
+}
+
+/** Colour of cloud placeholders that are still online-only (not occupying local data). */
+export const ONLINE_ONLY_COLOR = '#0072b2';
+/** Colour of cloud placeholders that are available locally. */
+export const CLOUD_COLOR = '#56b4e9';
+
+/** Fill for a laid-out file rect: cloud files get distinct colours, others by extension. */
+export function rectFileColor(r: Pick<LayoutRect, 'name' | 'cloud' | 'onlineOnly'>): string {
+  if (r.onlineOnly) return ONLINE_ONLY_COLOR;
+  if (r.cloud) return CLOUD_COLOR;
+  return fileColor(r.name);
 }
 
 const PALETTE = [

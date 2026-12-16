@@ -69,6 +69,10 @@ export const mockApi: Api = {
           durationMs: 0,
           totals,
           skipped: 0,
+          skippedByReason: [],
+          notFollowedLinks: 0,
+          unexpandedDirs: 0,
+          unknownReparse: 0,
           volumeLabel: 'Windows',
         },
       });
@@ -91,8 +95,12 @@ export const mockApi: Api = {
         kind: 'dir',
         children: [],
         otherCount: null,
+        cloud: false,
+        onlineOnly: false,
       })),
       otherCount: null,
+      cloud: false,
+      onlineOnly: false,
     }),
   getNode: (_scanId, node) => {
     const row = rows.find((r) => r.id === node) ?? rows[0]!;

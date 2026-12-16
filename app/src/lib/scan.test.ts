@@ -19,6 +19,10 @@ const summary: ScanSummary = {
   durationMs: 5,
   totals: snap,
   skipped: 1,
+  skippedByReason: [{ reason: 'accessDenied', count: 1 }],
+  notFollowedLinks: 0,
+  unexpandedDirs: 0,
+  unknownReparse: 0,
   volumeLabel: 'C',
 };
 const progress: ProgressEvent = { kind: 'progress', scanId: 1, snapshot: snap };

@@ -28,4 +28,12 @@ children: Array<TreemapNode>,
 /**
  * Number of folded items ("other" only).
  */
-otherCount: number | null, };
+otherCount: number | null, 
+/**
+ * Cloud placeholder file (false for directories and "other").
+ */
+cloud: boolean, 
+/**
+ * Online-only cloud file (false for directories and "other").
+ */
+onlineOnly: boolean, };

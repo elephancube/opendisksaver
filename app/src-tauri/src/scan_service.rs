@@ -13,7 +13,7 @@ use ods_core::aggregate::{AggregatedTree, aggregate};
 use ods_core::model::{OptionalColumns, VolumeInfo};
 use ods_core::scan::{
     CancelToken, DirBatch, ProgressSnapshot, RawEntry, ScanError, ScanOutcome, ScanProgress,
-    ScanRoot, ScanSink, Scanner, run_scan,
+    ScanRoot, ScanSink, Scanner, SkipReason, run_scan,
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -65,6 +65,19 @@ impl ScanResult {
             duration_ms: self.duration_ms,
             totals: self.totals,
             skipped: self.tree.outcome().skipped_total(),
+            skipped_by_reason: self
+                .tree
+                .outcome()
+                .skipped
+                .iter()
+                .map(|s| SkipReasonCount {
+                    reason: skip_code(s.reason).into(),
+                    count: s.count,
+                })
+                .collect(),
+            not_followed_links: self.tree.outcome().not_followed_links,
+            unexpanded_dirs: self.tree.outcome().unexpanded_dirs,
+            unknown_reparse: self.tree.outcome().unknown_reparse,
             volume_label: self.tree.volume().label.clone(),
         }
     }
@@ -82,7 +95,34 @@ pub struct ScanSummary {
     pub duration_ms: u64,
     pub totals: ProgressSnapshot,
     pub skipped: u64,
+    pub skipped_by_reason: Vec<SkipReasonCount>,
+    /// Links (junctions, symlinks, ...) not followed.
+    pub not_followed_links: u64,
+    /// Cloud folders not enumerated.
+    pub unexpanded_dirs: u64,
+    /// Directories with an unknown reparse tag, not followed.
+    pub unknown_reparse: u64,
     pub volume_label: String,
+}
+
+/// Skips for one reason; `reason` is a camelCase code (`accessDenied`, `sharingViolation`,
+/// `notFound`, `pathTooLong`, `other`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SkipReasonCount {
+    pub reason: String,
+    pub count: u64,
+}
+
+fn skip_code(r: SkipReason) -> &'static str {
+    match r {
+        SkipReason::AccessDenied => "accessDenied",
+        SkipReason::SharingViolation => "sharingViolation",
+        SkipReason::NotFound => "notFound",
+        SkipReason::PathTooLong => "pathTooLong",
+        SkipReason::Other(_) => "other",
+    }
 }
 
 /// Error as `{code, params}`; the UI maps `code` to a localized message.

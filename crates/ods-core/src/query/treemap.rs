@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use super::{MAX_TREEMAP_DEPTH, MAX_TREEMAP_ITEMS, NodeKind, QueryError, check, kind_of};
 use crate::aggregate::{AggregatedTree, SizeMode};
-use crate::model::NodeId;
+use crate::model::{NodeFlags, NodeId};
 
 /// Kind of a treemap node.
 #[derive(ts_rs::TS)]
@@ -56,6 +56,10 @@ pub struct TreemapNode {
     pub children: Vec<TreemapNode>,
     /// Number of folded items ("other" only).
     pub other_count: Option<u32>,
+    /// Cloud placeholder file (false for directories and "other").
+    pub cloud: bool,
+    /// Online-only cloud file (false for directories and "other").
+    pub online_only: bool,
 }
 
 struct Slot {
@@ -96,6 +100,8 @@ pub fn treemap(
             kind: kind_of(tree, node).into(),
             children: Vec::new(),
             other_count: None,
+            cloud: cloud_flags(tree, node).0,
+            online_only: cloud_flags(tree, node).1,
         },
         kids: Vec::new(),
     }];
@@ -129,6 +135,8 @@ pub fn treemap(
                         kind: kind_of(tree, c).into(),
                         children: Vec::new(),
                         other_count: None,
+                        cloud: cloud_flags(tree, c).0,
+                        online_only: cloud_flags(tree, c).1,
                     },
                     kids: Vec::new(),
                 });
@@ -147,6 +155,8 @@ pub fn treemap(
                         kind: TreemapKind::Other,
                         children: Vec::new(),
                         other_count: Some(rest.len() as u32),
+                        cloud: false,
+                        online_only: false,
                     },
                     kids: Vec::new(),
                 });
@@ -181,5 +191,20 @@ fn placeholder() -> TreemapNode {
         kind: TreemapKind::Other,
         children: Vec::new(),
         other_count: None,
+        cloud: false,
+        online_only: false,
     }
+}
+
+/// `(cloud, online_only)` of a file node; always false for directories.
+fn cloud_flags(tree: &AggregatedTree, id: NodeId) -> (bool, bool) {
+    let t = tree.table();
+    let f = t.flags(id);
+    if f.contains(NodeFlags::IS_DIR) {
+        return (false, false);
+    }
+    (
+        t.reparse_tag(id).is_cloud(),
+        f.contains(NodeFlags::ONLINE_ONLY),
+    )
 }

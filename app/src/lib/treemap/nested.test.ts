@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { TreemapNode } from '../bindings/TreemapNode';
-import { fileColor, hitTest, layoutNested, type LayoutRect } from './nested';
+import {
+  CLOUD_COLOR,
+  fileColor,
+  hitTest,
+  layoutNested,
+  ONLINE_ONLY_COLOR,
+  rectFileColor,
+  type LayoutRect,
+} from './nested';
 
 let nextId = 1;
 const file = (size: number, name = 'a.txt'): TreemapNode => ({
-  id: nextId++, name, size, kind: 'file', children: [], otherCount: null,
+  id: nextId++, name, size, kind: 'file', children: [], otherCount: null, cloud: false, onlineOnly: false,
 }); // prettier-ignore
 const dir = (children: TreemapNode[]): TreemapNode => ({
   id: nextId++,
@@ -13,9 +21,11 @@ const dir = (children: TreemapNode[]): TreemapNode => ({
   kind: 'dir',
   children,
   otherCount: null,
+  cloud: false,
+  onlineOnly: false,
 });
 const other = (size: number, n: number): TreemapNode => ({
-  id: null, name: '', size, kind: 'other', children: [], otherCount: n,
+  id: null, name: '', size, kind: 'other', children: [], otherCount: n, cloud: false, onlineOnly: false,
 }); // prettier-ignore
 
 const tree = dir([
@@ -97,5 +107,24 @@ describe('hitTest / fileColor', () => {
   it('is deterministic by extension', () => {
     expect(fileColor('A.JPG')).toBe(fileColor('b.png'));
     expect(fileColor('x.zip')).not.toBe(fileColor('x.png'));
+  });
+});
+
+describe('cloud colouring', () => {
+  it('propagates cloud flags into layout rects and colours them distinctly', () => {
+    const cloud: TreemapNode = { ...file(100, 'a.jpg'), cloud: true };
+    const online: TreemapNode = { ...file(100, 'b.jpg'), cloud: true, onlineOnly: true };
+    const rects = layoutNested(dir([cloud, online, file(100, 'c.jpg')]), {
+      x: 0,
+      y: 0,
+      w: 300,
+      h: 100,
+    });
+    const byName = (n: string) => rects.find((r) => r.name === n)!;
+    expect(byName('a.jpg').cloud).toBe(true);
+    expect(byName('b.jpg').onlineOnly).toBe(true);
+    expect(rectFileColor(byName('a.jpg'))).toBe(CLOUD_COLOR);
+    expect(rectFileColor(byName('b.jpg'))).toBe(ONLINE_ONLY_COLOR);
+    expect(rectFileColor(byName('c.jpg'))).toBe(fileColor('c.jpg'));
   });
 });
