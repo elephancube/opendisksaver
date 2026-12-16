@@ -12,6 +12,9 @@ workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
+proptest.workspace = true

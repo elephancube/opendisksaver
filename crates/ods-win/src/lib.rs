@@ -5,6 +5,7 @@
 
 pub mod single_instance;
 pub mod volume;
+pub mod walk;
 
 #[cfg(test)]
 mod tests {

@@ -23,6 +23,7 @@
 
 mod builder;
 pub mod mock;
+pub mod std_walk;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use serde::{Deserialize, Serialize};
 
 pub use builder::{BuiltTree, ChannelSink, ScanMessage, TreeBuilder};
+pub use std_walk::StdWalkScanner;
 
 use crate::attrs::{FileAttrs, ReparseTag};
 use crate::model::{
