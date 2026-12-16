@@ -14,9 +14,7 @@ describe('translate', () => {
   it('selects plural forms', () => {
     expect(translate('en', 'scan.volumeCount', { count: 1 })).toBe('1 drive found');
     expect(translate('en', 'scan.volumeCount', { count: 2 })).toBe('2 drives found');
-    expect(translate('ja', 'scan.volumeCount', { count: 1 })).toBe(
-      '1 個のドライブが見つかりました',
-    );
+    expect(translate('ja', 'scan.volumeCount', { count: 1 })).toBe('1個のドライブが見つかりました');
   });
   it('falls back to en, then to the key', () => {
     const catalog = { en: { 'error.pathNotFound': 'nf {path}' }, ja: {} };
