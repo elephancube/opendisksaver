@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod logging;
+mod scan_service;
 
 fn main() {
     // Held for the lifetime of `main` so the single-instance mutex stays owned.

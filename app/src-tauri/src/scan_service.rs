@@ -1,0 +1,492 @@
+//! Scan service (plan M1-08): runs one scan at a time on a background thread, throttles
+//! progress events, and keeps the latest completed result keyed by a monotonic [`ScanId`].
+//! The scanner is injected by the caller (M1-10 picks `WalkScanner` / `StdWalkScanner`).
+
+// TODO(M1-10): remove once the Tauri commands use the service.
+#![allow(dead_code)]
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ods_core::scan::{
+    CancelToken, ProgressSnapshot, ScanError, ScanProgress, ScanRoot, ScanTree, Scanner, run_scan,
+};
+use serde::Serialize;
+
+/// Interval between progress events.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Identifier of one scan; increases monotonically within a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ScanId(pub u64);
+
+/// How the volume was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanMethod {
+    /// Directory walk (no elevation needed).
+    Walk,
+    /// MFT read via the elevated helper.
+    Mft,
+}
+
+/// A completed scan: the tree plus metadata.
+#[derive(Debug)]
+pub struct ScanResult {
+    pub scan_id: ScanId,
+    pub tree: ScanTree,
+    /// TODO: detect real elevation once the MFT helper exists; always false for now.
+    pub elevated: bool,
+    pub method: ScanMethod,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub duration_ms: u64,
+    /// Final counters of the scan.
+    pub totals: ProgressSnapshot,
+}
+
+impl ScanResult {
+    /// The serializable summary sent to the UI.
+    pub fn summary(&self) -> ScanSummary {
+        ScanSummary {
+            elevated: self.elevated,
+            method: self.method,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: self.finished_at_ms,
+            duration_ms: self.duration_ms,
+            totals: self.totals,
+            skipped: self.tree.outcome.skipped_total(),
+            volume_label: self.tree.volume.label.clone(),
+        }
+    }
+}
+
+/// Serializable summary of a completed scan.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSummary {
+    pub elevated: bool,
+    pub method: ScanMethod,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub duration_ms: u64,
+    pub totals: ProgressSnapshot,
+    pub skipped: u64,
+    pub volume_label: String,
+}
+
+/// Error as `{code, params}`; the UI maps `code` to a localized message.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ErrorPayload {
+    pub code: String,
+    pub params: serde_json::Value,
+}
+
+impl ErrorPayload {
+    fn new(code: &str, params: serde_json::Value) -> Self {
+        Self {
+            code: code.into(),
+            params,
+        }
+    }
+}
+
+impl From<&ScanError> for ErrorPayload {
+    fn from(e: &ScanError) -> Self {
+        use serde_json::json;
+        match e {
+            ScanError::Cancelled => Self::new("scan.cancelled", json!({})),
+            ScanError::VolumeLocked => Self::new("scan.volumeLocked", json!({})),
+            ScanError::RootInaccessible(r) => Self::new(
+                "scan.rootInaccessible",
+                json!({ "reason": format!("{r:?}") }),
+            ),
+            other => Self::new("scan.failed", json!({ "message": other.to_string() })),
+        }
+    }
+}
+
+/// Events delivered to the `on_progress` callback.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProgressEvent {
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        scan_id: ScanId,
+        snapshot: ProgressSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    Completed {
+        scan_id: ScanId,
+        summary: ScanSummary,
+    },
+    #[serde(rename_all = "camelCase")]
+    Cancelled { scan_id: ScanId },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        scan_id: ScanId,
+        error: ErrorPayload,
+    },
+}
+
+/// Errors of the service itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ServiceError {
+    /// A scan is already running.
+    #[error("a scan is already running")]
+    Busy,
+}
+
+impl ServiceError {
+    /// `{code, params}` form.
+    pub fn payload(&self) -> ErrorPayload {
+        match self {
+            Self::Busy => ErrorPayload::new("scan.busy", serde_json::json!({})),
+        }
+    }
+}
+
+struct Running {
+    id: ScanId,
+    cancel: CancelToken,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_id: u64,
+    running: Option<Running>,
+    latest: Option<Arc<ScanResult>>,
+}
+
+/// Runs scans one at a time and stores the latest result.
+#[derive(Clone, Default)]
+pub struct ScanService {
+    inner: Arc<Mutex<Inner>>,
+}
+
+fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl ScanService {
+    /// A service with no scan and no result.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts scanning `root` on a background thread. `on_progress` is called from background
+    /// threads: `Progress` about every [`PROGRESS_INTERVAL`], then exactly one final event.
+    pub fn start(
+        &self,
+        scanner: Arc<dyn Scanner>,
+        method: ScanMethod,
+        root: impl Into<PathBuf>,
+        on_progress: impl Fn(ProgressEvent) + Send + 'static,
+    ) -> Result<ScanId, ServiceError> {
+        let cancel = CancelToken::new();
+        let id = {
+            let mut g = lock(&self.inner);
+            if g.running.is_some() {
+                return Err(ServiceError::Busy);
+            }
+            g.next_id += 1;
+            let id = ScanId(g.next_id);
+            g.running = Some(Running {
+                id,
+                cancel: cancel.clone(),
+            });
+            id
+        };
+        let inner = Arc::clone(&self.inner);
+        let root = ScanRoot::new(root);
+        let spawned = std::thread::Builder::new()
+            .name("ods-scan".into())
+            .spawn(move || worker(inner, id, scanner, method, root, cancel, on_progress));
+        if let Err(e) = spawned {
+            lock(&self.inner).running = None;
+            tracing::error!("failed to spawn scan thread: {e}");
+            // Treat as busy-free failure; the caller can retry.
+            return Err(ServiceError::Busy);
+        }
+        Ok(id)
+    }
+
+    /// Requests cancellation of the running scan (no-op when idle).
+    pub fn cancel(&self) {
+        if let Some(r) = &lock(&self.inner).running {
+            r.cancel.cancel();
+        }
+    }
+
+    /// Id of the running scan, if any.
+    pub fn running(&self) -> Option<ScanId> {
+        lock(&self.inner).running.as_ref().map(|r| r.id)
+    }
+
+    /// The result of `id`, only while it is the latest completed scan.
+    pub fn result(&self, id: ScanId) -> Option<Arc<ScanResult>> {
+        lock(&self.inner)
+            .latest
+            .as_ref()
+            .filter(|r| r.scan_id == id)
+            .cloned()
+    }
+}
+
+fn worker(
+    inner: Arc<Mutex<Inner>>,
+    id: ScanId,
+    scanner: Arc<dyn Scanner>,
+    method: ScanMethod,
+    root: ScanRoot,
+    cancel: CancelToken,
+    on_progress: impl Fn(ProgressEvent) + Send + 'static,
+) {
+    let on_progress = Arc::new(Mutex::new(on_progress));
+    let emit = {
+        let f = Arc::clone(&on_progress);
+        move |ev: ProgressEvent| (f.lock().unwrap_or_else(PoisonError::into_inner))(ev)
+    };
+    let progress = Arc::new(ScanProgress::new());
+    let started_at_ms = now_ms();
+    let clock = Instant::now();
+
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let ticker = {
+        let progress = Arc::clone(&progress);
+        let emit = emit.clone();
+        std::thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(PROGRESS_INTERVAL) {
+                emit(ProgressEvent::Progress {
+                    scan_id: id,
+                    snapshot: progress.snapshot(),
+                });
+            }
+        })
+    };
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        run_scan(scanner.as_ref(), &root, &progress, &cancel)
+    }));
+    drop(stop_tx);
+    let _ = ticker.join();
+
+    let event = match outcome {
+        Ok(Ok(tree)) => {
+            // HOOK(M1-04): apply `ods_core::aggregate` to `tree` here (sizes roll-up, hardlink
+            // merge) before it is stored.
+            let result = Arc::new(ScanResult {
+                scan_id: id,
+                tree,
+                elevated: false, // TODO: detect real elevation once the MFT helper exists.
+                method,
+                started_at_ms,
+                finished_at_ms: now_ms(),
+                duration_ms: clock.elapsed().as_millis() as u64,
+                totals: progress.snapshot(),
+            });
+            let summary = result.summary();
+            lock(&inner).latest = Some(result);
+            ProgressEvent::Completed {
+                scan_id: id,
+                summary,
+            }
+        }
+        Ok(Err(ScanError::Cancelled)) => ProgressEvent::Cancelled { scan_id: id },
+        Ok(Err(e)) => {
+            tracing::warn!("scan {id:?} failed: {e}");
+            ProgressEvent::Failed {
+                scan_id: id,
+                error: (&e).into(),
+            }
+        }
+        Err(_) => ProgressEvent::Failed {
+            scan_id: id,
+            error: ErrorPayload::new("scan.failed", serde_json::json!({ "message": "panic" })),
+        },
+    };
+    lock(&inner).running = None;
+    emit(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ods_core::model::VolumeInfo;
+    use ods_core::scan::mock::{MockScanner, dir, file, mock_volume};
+    use ods_core::scan::{ScanOutcome, ScanSink};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn mock(cancel_after: Option<usize>) -> MockScanner {
+        let tree = dir("root", [dir("a", [file("x", 10)]), file("y", 5)]);
+        let m = MockScanner::new(mock_volume(true), tree);
+        match cancel_after {
+            Some(n) => m.cancel_after_dirs(n),
+            None => m,
+        }
+    }
+
+    /// Blocks in `scan` until released, then delegates to the inner mock.
+    struct Gated {
+        inner: MockScanner,
+        gate: Mutex<Receiver<()>>,
+    }
+
+    impl Scanner for Gated {
+        fn volume(&self) -> &VolumeInfo {
+            self.inner.volume()
+        }
+        fn scan(
+            &self,
+            root: &ScanRoot,
+            sink: &dyn ScanSink,
+            progress: &ScanProgress,
+            cancel: &CancelToken,
+        ) -> Result<ScanOutcome, ScanError> {
+            let _ = self.gate.lock().unwrap().recv_timeout(WAIT);
+            self.inner.scan(root, sink, progress, cancel)
+        }
+    }
+
+    fn gated() -> (Arc<Gated>, Sender<()>) {
+        let (tx, rx) = channel();
+        let g = Gated {
+            inner: mock(None),
+            gate: Mutex::new(rx),
+        };
+        (Arc::new(g), tx)
+    }
+
+    fn collector() -> (
+        impl Fn(ProgressEvent) + Send + 'static,
+        Receiver<ProgressEvent>,
+    ) {
+        let (tx, rx) = channel();
+        (move |e| drop(tx.send(e)), rx)
+    }
+
+    fn is_final(e: &ProgressEvent) -> bool {
+        !matches!(e, ProgressEvent::Progress { .. })
+    }
+
+    fn final_event(rx: &Receiver<ProgressEvent>) -> (usize, ProgressEvent) {
+        let mut progress = 0;
+        loop {
+            let e = rx.recv_timeout(WAIT).expect("final event");
+            if is_final(&e) {
+                return (progress, e);
+            }
+            progress += 1;
+        }
+    }
+
+    #[test]
+    fn completes_with_progress_and_result() {
+        let svc = ScanService::new();
+        let (g, release) = gated();
+        let (cb, rx) = collector();
+        let id = svc.start(g, ScanMethod::Walk, "C:\\", cb).unwrap();
+        // Wait for a throttled progress event while the scanner is blocked.
+        let first = rx.recv_timeout(WAIT).unwrap();
+        assert!(matches!(first, ProgressEvent::Progress { scan_id, .. } if scan_id == id));
+        release.send(()).unwrap();
+        let (_, ev) = final_event(&rx);
+        let ProgressEvent::Completed { scan_id, summary } = ev else {
+            panic!("expected Completed, got {ev:?}");
+        };
+        assert_eq!(scan_id, id);
+        assert_eq!(summary.method, ScanMethod::Walk);
+        assert!(!summary.elevated);
+        assert_eq!(summary.totals.files, 2);
+        let r = svc.result(id).expect("result stored");
+        assert_eq!(r.scan_id, id);
+        assert_eq!(svc.running(), None);
+        let json = serde_json::to_value(ProgressEvent::Cancelled { scan_id: id }).unwrap();
+        assert_eq!(json["kind"], "cancelled");
+        assert_eq!(json["scanId"], id.0);
+    }
+
+    #[test]
+    fn cancel_yields_cancelled_and_no_result() {
+        let svc = ScanService::new();
+        let (g, release) = gated();
+        let (cb, rx) = collector();
+        let id = svc.start(g, ScanMethod::Walk, "C:\\", cb).unwrap();
+        svc.cancel();
+        release.send(()).unwrap();
+        let (_, ev) = final_event(&rx);
+        assert_eq!(ev, ProgressEvent::Cancelled { scan_id: id });
+        assert!(svc.result(id).is_none());
+        assert_eq!(svc.running(), None);
+    }
+
+    #[test]
+    fn mock_cancel_after_dirs_is_cancelled() {
+        let svc = ScanService::new();
+        let (cb, rx) = collector();
+        let id = svc
+            .start(Arc::new(mock(Some(1))), ScanMethod::Walk, "C:\\", cb)
+            .unwrap();
+        let (_, ev) = final_event(&rx);
+        assert_eq!(ev, ProgressEvent::Cancelled { scan_id: id });
+    }
+
+    #[test]
+    fn second_start_is_busy() {
+        let svc = ScanService::new();
+        let (g, release) = gated();
+        let (cb, rx) = collector();
+        svc.start(g, ScanMethod::Walk, "C:\\", cb).unwrap();
+        let (cb2, _rx2) = collector();
+        let err = svc
+            .start(Arc::new(mock(None)), ScanMethod::Walk, "C:\\", cb2)
+            .unwrap_err();
+        assert_eq!(err, ServiceError::Busy);
+        assert_eq!(err.payload().code, "scan.busy");
+        release.send(()).unwrap();
+        final_event(&rx);
+        // Idle again: a new scan can start.
+        let (cb3, rx3) = collector();
+        svc.start(Arc::new(mock(None)), ScanMethod::Walk, "C:\\", cb3)
+            .unwrap();
+        final_event(&rx3);
+    }
+
+    #[test]
+    fn stale_scan_id_is_rejected() {
+        let svc = ScanService::new();
+        let (cb, rx) = collector();
+        let first = svc
+            .start(Arc::new(mock(None)), ScanMethod::Walk, "C:\\", cb)
+            .unwrap();
+        final_event(&rx);
+        assert!(svc.result(first).is_some());
+        let (cb, rx) = collector();
+        let second = svc
+            .start(Arc::new(mock(None)), ScanMethod::Mft, "C:\\", cb)
+            .unwrap();
+        assert!(second > first);
+        final_event(&rx);
+        assert!(svc.result(first).is_none());
+        assert_eq!(svc.result(second).unwrap().method, ScanMethod::Mft);
+    }
+
+    #[test]
+    fn error_payload_codes() {
+        let p = ErrorPayload::from(&ScanError::VolumeLocked);
+        assert_eq!(p.code, "scan.volumeLocked");
+        let p = ErrorPayload::from(&ScanError::Cancelled);
+        assert_eq!(p.code, "scan.cancelled");
+    }
+}
