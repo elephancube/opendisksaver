@@ -1,0 +1,8 @@
+# ts-rs bindings (see `app/src/lib/bindings`). Regenerate with:
+#   cargo test -p ods-core -p opendisksaver export_bindings
+[env]
+# Exported TypeScript goes here (relative to the directory containing `.cargo`).
+TS_RS_EXPORT_DIR = { value = "app/src/lib/bindings", relative = true, force = true }
+# Emit `number` (not `bigint`) for u64/i64: all values we send (sizes, timestamps, counters)
+# stay below 2^53, and JSON.parse yields plain numbers anyway.
+TS_RS_LARGE_INT = { value = "number", force = true }

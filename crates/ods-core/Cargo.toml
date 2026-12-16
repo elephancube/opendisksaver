@@ -13,6 +13,7 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
+ts-rs.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

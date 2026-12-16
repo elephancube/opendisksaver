@@ -7,6 +7,8 @@ use crate::aggregate::{AggregatedTree, SizeMode};
 use crate::model::NodeId;
 
 /// Kind of a treemap node.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TreemapKind {
@@ -37,6 +39,8 @@ impl From<NodeKind> for TreemapKind {
 }
 
 /// One rectangle of the treemap.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreemapNode {

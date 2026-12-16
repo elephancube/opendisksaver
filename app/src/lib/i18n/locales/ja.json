@@ -24,5 +24,13 @@
   "error.accessDenied": "アクセスが拒否されました: {path}",
   "error.pathNotFound": "パスが見つかりません: {path}",
   "error.volumeLocked": "このドライブはロックされています（BitLocker など）。",
-  "error.cancelled": "操作がキャンセルされました。"
+  "error.cancelled": "操作がキャンセルされました。",
+  "error.scan.stale": "スキャン結果が古くなりました。もう一度スキャンしてください。",
+  "error.scan.busy": "すでにスキャンを実行中です。",
+  "error.scan.failed": "スキャンに失敗しました。もう一度お試しください。",
+  "error.scan.volumeLocked": "このドライブはロックされています（BitLocker など）。",
+  "error.scan.volumeNotFound": "選択したドライブが見つかりません。",
+  "error.scan.rootInaccessible": "ドライブを読み取れませんでした。",
+  "error.scan.cancelled": "スキャンがキャンセルされました。",
+  "error.invalidNode": "その項目はスキャン結果に存在しません。"
 }

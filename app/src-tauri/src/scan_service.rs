@@ -1,9 +1,7 @@
 //! Scan service (plan M1-08): runs one scan at a time on a background thread, throttles
 //! progress events, and keeps the latest completed result keyed by a monotonic [`ScanId`].
-//! The scanner is injected by the caller (M1-10 picks `WalkScanner` / `StdWalkScanner`).
-
-// TODO(M1-10): remove once the Tauri commands use the service.
-#![allow(dead_code)]
+//! The scanner is injected by the caller (`commands` picks `WalkScanner` / `StdWalkScanner`).
+//! Finished scans are aggregated (`ods_core::aggregate`) before they are stored.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -11,25 +9,32 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ods_core::aggregate::{AggregatedTree, aggregate};
+use ods_core::model::{OptionalColumns, VolumeInfo};
 use ods_core::scan::{
-    CancelToken, ProgressSnapshot, ScanError, ScanProgress, ScanRoot, ScanTree, Scanner, run_scan,
+    CancelToken, DirBatch, ProgressSnapshot, RawEntry, ScanError, ScanOutcome, ScanProgress,
+    ScanRoot, ScanSink, Scanner, run_scan,
 };
 use serde::Serialize;
+use ts_rs::TS;
 
 /// Interval between progress events.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Identifier of one scan; increases monotonically within a process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, TS)]
+#[ts(export)]
 pub struct ScanId(pub u64);
 
 /// How the volume was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
+#[ts(export)]
 pub enum ScanMethod {
     /// Directory walk (no elevation needed).
     Walk,
     /// MFT read via the elevated helper.
+    #[allow(dead_code)] // constructed once the MFT helper exists (M2); used in tests
     Mft,
 }
 
@@ -37,8 +42,9 @@ pub enum ScanMethod {
 #[derive(Debug)]
 pub struct ScanResult {
     pub scan_id: ScanId,
-    pub tree: ScanTree,
-    /// TODO: detect real elevation once the MFT helper exists; always false for now.
+    /// Aggregated tree (hardlinks merged, directory totals, sorted children).
+    pub tree: AggregatedTree,
+    /// Whether the process was elevated when the scan ran.
     pub elevated: bool,
     pub method: ScanMethod,
     pub started_at_ms: u64,
@@ -58,15 +64,16 @@ impl ScanResult {
             finished_at_ms: self.finished_at_ms,
             duration_ms: self.duration_ms,
             totals: self.totals,
-            skipped: self.tree.outcome.skipped_total(),
-            volume_label: self.tree.volume.label.clone(),
+            skipped: self.tree.outcome().skipped_total(),
+            volume_label: self.tree.volume().label.clone(),
         }
     }
 }
 
 /// Serializable summary of a completed scan.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ScanSummary {
     pub elevated: bool,
     pub method: ScanMethod,
@@ -79,14 +86,16 @@ pub struct ScanSummary {
 }
 
 /// Error as `{code, params}`; the UI maps `code` to a localized message.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
 pub struct ErrorPayload {
     pub code: String,
+    #[ts(type = "Record<string, string | number>")]
     pub params: serde_json::Value,
 }
 
 impl ErrorPayload {
-    fn new(code: &str, params: serde_json::Value) -> Self {
+    pub(crate) fn new(code: &str, params: serde_json::Value) -> Self {
         Self {
             code: code.into(),
             params,
@@ -110,8 +119,9 @@ impl From<&ScanError> for ErrorPayload {
 }
 
 /// Events delivered to the `on_progress` callback.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
 pub enum ProgressEvent {
     #[serde(rename_all = "camelCase")]
     Progress {
@@ -138,6 +148,9 @@ pub enum ServiceError {
     /// A scan is already running.
     #[error("a scan is already running")]
     Busy,
+    /// The scan thread could not be started (OS resource exhaustion).
+    #[error("failed to start the scan thread")]
+    Spawn,
 }
 
 impl ServiceError {
@@ -145,11 +158,13 @@ impl ServiceError {
     pub fn payload(&self) -> ErrorPayload {
         match self {
             Self::Busy => ErrorPayload::new("scan.busy", serde_json::json!({})),
+            Self::Spawn => ErrorPayload::new("scan.failed", serde_json::json!({})),
         }
     }
 }
 
 struct Running {
+    #[allow(dead_code)] // read by `running()` (tests); kept for diagnostics
     id: ScanId,
     cancel: CancelToken,
 }
@@ -207,15 +222,14 @@ impl ScanService {
             id
         };
         let inner = Arc::clone(&self.inner);
-        let root = ScanRoot::new(root);
+        let root = root.into();
         let spawned = std::thread::Builder::new()
             .name("ods-scan".into())
             .spawn(move || worker(inner, id, scanner, method, root, cancel, on_progress));
         if let Err(e) = spawned {
             lock(&self.inner).running = None;
             tracing::error!("failed to spawn scan thread: {e}");
-            // Treat as busy-free failure; the caller can retry.
-            return Err(ServiceError::Busy);
+            return Err(ServiceError::Spawn);
         }
         Ok(id)
     }
@@ -228,6 +242,7 @@ impl ScanService {
     }
 
     /// Id of the running scan, if any.
+    #[allow(dead_code)] // used by tests
     pub fn running(&self) -> Option<ScanId> {
         lock(&self.inner).running.as_ref().map(|r| r.id)
     }
@@ -242,12 +257,59 @@ impl ScanService {
     }
 }
 
+/// Scanner decorator that reports the scan root under a fixed name (the mount path, e.g.
+/// `C:\`). The walk scanners report an empty root name; without this, paths built from the
+/// tree would lack the drive prefix. Everything else is delegated unchanged.
+struct RootNamed {
+    inner: Arc<dyn Scanner>,
+    name: String,
+}
+
+struct RootNamedSink<'a> {
+    inner: &'a dyn ScanSink,
+    name: &'a str,
+}
+
+impl ScanSink for RootNamedSink<'_> {
+    fn root(&self, _name: &[u8], entry: RawEntry) -> Result<(), ScanError> {
+        self.inner.root(self.name.as_bytes(), entry)
+    }
+
+    fn batch(&self, batch: DirBatch) -> Result<(), ScanError> {
+        self.inner.batch(batch)
+    }
+}
+
+impl Scanner for RootNamed {
+    fn volume(&self) -> &VolumeInfo {
+        self.inner.volume()
+    }
+
+    fn columns(&self) -> OptionalColumns {
+        self.inner.columns()
+    }
+
+    fn scan(
+        &self,
+        root: &ScanRoot,
+        sink: &dyn ScanSink,
+        progress: &ScanProgress,
+        cancel: &CancelToken,
+    ) -> Result<ScanOutcome, ScanError> {
+        let sink = RootNamedSink {
+            inner: sink,
+            name: &self.name,
+        };
+        self.inner.scan(root, &sink, progress, cancel)
+    }
+}
+
 fn worker(
     inner: Arc<Mutex<Inner>>,
     id: ScanId,
     scanner: Arc<dyn Scanner>,
     method: ScanMethod,
-    root: ScanRoot,
+    root: PathBuf,
     cancel: CancelToken,
     on_progress: impl Fn(ProgressEvent) + Send + 'static,
 ) {
@@ -274,20 +336,25 @@ fn worker(
         })
     };
 
+    // Name the root node after the mount path so `query::path_of` yields full paths.
+    let scanner = RootNamed {
+        inner: scanner,
+        name: root.to_string_lossy().into_owned(),
+    };
+    let scan_root = ScanRoot::new(root);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run_scan(scanner.as_ref(), &root, &progress, &cancel)
+        run_scan(&scanner, &scan_root, &progress, &cancel)
     }));
     drop(stop_tx);
     let _ = ticker.join();
 
     let event = match outcome {
         Ok(Ok(tree)) => {
-            // HOOK(M1-04): apply `ods_core::aggregate` to `tree` here (sizes roll-up, hardlink
-            // merge) before it is stored.
+            let tree = aggregate(tree);
             let result = Arc::new(ScanResult {
                 scan_id: id,
                 tree,
-                elevated: false, // TODO: detect real elevation once the MFT helper exists.
+                elevated: crate::platform::is_elevated(),
                 method,
                 started_at_ms,
                 finished_at_ms: now_ms(),

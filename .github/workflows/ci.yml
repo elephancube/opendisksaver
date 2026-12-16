@@ -43,9 +43,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace
-      # Enabled from M1 (ts-rs generated bindings must be committed):
-      # - name: Check ts-rs bindings are up to date
-      #   run: git diff --exit-code -- app/src/lib/bindings
+      - name: Check ts-rs bindings are up to date
+        shell: bash
+        run: |
+          cargo test -p ods-core -p opendisksaver export_bindings
+          git diff --exit-code -- app/src/lib/bindings
+          test -z "$(git ls-files --others --exclude-standard app/src/lib/bindings)"
 
   macos:
     runs-on: macos-latest

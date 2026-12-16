@@ -1,12 +1,117 @@
-import type { Api, VolumeInfo } from './api';
+import type { Api, NodeRow, TreemapNode, VolumeEntry } from './api';
 
 const GB = 1024 ** 3;
 
-const volumes: VolumeInfo[] = [
-  { id: 'C:', label: 'Windows', fsKind: 'NTFS', total: 476 * GB, free: 132 * GB, locked: false },
-  { id: 'D:', label: 'Data', fsKind: 'ReFS', total: 931 * GB, free: 640 * GB, locked: true },
+const volumes: VolumeEntry[] = [
+  {
+    info: {
+      guid: '\\\\?\\Volume{00000000-0000-0000-0000-00000000000c}\\',
+      serial: 1,
+      fsKind: 'ntfs',
+      fsIdStable: true,
+      label: 'Windows',
+      total: 476 * GB,
+      free: 132 * GB,
+    },
+    mountPath: 'C:\\',
+    driveType: 'fixed',
+    locked: false,
+  },
+  {
+    info: {
+      guid: '\\\\?\\Volume{00000000-0000-0000-0000-00000000000d}\\',
+      serial: 2,
+      fsKind: 'refs',
+      fsIdStable: true,
+      label: 'Data',
+      total: 931 * GB,
+      free: 640 * GB,
+    },
+    mountPath: 'D:\\',
+    driveType: 'fixed',
+    locked: true,
+  },
 ];
 
+const rows: NodeRow[] = [
+  { id: 1, name: 'Users', size: 30 * GB },
+  { id: 2, name: 'Windows', size: 20 * GB },
+].map(({ id, name, size }) => ({
+  id,
+  name,
+  kind: 'dir',
+  logical: size,
+  allocated: size,
+  fileCount: 100,
+  dirCount: 10,
+  modified: null,
+  cloud: false,
+  onlineOnly: false,
+  hasChildren: false,
+}));
+
+const SCAN_ID = 1;
+
 export const mockApi: Api = {
-  listVolumes: () => Promise.resolve(volumes.map((v) => ({ ...v }))),
+  appInfo: () => Promise.resolve({ version: '0.0.0-mock', elevated: false, os: 'mock' }),
+  listVolumes: () => Promise.resolve(structuredClone(volumes)),
+  scanStart(_mountPath, onProgress) {
+    const totals = { files: 0, dirs: 0, bytesLogical: 0, bytesAllocated: 0, skipped: 0 };
+    setTimeout(() => {
+      onProgress({
+        kind: 'completed',
+        scanId: SCAN_ID,
+        summary: {
+          elevated: false,
+          method: 'walk',
+          startedAtMs: 0,
+          finishedAtMs: 0,
+          durationMs: 0,
+          totals,
+          skipped: 0,
+          volumeLabel: 'Windows',
+        },
+      });
+    }, 0);
+    return Promise.resolve(SCAN_ID);
+  },
+  scanCancel: () => Promise.resolve(),
+  getChildren: (_scanId, _node, _mode, _sort, offset, limit) =>
+    Promise.resolve({ items: rows.slice(offset, offset + limit), total: rows.length, offset }),
+  getTreemap: (_scanId, node) =>
+    Promise.resolve<TreemapNode>({
+      id: node,
+      name: 'C:\\',
+      size: rows.reduce((a, r) => a + r.logical, 0),
+      kind: 'dir',
+      children: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        size: r.logical,
+        kind: 'dir',
+        children: [],
+        otherCount: null,
+      })),
+      otherCount: null,
+    }),
+  getNode: (_scanId, node) => {
+    const row = rows.find((r) => r.id === node) ?? rows[0]!;
+    return Promise.resolve({
+      row,
+      path: `C:\\${row.name}`,
+      names: [`C:\\${row.name}`],
+      linkOwner: null,
+      attrs: 16,
+      reparseTag: 0,
+      created: null,
+      modified: null,
+      accessed: null,
+      linkCount: null,
+    });
+  },
+  getBreadcrumbs: (_scanId, node) =>
+    Promise.resolve([
+      { id: 0, name: 'C:\\' },
+      ...rows.filter((r) => r.id === node).map((r) => ({ id: r.id, name: r.name })),
+    ]),
 };

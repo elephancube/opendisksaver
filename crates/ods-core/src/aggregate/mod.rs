@@ -37,6 +37,8 @@ use crate::scan::{ScanOutcome, ScanTree};
 mod tests;
 
 /// Which size to show and sort by.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SizeMode {

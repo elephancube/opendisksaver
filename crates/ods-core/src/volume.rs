@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::{FsKind, VolumeInfo};
 
 /// Kind of drive as reported by the OS.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DriveType {
@@ -38,6 +40,8 @@ impl DriveType {
 }
 
 /// A volume as presented to the UI: [`VolumeInfo`] plus where it is mounted.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeEntry {

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 /// File system kind of a volume.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FsKind {
@@ -44,6 +46,8 @@ impl FsKind {
 }
 
 /// Description of one volume being scanned.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeInfo {

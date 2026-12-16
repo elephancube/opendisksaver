@@ -1,7 +1,9 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
 mod logging;
+mod platform;
 mod scan_service;
 
 fn main() {
@@ -34,6 +36,17 @@ fn main() {
     );
 
     tauri::Builder::default()
+        .manage(scan_service::ScanService::new())
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::list_volumes,
+            commands::scan_start,
+            commands::scan_cancel,
+            commands::get_children,
+            commands::get_treemap,
+            commands::get_node,
+            commands::get_breadcrumbs,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDiskSaver");
 }

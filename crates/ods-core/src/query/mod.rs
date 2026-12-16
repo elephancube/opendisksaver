@@ -36,6 +36,8 @@ pub enum QueryError {
 }
 
 /// Row order of [`children`].
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SortKey {
@@ -52,6 +54,8 @@ pub enum SortKey {
 }
 
 /// What a row is.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NodeKind {
@@ -68,6 +72,8 @@ pub enum NodeKind {
 }
 
 /// One row of the folder tree.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeRow {
@@ -96,6 +102,8 @@ pub struct NodeRow {
 }
 
 /// A page of rows.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page<T> {
@@ -108,6 +116,8 @@ pub struct Page<T> {
 }
 
 /// Breadcrumb entry.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Crumb {
@@ -118,6 +128,8 @@ pub struct Crumb {
 }
 
 /// Details of one node.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeDetails {

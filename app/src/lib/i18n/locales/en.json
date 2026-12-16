@@ -24,5 +24,13 @@
   "error.accessDenied": "Access denied: {path}",
   "error.pathNotFound": "Path not found: {path}",
   "error.volumeLocked": "This drive is locked (for example by BitLocker).",
-  "error.cancelled": "The operation was cancelled."
+  "error.cancelled": "The operation was cancelled.",
+  "error.scan.stale": "The scan result is out of date. Please scan again.",
+  "error.scan.busy": "A scan is already running.",
+  "error.scan.failed": "The scan failed. Please try again.",
+  "error.scan.volumeLocked": "This drive is locked (for example by BitLocker).",
+  "error.scan.volumeNotFound": "The selected drive was not found.",
+  "error.scan.rootInaccessible": "The drive could not be read.",
+  "error.scan.cancelled": "The scan was cancelled.",
+  "error.invalidNode": "That item no longer exists in the scan result."
 }

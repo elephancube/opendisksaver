@@ -276,6 +276,8 @@ pub struct ScanProgress {
 }
 
 /// Point-in-time copy of [`ScanProgress`].
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressSnapshot {

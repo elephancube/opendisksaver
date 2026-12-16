@@ -3,6 +3,7 @@
 
 #![cfg(windows)]
 
+pub mod elevation;
 pub mod single_instance;
 pub mod volume;
 pub mod walk;
