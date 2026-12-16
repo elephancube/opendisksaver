@@ -1,0 +1,18 @@
+{
+  "name": "opendisksaver-root",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.20.0",
+  "scripts": {
+    "dev": "pnpm --dir app dev",
+    "build": "pnpm --dir app build",
+    "tauri": "pnpm --dir app tauri",
+    "lint": "pnpm --dir app lint",
+    "format": "pnpm --dir app format",
+    "format:check": "pnpm --dir app format:check",
+    "typecheck": "pnpm --dir app typecheck",
+    "test": "pnpm --dir app test",
+    "i18n:check": "pnpm --dir app i18n:check",
+    "licenses:check": "pnpm --dir app licenses:check"
+  }
+}

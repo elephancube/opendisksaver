@@ -1,0 +1,38 @@
+{
+  "name": "opendisksaver",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "tauri": "tauri",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run",
+    "i18n:check": "node scripts/check-i18n.mjs",
+    "licenses:check": "node scripts/check-npm-licenses.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10",
+    "@sveltejs/vite-plugin-svelte": "^7",
+    "@tauri-apps/cli": "^2",
+    "eslint": "^10",
+    "eslint-plugin-svelte": "^3",
+    "globals": "^17",
+    "prettier": "^3",
+    "prettier-plugin-svelte": "^4",
+    "svelte": "^5",
+    "svelte-check": "^4",
+    "typescript": "^6",
+    "typescript-eslint": "^8",
+    "vite": "^8",
+    "vitest": "^5"
+  }
+}
