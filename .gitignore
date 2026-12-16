@@ -1,0 +1,22 @@
+# Internal / private documents (not published)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+doc_private/
+
+# Rust
+target/
+
+# Node / Vite / Tauri
+node_modules/
+dist/
+src-tauri/gen/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Test disk images
+*.vhdx
