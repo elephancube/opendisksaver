@@ -192,6 +192,10 @@ pub struct DirBatch {
     /// Marks the directory [`NodeFlags::INCOMPLETE`] (enumeration failed part-way or entirely;
     /// the failure itself is counted as a skip by the scanner).
     pub incomplete: bool,
+    /// Marks the directory [`NodeFlags::UNEXPANDED`] after the fact: its listing turned out not
+    /// to be local (used by the MFT scanner for cloud directories that had no child records).
+    /// The scanner counts it in the outcome itself.
+    pub unexpanded: bool,
     names: Vec<u8>,
     entries: Vec<(u32, u32, RawEntry)>,
 }
@@ -210,6 +214,7 @@ impl DirBatch {
         Self {
             dir,
             incomplete: false,
+            unexpanded: false,
             names: Vec::with_capacity(entries * 16),
             entries: Vec::with_capacity(entries),
         }

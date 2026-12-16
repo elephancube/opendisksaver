@@ -23,8 +23,12 @@
 //! # Traversal and unreachable records
 //!
 //! The same [`traversal_decision`] as the walk scanner decides whether a directory gets a
-//! `dir_ref`. Children of directories that are not followed (links, unknown reparse points,
-//! `RECALL_ON_OPEN`) are dropped here, and so is everything below a directory whose own entry
+//! `dir_ref`, with one MFT-specific exception: a *cloud* directory (cloud reparse tag) marked
+//! `RECALL_ON_OPEN` is expanded, because child records read from the raw MFT never touch the
+//! sync provider (enumerating the folder would). Such a directory keeps its attributes and tag;
+//! if the stream has no child record for it at all, `finish` flags it `UNEXPANDED` with an empty
+//! batch (`DirBatch::unexpanded`) and counts it as unexpanded. Children of directories that are
+//! not followed (links, unknown reparse points, other `RECALL_ON_OPEN`) are dropped here, and so is everything below a directory whose own entry
 //! was dropped (its subtree is hidden, transitively, also for entries that were buffered
 //! before the reason became known). Children whose parent never shows up as a directory are
 //! dropped when the stream ends. Whatever else cannot be reached from the root (entries that
@@ -33,7 +37,7 @@
 //! [`Ingest::dropped`], which the scanner reports through `ScanOutcome::orphaned`.
 //! `super::diag` explains drops of a real volume by reason.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ods_core::attrs::{FileAttrs, ReparseTag};
 use ods_core::model::{FsId, NodeFlags, StreamInfo, Times};
@@ -72,6 +76,12 @@ pub(super) struct Ingest<'a> {
     /// Pending entries by the full reference number of their parent.
     buffers: HashMap<u64, DirBatch>,
     buffered: usize,
+    /// Cloud directories marked `RECALL_ON_OPEN` that are expanded for now, by reference;
+    /// the value is whether a child was placed below them.
+    tentative: HashMap<u64, bool>,
+    /// Parents whose entries were flushed before the parent was declared (so a later
+    /// `tentative` declaration still knows it has children).
+    flushed_early: HashSet<u64>,
     root_seen: bool,
     /// Entries dropped because they cannot be shown (see the module docs).
     pub(super) dropped: u64,
@@ -92,6 +102,8 @@ impl<'a> Ingest<'a> {
             dirs: HashMap::new(),
             buffers: HashMap::new(),
             buffered: 0,
+            tentative: HashMap::new(),
+            flushed_early: HashSet::new(),
             root_seen: false,
             dropped: 0,
             warnings: BTreeMap::new(),
@@ -212,6 +224,16 @@ impl<'a> Ingest<'a> {
                 self.tally.unknown_reparse();
                 DirState::NotFollowed
             }
+            Traversal::Unexpanded if raw.reparse_tag.is_cloud() => {
+                // Child records come from the raw MFT, which never goes through the sync
+                // provider, so they are local metadata: expand with whatever the MFT has.
+                // Whether any child exists is only known after the stream; `finish` flags the
+                // directories that got none as unexpanded.
+                raw.dir_ref = Some(TempDirRef(frn));
+                let early = self.buffers.contains_key(&frn) || self.flushed_early.remove(&frn);
+                self.tentative.insert(frn, early);
+                DirState::Followed
+            }
             Traversal::Unexpanded => {
                 raw.flags = NodeFlags::UNEXPANDED;
                 self.tally.unexpanded_dir();
@@ -231,6 +253,9 @@ impl<'a> Ingest<'a> {
             return Ok(false);
         }
         self.progress.add_entry(&entry);
+        if let Some(has_children) = self.tentative.get_mut(&parent) {
+            *has_children = true;
+        }
         let buf = self
             .buffers
             .entry(parent)
@@ -277,6 +302,9 @@ impl<'a> Ingest<'a> {
     fn flush_one(&mut self, parent: u64) -> Result<(), ScanError> {
         if let Some(b) = self.buffers.remove(&parent) {
             self.buffered -= b.len();
+            if !self.dirs.contains_key(&parent) {
+                self.flushed_early.insert(parent);
+            }
             self.sink.batch(b)?;
         }
         Ok(())
@@ -327,6 +355,20 @@ impl<'a> Ingest<'a> {
             .collect();
         for p in doomed {
             self.drop_subtree(p);
+        }
+        // Cloud directories without a single child record: their listing is not local.
+        let mut childless: Vec<u64> = self
+            .tentative
+            .iter()
+            .filter(|&(f, &has)| !has && self.dirs.get(f) == Some(&DirState::Followed))
+            .map(|(&f, _)| f)
+            .collect();
+        childless.sort_unstable();
+        for f in childless {
+            let mut b = DirBatch::new(TempDirRef(f));
+            b.unexpanded = true;
+            self.sink.batch(b)?;
+            self.tally.unexpanded_dir();
         }
         let rest: Vec<u64> = self.buffers.keys().copied().collect();
         for p in rest {

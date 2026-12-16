@@ -293,6 +293,162 @@ fn links_and_cloud_dirs_are_not_followed_and_their_children_dropped() {
     assert_eq!(t.outcome.orphaned, 4); // before, after, hidden, x
 }
 
+/// A cloud directory (sync root) flagged `RECALL_ON_OPEN`, as on a real volume.
+fn recall_cloud_dir(record: u64, parent: u64, n: &str) -> WireRecord {
+    let mut d = dir(record, parent, n);
+    d.attrs |= FileAttrs::REPARSE_POINT.0 | FileAttrs::RECALL_ON_OPEN.0;
+    d.reparse_tag = 0x9000_F01A;
+    d
+}
+
+fn paths(t: &ScanTree) -> Vec<String> {
+    tree_lines(&t.table, t.root)
+        .iter()
+        .map(|l| l.split(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn cloud_recall_dirs_are_expanded_from_the_mft_in_any_order() {
+    let orders: Vec<Vec<WireRecord>> = vec![
+        // Children after the parent.
+        vec![
+            root(),
+            recall_cloud_dir(21, 5, "Dropbox"),
+            file(60, 21, "a.bin"),
+            dir(30, 21, "sub"),
+            file(61, 30, "b.bin"),
+        ],
+        // Children before the parent.
+        vec![
+            file(61, 30, "b.bin"),
+            file(60, 21, "a.bin"),
+            dir(30, 21, "sub"),
+            recall_cloud_dir(21, 5, "Dropbox"),
+            root(),
+        ],
+        // Mixed.
+        vec![
+            file(60, 21, "a.bin"),
+            root(),
+            dir(30, 21, "sub"),
+            recall_cloud_dir(21, 5, "Dropbox"),
+            file(61, 30, "b.bin"),
+        ],
+    ];
+    for recs in orders {
+        let t = run(recs);
+        assert_eq!(
+            paths(&t),
+            [
+                "/",
+                "/Dropbox",
+                "/Dropbox/a.bin",
+                "/Dropbox/sub",
+                "/Dropbox/sub/b.bin"
+            ]
+        );
+        let lines = tree_lines(&t.table, t.root);
+        // Still a cloud directory (attributes and tag kept), but not flagged unexpanded.
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("/Dropbox ") && !l.contains(" du")),
+            "{lines:?}"
+        );
+        assert_eq!(t.outcome.unexpanded_dirs, 0);
+        assert_eq!(t.outcome.orphaned, 0);
+        let cloud = t.table.reparse_tag(NodeId(1));
+        assert!(cloud.is_cloud());
+        assert!(t.table.attrs(NodeId(1)).contains(FileAttrs::RECALL_ON_OPEN));
+        let agg = aggregate(t);
+        let s = agg.stats(agg.root()).unwrap();
+        assert_eq!(s.file_count, 2);
+        assert_eq!(s.allocated, 2 * 4096);
+    }
+}
+
+#[test]
+fn cloud_recall_dir_with_children_flushed_before_its_declaration_is_expanded() {
+    // Enough children to be flushed (batch limit) before the directory record arrives.
+    let mut recs: Vec<WireRecord> = (0..(FLUSH_ENTRIES as u64 + 10))
+        .map(|i| file(100_000 + i, 21, "f"))
+        .collect();
+    recs.push(recall_cloud_dir(21, 5, "Dropbox"));
+    recs.push(root());
+    let t = run(recs);
+    assert_eq!(t.outcome.unexpanded_dirs, 0);
+    assert_eq!(t.outcome.orphaned, 0);
+    assert_eq!(t.table.len(), 2 + FLUSH_ENTRIES + 10);
+}
+
+#[test]
+fn cloud_recall_dir_without_children_stays_unexpanded() {
+    for recs in [
+        vec![
+            root(),
+            recall_cloud_dir(21, 5, "OneDrive"),
+            file(60, 5, "x"),
+        ],
+        vec![
+            file(60, 5, "x"),
+            recall_cloud_dir(21, 5, "OneDrive"),
+            root(),
+        ],
+    ] {
+        let t = run(recs);
+        assert_eq!(paths(&t), ["/", "/OneDrive", "/x"]);
+        assert!(
+            tree_lines(&t.table, t.root)
+                .iter()
+                .any(|l| l.starts_with("/OneDrive") && l.contains(" du ")),
+        );
+        assert_eq!(t.outcome.unexpanded_dirs, 1);
+        assert_eq!(t.outcome.orphaned, 0);
+    }
+}
+
+#[test]
+fn hidden_cloud_recall_dir_is_not_counted_as_unexpanded() {
+    // Below a link: dropped with its subtree, nothing flagged or counted for it.
+    let mut junction = dir(20, 5, "junction");
+    junction.attrs |= FileAttrs::REPARSE_POINT.0;
+    junction.reparse_tag = ReparseTag::MOUNT_POINT.0;
+    let t = run(vec![
+        root(),
+        junction,
+        recall_cloud_dir(21, 20, "inner"),
+        file(60, 21, "f"),
+    ]);
+    assert_eq!(paths(&t), ["/", "/junction"]);
+    assert_eq!(t.outcome.unexpanded_dirs, 0);
+    assert_eq!(t.outcome.orphaned, 2);
+}
+
+#[test]
+fn recall_dir_with_unknown_reparse_tag_is_still_unexpanded() {
+    let mut d = dir(21, 5, "odd");
+    d.attrs |= FileAttrs::REPARSE_POINT.0 | FileAttrs::RECALL_ON_OPEN.0;
+    d.reparse_tag = 0x8000_0099;
+    let t = run(vec![root(), d, file(60, 21, "child")]);
+    assert_eq!(paths(&t), ["/", "/odd"]);
+    assert_eq!(t.outcome.unexpanded_dirs, 1);
+    assert_eq!(t.outcome.orphaned, 1);
+}
+
+#[test]
+fn diagnostics_follow_cloud_recall_dirs() {
+    let recs = vec![
+        file(60, 21, "a"),
+        root(),
+        recall_cloud_dir(21, 5, "Dropbox"),
+        recall_cloud_dir(22, 5, "Empty"),
+    ];
+    let t = run(recs.clone());
+    assert_eq!(t.outcome.orphaned, 0);
+    assert_eq!(analyze(&recs).total_dropped(), 0);
+}
+
 #[test]
 fn duplicate_directory_declarations_do_not_break_the_protocol() {
     let mut multi = dir(20, 5, "a");

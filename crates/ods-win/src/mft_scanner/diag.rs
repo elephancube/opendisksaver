@@ -646,6 +646,9 @@ fn own_state(rec: u64, d: &DirInfo) -> Result<(), Block> {
         Traversal::Follow | Traversal::File => return Ok(()),
         Traversal::NotFollowedLink => NotFollowedKind::Link,
         Traversal::NotFollowedUnknownReparse => NotFollowedKind::UnknownReparse,
+        // A cloud directory is expanded from the MFT (see `ingest`); without child records
+        // nothing is dropped below it either.
+        Traversal::Unexpanded if ReparseTag(d.tag).is_cloud() => return Ok(()),
         Traversal::Unexpanded => NotFollowedKind::Unexpanded,
     };
     Err(Block {

@@ -214,6 +214,9 @@ impl TreeBuilder {
             if batch.incomplete {
                 self.table.flags_mut(parent).insert(NodeFlags::INCOMPLETE);
             }
+            if batch.unexpanded {
+                self.table.flags_mut(parent).insert(NodeFlags::UNEXPANDED);
+            }
             for (name, entry) in batch.iter() {
                 self.push(parent, name, entry, &mut work)?;
             }
