@@ -7,6 +7,7 @@
 pub mod aggregate;
 pub mod attrs;
 pub mod model;
+pub mod query;
 pub mod scan;
 pub mod traversal;
 pub mod volume;
