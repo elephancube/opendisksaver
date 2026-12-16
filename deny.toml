@@ -1,0 +1,37 @@
+# cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
+# The npm side (app/scripts/check-npm-licenses.mjs) uses the same allow list.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+all-features = true
+
+[licenses]
+# GPL/LGPL/AGPL are intentionally not allowed (dependencies offering them via
+# an OR expression still pass if another alternative is allowed).
+# MPL-2.0 is approved by the product owner (file-level copyleft, build-time deps).
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "BSL-1.0",
+  "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+deny = [{ name = "trash" }]
+
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
