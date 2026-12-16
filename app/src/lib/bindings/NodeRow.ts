@@ -26,7 +26,7 @@ logical: number,
  */
 allocated: number, 
 /**
- * Files below (directories only).
+ * Files below (directories), or files folded into the row (folder-only mode).
  */
 fileCount: number | null, 
 /**

@@ -22,6 +22,8 @@ pub enum TreemapKind {
     Unexpanded,
     /// Not-followed link (never emitted: 0 bytes).
     NotFollowed,
+    /// Folder-only mode: all files directly inside the parent folder, summed.
+    FolderFiles,
     /// Folded remainder of a directory's children.
     Other,
 }
@@ -34,6 +36,7 @@ impl From<NodeKind> for TreemapKind {
             NodeKind::LinkExtra => Self::LinkExtra,
             NodeKind::Unexpanded => Self::Unexpanded,
             NodeKind::NotFollowed => Self::NotFollowed,
+            NodeKind::FolderFiles => Self::FolderFiles,
         }
     }
 }
@@ -209,6 +212,9 @@ fn placeholder() -> TreemapNode {
 fn cloud_bytes(tree: &AggregatedTree, id: NodeId, mode: SizeMode) -> u64 {
     if let Some(s) = tree.stats(id) {
         return s.cloud_bytes;
+    }
+    if let Some(f) = tree.table().folded(id) {
+        return f.cloud_bytes;
     }
     if cloud_flags(tree, id).0 {
         tree.size(id, mode)

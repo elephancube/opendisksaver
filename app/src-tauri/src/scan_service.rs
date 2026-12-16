@@ -12,11 +12,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ods_core::aggregate::{AggregatedTree, aggregate};
 use ods_core::model::{OptionalColumns, VolumeInfo};
 use ods_core::scan::{
-    CancelToken, DirBatch, ProgressSnapshot, RawEntry, ScanError, ScanOutcome, ScanProgress,
-    ScanRoot, ScanSink, Scanner, SkipReason, run_scan,
+    BuildLimits, CancelToken, DirBatch, ProgressSnapshot, RawEntry, ScanError, ScanOutcome,
+    ScanProgress, ScanRoot, ScanSink, Scanner, SkipReason, run_scan_with,
 };
 use serde::Serialize;
 use ts_rs::TS;
+
+/// Environment variable overriding the folder-only switch-over point (node count); for tests
+/// and diagnostics.
+pub const MAX_NODES_ENV: &str = "ODS_MAX_NODES";
+
+/// Builder limits: 5M nodes unless [`MAX_NODES_ENV`] holds a valid number.
+fn build_limits() -> BuildLimits {
+    std::env::var(MAX_NODES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or_else(BuildLimits::default, |max_nodes| BuildLimits { max_nodes })
+}
 
 /// Interval between progress events.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -81,6 +93,7 @@ impl ScanResult {
             unexpanded_dirs: self.tree.outcome().unexpanded_dirs,
             unknown_reparse: self.tree.outcome().unknown_reparse,
             orphaned: self.tree.outcome().orphaned,
+            folder_only: self.tree.is_folder_only(),
             volume_label: self.tree.volume().label.clone(),
         }
     }
@@ -110,6 +123,9 @@ pub struct ScanSummary {
     pub unknown_reparse: u64,
     /// Entries dropped because they could not be placed under the scan root (MFT scans).
     pub orphaned: u64,
+    /// Degraded mode (spec §5.2): the scan was too large for per-file nodes, so only folder
+    /// totals are kept. File-level features are unavailable for this scan.
+    pub folder_only: bool,
     pub volume_label: String,
 }
 
@@ -437,7 +453,7 @@ fn worker(
             name: root_name.clone(),
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            run_scan(&scanner, &scan_root, &fresh, &cancel)
+            run_scan_with(&scanner, &scan_root, &fresh, &cancel, build_limits())
         }));
         (outcome, fresh)
     };

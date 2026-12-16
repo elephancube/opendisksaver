@@ -80,6 +80,7 @@ export const mockApi: Api = {
           unexpandedDirs: 0,
           unknownReparse: 0,
           orphaned: 0,
+          folderOnly: false,
           volumeLabel: 'Windows',
         },
       });

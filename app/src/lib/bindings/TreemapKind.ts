@@ -3,4 +3,4 @@
 /**
  * Kind of a treemap node.
  */
-export type TreemapKind = "file" | "dir" | "linkExtra" | "unexpanded" | "notFollowed" | "other";
+export type TreemapKind = "file" | "dir" | "linkExtra" | "unexpanded" | "notFollowed" | "folderFiles" | "other";

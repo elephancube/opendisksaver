@@ -29,11 +29,20 @@ OpenDiskSaver does not communicate over the network and sends no telemetry. See 
 
 ## Building
 
-Build, test, and run commands will be documented here once the project skeleton lands. Expected prerequisites:
+Run `pnpm tauri dev` for a development window and `pnpm tauri build` for the NSIS installer. Both also build `ods-mft-helper.exe` (`pnpm build:helper`) and place it next to `opendisksaver.exe` (the installer ships it there). Prerequisites:
 
 - Rust 1.97
 - Node 24
 - pnpm
+
+## Installing and the fast-scan helper
+
+The fast scan reads the NTFS Master File Table through a separate helper, `ods-mft-helper.exe`, which asks for administrator permission (UAC) each time it is started. The main app never runs elevated; the helper only reads the volume and sends records back over a private named pipe.
+
+Because the helper runs with administrator rights, it must live somewhere a standard user cannot write to, otherwise another program could replace it before it is elevated. For that reason:
+
+- **Use the installer.** It installs per machine (`Program Files`), where only administrators can change files. Installing needs administrator rights once.
+- **The portable build is less safe.** If you unpack the app into a folder you can write to, any program running as you could swap the helper. Use the portable build only from a folder protected like `Program Files`, or skip the fast scan (the standard scan works without administrator rights).
 
 ## Contributing and security
 

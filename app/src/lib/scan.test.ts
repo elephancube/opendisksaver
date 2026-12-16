@@ -30,6 +30,7 @@ const summary: ScanSummary = {
   unexpandedDirs: 0,
   unknownReparse: 0,
   orphaned: 0,
+  folderOnly: false,
   volumeLabel: 'C',
 };
 const progress: ProgressEvent = { kind: 'progress', scanId: 1, snapshot: snap };

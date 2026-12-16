@@ -26,6 +26,9 @@
       {#if s.fallbackReason}
         <FallbackNotice reason={s.fallbackReason} />
       {/if}
+      {#if s.folderOnly}
+        <p class="notice" role="status">{t('results.folderOnly')}</p>
+      {/if}
       <div class="strip">
         <button
           type="button"
@@ -65,6 +68,14 @@
     gap: 0.75rem;
     height: calc(100vh - 7rem);
     min-height: 20rem;
+  }
+  .notice {
+    margin: 0;
+    padding: 0.5rem 0.75rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: var(--radius);
   }
   .toolbar {
     display: flex;

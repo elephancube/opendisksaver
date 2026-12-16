@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender};
 
 use super::{DirBatch, RawEntry, ScanError, ScanSink, TempDirRef};
-use crate::model::{NewNode, NodeFlags, NodeId, NodeTable, OptionalColumns};
+use crate::model::{FoldedFiles, NewNode, NodeFlags, NodeId, NodeTable, OptionalColumns};
 
 /// A message from a scanner to the builder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,44 @@ pub struct BuiltTree {
     pub root: NodeId,
     /// Entries dropped because their directory was never declared.
     pub orphaned: u64,
+    /// The table is folder-only (see [`BuildLimits`]).
+    pub folder_only: bool,
 }
+
+/// Memory limits of the tree builder (spec §5.2 degraded mode).
+///
+/// Rule: once the table holds more than `max_nodes` nodes (files and directories together), the
+/// builder switches to **folder-only** mode: all file nodes collected so far are dropped, and
+/// from then on files are not stored either. Directories keep their nodes; the files directly
+/// inside a directory are summed into one synthetic leaf flagged [`NodeFlags::FOLDED_FILES`]
+/// (with a file count, cloud and online-only bytes in [`NodeTable::folded`]). Totals therefore
+/// stay equal to a full build, with one exception: hardlinks of dropped files cannot be merged
+/// any more, so every name of a hardlinked file is counted. The switch is checked between
+/// batches, so the table may overshoot the limit by one batch plus any parked subtrees.
+///
+/// The default, 5 million nodes, is the spec target "5M files in at most 1 GB" (about
+/// 120-160 B per node plus aggregation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildLimits {
+    /// Node count above which the builder goes folder-only. `usize::MAX` disables the switch.
+    pub max_nodes: usize,
+}
+
+impl BuildLimits {
+    /// Default [`Self::max_nodes`].
+    pub const DEFAULT_MAX_NODES: usize = 5_000_000;
+}
+
+impl Default for BuildLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: Self::DEFAULT_MAX_NODES,
+        }
+    }
+}
+
+/// Name of the synthetic [`NodeFlags::FOLDED_FILES`] leaf (the UI shows a localized label).
+pub const FOLDED_FILES_NAME: &str = "(files)";
 
 /// Turns [`ScanMessage`]s into a [`NodeTable`].
 ///
@@ -85,12 +122,24 @@ pub struct TreeBuilder {
     dirs: HashMap<TempDirRef, NodeId>,
     pending: HashMap<TempDirRef, Vec<DirBatch>>,
     pending_entries: u64,
+    limits: BuildLimits,
+    /// `Some` once folder-only: files directly inside each directory, summed.
+    folded: Option<HashMap<NodeId, FoldedFiles>>,
+    folded_sizes: HashMap<NodeId, (u64, u64)>,
 }
 
 impl TreeBuilder {
-    /// A builder producing a table with the given optional columns.
+    /// A builder producing a table with the given optional columns and the default limits.
     pub fn new(columns: OptionalColumns) -> Self {
+        Self::with_limits(columns, BuildLimits::default())
+    }
+
+    /// A builder with explicit [`BuildLimits`].
+    pub fn with_limits(columns: OptionalColumns, limits: BuildLimits) -> Self {
         Self {
+            limits,
+            folded: None,
+            folded_sizes: HashMap::new(),
             table: NodeTable::new(columns),
             columns,
             root: None,
@@ -105,7 +154,9 @@ impl TreeBuilder {
         match msg {
             ScanMessage::Root { name, entry } => self.add_root(&name, entry).map(drop),
             ScanMessage::Batch(b) => self.add_batch(b),
-        }
+        }?;
+        self.maybe_fold();
+        Ok(())
     }
 
     /// Adds the root node. Must be called exactly once; batches may come before it.
@@ -147,11 +198,14 @@ impl TreeBuilder {
         let root = self
             .root
             .ok_or_else(|| ScanError::Protocol("no root reported".into()))?;
+        let folder_only = self.folded.is_some();
+        self.materialize_folded()?;
         self.table.shrink_to_fit();
         Ok(BuiltTree {
             table: self.table,
             root,
             orphaned: self.pending_entries,
+            folder_only,
         })
     }
 
@@ -167,6 +221,93 @@ impl TreeBuilder {
         Ok(())
     }
 
+    /// Switches to folder-only mode when the table outgrew the limit. Runs between batches, so
+    /// no node id is in flight (ids of directories change here).
+    fn maybe_fold(&mut self) {
+        if self.folded.is_some() || self.table.len() <= self.limits.max_nodes {
+            return;
+        }
+        let old = std::mem::take(&mut self.table);
+        let mut folded: HashMap<NodeId, FoldedFiles> = HashMap::new();
+        let mut sizes: HashMap<NodeId, (u64, u64)> = HashMap::new();
+        let mut table = NodeTable::new(OptionalColumns::default());
+        let mut remap = vec![NodeId::NONE; old.len()];
+        for i in 0..old.len() {
+            let id = NodeId(i as u32);
+            let is_dir = old.flags(id).contains(NodeFlags::IS_DIR);
+            let parent = old.parent(id);
+            if is_dir || !parent.is_some() {
+                let name = table
+                    .names_mut()
+                    .push_wtf8(old.name_bytes(id))
+                    .expect("name was valid in the old arena");
+                let new_parent = if parent.is_some() {
+                    remap[parent.index()]
+                } else {
+                    NodeId::NONE
+                };
+                remap[i] = table
+                    .push(NewNode {
+                        parent: new_parent,
+                        name,
+                        logical: old.logical(id),
+                        allocated: old.allocated(id),
+                        attrs: old.attrs(id),
+                        reparse_tag: old.reparse_tag(id),
+                        times: old.times(id),
+                        flags: old.flags(id),
+                    })
+                    .expect("fewer nodes than before");
+            } else {
+                let dir = remap[parent.index()];
+                fold_file(
+                    &mut folded,
+                    &mut sizes,
+                    dir,
+                    old.logical(id),
+                    old.allocated(id),
+                    old.reparse_tag(id).is_cloud(),
+                    old.flags(id).contains(NodeFlags::ONLINE_ONLY),
+                );
+            }
+        }
+        for v in self.dirs.values_mut() {
+            *v = remap[v.index()];
+        }
+        if let Some(r) = self.root {
+            self.root = Some(remap[r.index()]);
+        }
+        self.table = table;
+        self.columns = OptionalColumns::default();
+        self.folded = Some(folded);
+        self.folded_sizes = sizes;
+    }
+
+    /// Pushes one [`NodeFlags::FOLDED_FILES`] leaf per directory that had files (ascending
+    /// directory id, so the result is deterministic).
+    fn materialize_folded(&mut self) -> Result<(), ScanError> {
+        let Some(folded) = self.folded.take() else {
+            return Ok(());
+        };
+        let mut dirs: Vec<NodeId> = folded.keys().copied().collect();
+        dirs.sort_unstable();
+        for dir in dirs {
+            let info = folded[&dir];
+            let (logical, allocated) = self.folded_sizes[&dir];
+            let name = self.table.names_mut().push_str(FOLDED_FILES_NAME)?;
+            let id = self.table.push(NewNode {
+                parent: dir,
+                name,
+                logical,
+                allocated,
+                flags: NodeFlags::FOLDED_FILES,
+                ..NewNode::default()
+            })?;
+            self.table.set_folded(id, info);
+        }
+        Ok(())
+    }
+
     fn push(
         &mut self,
         parent: NodeId,
@@ -174,6 +315,20 @@ impl TreeBuilder {
         e: &RawEntry,
         work: &mut Vec<(NodeId, DirBatch)>,
     ) -> Result<NodeId, ScanError> {
+        if !e.is_dir
+            && let Some(folded) = &mut self.folded
+        {
+            fold_file(
+                folded,
+                &mut self.folded_sizes,
+                parent,
+                e.logical,
+                e.allocated,
+                e.reparse_tag.is_cloud(),
+                e.attrs.is_online_only(),
+            );
+            return Ok(NodeId::NONE);
+        }
         let name = self.table.names_mut().push_wtf8(name)?;
         let mut flags = NodeFlags(e.flags.0 & RawEntry::SCANNER_FLAGS.0);
         flags.set(NodeFlags::IS_DIR, e.is_dir);
@@ -216,4 +371,26 @@ impl TreeBuilder {
         }
         Ok(id)
     }
+}
+
+fn fold_file(
+    folded: &mut HashMap<NodeId, FoldedFiles>,
+    sizes: &mut HashMap<NodeId, (u64, u64)>,
+    dir: NodeId,
+    logical: u64,
+    allocated: u64,
+    cloud: bool,
+    online_only: bool,
+) {
+    let f = folded.entry(dir).or_default();
+    f.file_count = f.file_count.saturating_add(1);
+    if cloud {
+        f.cloud_bytes = f.cloud_bytes.saturating_add(logical);
+    }
+    if online_only {
+        f.online_only_bytes = f.online_only_bytes.saturating_add(logical);
+    }
+    let s = sizes.entry(dir).or_default();
+    s.0 = s.0.saturating_add(logical);
+    s.1 = s.1.saturating_add(allocated);
 }

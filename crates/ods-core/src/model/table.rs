@@ -59,6 +59,17 @@ pub struct ExtraName {
     pub name: NameRef,
 }
 
+/// What a [`NodeFlags::FOLDED_FILES`] node stands for (folder-only mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FoldedFiles {
+    /// Number of files folded into the node.
+    pub file_count: u32,
+    /// Logical bytes of cloud placeholder files among them.
+    pub cloud_bytes: u64,
+    /// Logical bytes of online-only files among them.
+    pub online_only_bytes: u64,
+}
+
 /// OS-specific per-node data (macOS APFS clones, dataless files, …). Empty in v1.0.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -108,6 +119,7 @@ pub struct NodeTable {
     streams: Option<StreamColumns>,
     extra_names: Vec<ExtraName>,
     platform_extra: HashMap<NodeId, PlatformExtra>,
+    folded: HashMap<NodeId, FoldedFiles>,
 }
 
 // Memory budget (spec §5.2, plan §3.1): ~70 B of fixed columns + 20–30 B of names + 8 B CSR
@@ -156,6 +168,7 @@ impl NodeTable {
             }),
             extra_names: Vec::new(),
             platform_extra: HashMap::new(),
+            folded: HashMap::new(),
         }
     }
 
@@ -401,6 +414,16 @@ impl NodeTable {
         self.platform_extra.insert(id, extra);
     }
 
+    /// What a [`NodeFlags::FOLDED_FILES`] node stands for (`None` for every other node).
+    pub fn folded(&self, id: NodeId) -> Option<&FoldedFiles> {
+        self.folded.get(&id)
+    }
+
+    /// Records what a [`NodeFlags::FOLDED_FILES`] node stands for.
+    pub fn set_folded(&mut self, id: NodeId, info: FoldedFiles) {
+        self.folded.insert(id, info);
+    }
+
     // ----- memory -----
 
     /// Approximate heap bytes held by the table (capacities, not lengths).
@@ -418,7 +441,8 @@ impl NodeTable {
             + cap(&self.times)
             + cap(&self.flags)
             + cap(&self.extra_names)
-            + self.platform_extra.capacity() * size_of::<(NodeId, PlatformExtra)>();
+            + self.platform_extra.capacity() * size_of::<(NodeId, PlatformExtra)>()
+            + self.folded.capacity() * size_of::<(NodeId, FoldedFiles)>();
         if let Some(c) = &self.fs_id {
             total += cap(c);
         }

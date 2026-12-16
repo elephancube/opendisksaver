@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "pnpm --dir app dev",
     "build": "pnpm --dir app build",
+    "build:helper": "pnpm --dir app build:helper",
     "tauri": "pnpm --dir app tauri",
     "lint": "pnpm --dir app lint",
     "format": "pnpm --dir app format",

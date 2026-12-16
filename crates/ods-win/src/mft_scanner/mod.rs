@@ -18,6 +18,7 @@
 //! User cancellation is `ScanError::Cancelled`, never a failure.
 
 mod ingest;
+mod synthetic;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,7 @@ use crate::mft_pipe::{
     ClientConfig, ClientError, HELPER_EXE_NAME, HelperLauncher, MftSession, default_helper_path,
 };
 use ingest::Ingest;
+pub use synthetic::{RecordSource, RecordStreamScanner};
 
 /// How long to wait for the helper to exit after the scan before giving up on it.
 const HELPER_EXIT_WAIT: Duration = Duration::from_secs(10);

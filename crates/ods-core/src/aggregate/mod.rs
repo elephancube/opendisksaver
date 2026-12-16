@@ -281,6 +281,17 @@ fn own_contribution(table: &NodeTable, id: NodeId) -> DirStats {
         return s;
     }
     let logical = table.logical(id);
+    if f.contains(NodeFlags::FOLDED_FILES) {
+        let info = table.folded(id).copied().unwrap_or_default();
+        return DirStats {
+            logical,
+            allocated: table.allocated(id),
+            cloud_bytes: info.cloud_bytes,
+            online_only_bytes: info.online_only_bytes,
+            file_count: info.file_count,
+            dir_count: 0,
+        };
+    }
     DirStats {
         logical,
         allocated: table.allocated(id),
@@ -407,6 +418,14 @@ impl AggregatedTree {
     /// `true` if there are no nodes.
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
+    }
+
+    /// `true` in folder-only (degraded) mode: per-file nodes were dropped to save memory and
+    /// each directory's files are folded into one [`NodeFlags::FOLDED_FILES`] leaf. Totals are
+    /// still complete, but features that need individual files (classification, duplicates,
+    /// actions on files) must not run on such a tree.
+    pub fn is_folder_only(&self) -> bool {
+        self.outcome.folder_only
     }
 
     /// `true` if hardlinks were merged by `fs_id` (volume with stable ids).

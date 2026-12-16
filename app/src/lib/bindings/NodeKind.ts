@@ -3,4 +3,4 @@
 /**
  * What a row is.
  */
-export type NodeKind = "file" | "dir" | "linkExtra" | "unexpanded" | "notFollowed";
+export type NodeKind = "file" | "dir" | "linkExtra" | "unexpanded" | "notFollowed" | "folderFiles";

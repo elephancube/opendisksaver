@@ -73,7 +73,8 @@
   });
 
   function label(r: LayoutRect): string {
-    return r.kind === 'other' ? t('treemap.other', { count: r.otherCount ?? 0 }) : r.name;
+    if (r.kind === 'other') return t('treemap.other', { count: r.otherCount ?? 0 });
+    return r.kind === 'folderFiles' ? t('tree.folderFiles') : r.name;
   }
 
   function kindLabel(r: LayoutRect): string {
@@ -83,6 +84,7 @@
   function fill(r: LayoutRect): string {
     switch (r.kind) {
       case 'file':
+      case 'folderFiles':
         return rectFileColor(r);
       case 'linkExtra':
         return '#56b4e9';

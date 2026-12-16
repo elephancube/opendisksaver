@@ -40,6 +40,7 @@
   "scan.progress.elapsed": "経過時間",
   "results.summary.toggle": "スキャンの概要",
   "results.summary.line": "{duration} · {files}ファイル · スキップ {skipped}",
+  "results.folderOnly": "このドライブは項目数が多く、すべてのファイルをメモリに保持できないため、フォルダごとの合計のみを表示しています。個々のファイルは表示されず、ファイル単位の判定や操作はこのスキャンでは使えません。",
   "scan.summary.heading": "スキャン結果の概要",
   "scan.summary.method": "方式",
   "scan.summary.privilege": "権限",
@@ -53,6 +54,8 @@
   "scan.summary.notFollowed": "たどらなかったリンク",
   "scan.summary.cloudUnexpanded": "未展開のクラウドフォルダ",
   "scan.summary.orphaned": "親フォルダをたどれなかった項目",
+  "scan.summary.detail": "詳細度",
+  "scan.summary.folderOnly": "フォルダごとの合計のみ",
   "scan.summary.unknownReparse": "たどらなかった不明なリパースポイント",
   "scan.skip.accessDenied": "アクセス拒否",
   "scan.skip.sharingViolation": "他のプログラムが使用中",
@@ -85,6 +88,8 @@
   "tree.kind.link": "リンク",
   "tree.kind.unexpanded": "オンライン（未展開）",
   "tree.kind.notFollowed": "リンク（たどらない）",
+  "tree.kind.folderFiles": "合計",
+  "tree.folderFiles": "（このフォルダ内のファイル）",
   "tree.cloud": "クラウドファイル",
   "tree.onlineOnly": "オンラインのみ",
   "error.dismiss": "閉じる",
@@ -110,5 +115,6 @@
   "treemap.kind.linkExtra": "追加のハードリンク",
   "treemap.kind.unexpanded": "未スキャン（マウントポイント等）",
   "treemap.kind.notFollowed": "リンク（たどらない）",
+  "treemap.kind.folderFiles": "このフォルダ内のファイル（合計）",
   "treemap.kind.other": "小さな項目のまとめ"
 }

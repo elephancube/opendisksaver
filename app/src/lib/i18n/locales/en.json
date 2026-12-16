@@ -40,6 +40,7 @@
   "scan.progress.elapsed": "Elapsed",
   "results.summary.toggle": "Scan summary",
   "results.summary.line": "{duration} · {files} files · skipped {skipped}",
+  "results.folderOnly": "This drive has too many items to keep every file in memory, so only folder totals are shown. Individual files are not listed, and file-level checks and actions are unavailable for this scan.",
   "scan.summary.heading": "Scan summary",
   "scan.summary.method": "Method",
   "scan.summary.privilege": "Privileges",
@@ -53,6 +54,8 @@
   "scan.summary.notFollowed": "Links not followed",
   "scan.summary.cloudUnexpanded": "Unexpanded cloud folders",
   "scan.summary.orphaned": "Items without a reachable parent folder",
+  "scan.summary.detail": "Detail level",
+  "scan.summary.folderOnly": "Folder totals only",
   "scan.summary.unknownReparse": "Unknown reparse points not followed",
   "scan.skip.accessDenied": "Access denied",
   "scan.skip.sharingViolation": "In use by another program",
@@ -85,6 +88,8 @@
   "tree.kind.link": "Link",
   "tree.kind.unexpanded": "Online (not expanded)",
   "tree.kind.notFollowed": "Link (not followed)",
+  "tree.kind.folderFiles": "Total",
+  "tree.folderFiles": "(files in this folder)",
   "tree.cloud": "Cloud file",
   "tree.onlineOnly": "Online-only",
   "error.dismiss": "Dismiss",
@@ -110,5 +115,6 @@
   "treemap.kind.linkExtra": "Additional hard link",
   "treemap.kind.unexpanded": "Not scanned (mount point or reparse point)",
   "treemap.kind.notFollowed": "Link (not followed)",
+  "treemap.kind.folderFiles": "Files in this folder (summed)",
   "treemap.kind.other": "Small items combined"
 }

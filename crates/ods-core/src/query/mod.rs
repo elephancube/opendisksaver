@@ -69,6 +69,8 @@ pub enum NodeKind {
     Unexpanded,
     /// Reparse point that was not followed.
     NotFollowed,
+    /// Folder-only mode: all files directly inside the parent folder, summed (not a real file).
+    FolderFiles,
 }
 
 /// One row of the folder tree.
@@ -87,7 +89,7 @@ pub struct NodeRow {
     pub logical: u64,
     /// Allocated bytes (directories: subtree total).
     pub allocated: u64,
-    /// Files below (directories only).
+    /// Files below (directories), or files folded into the row (folder-only mode).
     pub file_count: Option<u32>,
     /// Directories below (directories only).
     pub dir_count: Option<u32>,
@@ -170,7 +172,9 @@ fn filetime_to_unix_ms(ft: i64) -> Option<i64> {
 /// Kind of a node.
 pub(crate) fn kind_of(tree: &AggregatedTree, id: NodeId) -> NodeKind {
     let f = tree.table().flags(id);
-    if f.contains(NodeFlags::LINK_EXTRA) {
+    if f.contains(NodeFlags::FOLDED_FILES) {
+        NodeKind::FolderFiles
+    } else if f.contains(NodeFlags::LINK_EXTRA) {
         NodeKind::LinkExtra
     } else if f.contains(NodeFlags::UNEXPANDED) {
         NodeKind::Unexpanded
@@ -187,16 +191,19 @@ fn row(tree: &AggregatedTree, id: NodeId) -> NodeRow {
     let t = tree.table();
     let f = t.flags(id);
     let stats = tree.stats(id).filter(|_| f.contains(NodeFlags::IS_DIR));
+    let folded = t.folded(id).filter(|_| f.contains(NodeFlags::FOLDED_FILES));
     NodeRow {
         id: id.0,
         name: t.display_name(id).into_owned(),
         kind: kind_of(tree, id),
         logical: tree.size(id, SizeMode::Logical),
         allocated: tree.size(id, SizeMode::Allocated),
-        file_count: stats.map(|s| s.file_count),
+        file_count: stats
+            .map(|s| s.file_count)
+            .or_else(|| folded.map(|x| x.file_count)),
         dir_count: stats.map(|s| s.dir_count),
         modified: filetime_to_unix_ms(t.times(id).modified),
-        cloud: t.reparse_tag(id).is_cloud(),
+        cloud: t.reparse_tag(id).is_cloud() || folded.is_some_and(|x| x.cloud_bytes > 0),
         online_only: f.contains(NodeFlags::ONLINE_ONLY),
         has_children: tree.child_count(id) > 0,
     }

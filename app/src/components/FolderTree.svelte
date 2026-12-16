@@ -240,6 +240,7 @@
     if (row.kind === 'linkExtra') return t('tree.kind.link');
     if (row.kind === 'unexpanded') return t('tree.kind.unexpanded');
     if (row.kind === 'notFollowed') return t('tree.kind.notFollowed');
+    if (row.kind === 'folderFiles') return t('tree.kind.folderFiles');
     return null;
   }
 
@@ -342,9 +343,15 @@
                   <span class="expander"></span>
                 {/if}
                 <span class="icon" aria-hidden="true">
-                  {row.kind === 'dir' ? '📁' : row.kind === 'file' ? '📄' : '🔗'}
+                  {row.kind === 'dir'
+                    ? '📁'
+                    : row.kind === 'file' || row.kind === 'folderFiles'
+                      ? '📄'
+                      : '🔗'}
                 </span>
-                <span class="name" title={row.name}>{row.name}</span>
+                <span class="name" title={row.name}>
+                  {row.kind === 'folderFiles' ? t('tree.folderFiles') : row.name}
+                </span>
                 {#if row.onlineOnly}
                   <span class="tag" title={t('tree.onlineOnly')}>☁ {t('tree.onlineOnly')}</span>
                 {:else if row.cloud}
@@ -353,7 +360,7 @@
                 {#if label}
                   <span class="tag kind">{label}</span>
                 {/if}
-                {#if row.kind === 'dir' && row.fileCount !== null}
+                {#if (row.kind === 'dir' || row.kind === 'folderFiles') && row.fileCount !== null}
                   <span class="count">{t('tree.fileCount', { count: row.fileCount })}</span>
                 {/if}
                 <span class="size">{fmt.bytes(zero ? 0 : sizeOf(row, results.sizeMode))}</span>

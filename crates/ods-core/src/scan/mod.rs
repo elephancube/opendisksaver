@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use serde::{Deserialize, Serialize};
 
-pub use builder::{BuiltTree, ChannelSink, ScanMessage, TreeBuilder};
+pub use builder::{BuildLimits, BuiltTree, ChannelSink, ScanMessage, TreeBuilder};
 pub use std_walk::StdWalkScanner;
 
 use crate::attrs::{FileAttrs, ReparseTag};
@@ -447,6 +447,10 @@ pub struct ScanOutcome {
     pub unexpanded_dirs: u64,
     /// Entries dropped because their directory never appeared (set by the builder).
     pub orphaned: u64,
+    /// The tree is folder-only (spec §5.2 degraded mode): per-file nodes were dropped and each
+    /// directory's files are folded into one [`NodeFlags::FOLDED_FILES`] leaf (set by the
+    /// builder).
+    pub folder_only: bool,
 }
 
 impl ScanOutcome {
@@ -521,6 +525,7 @@ impl OutcomeTally {
             unknown_reparse: self.unknown_reparse.load(Ordering::Relaxed),
             unexpanded_dirs: self.unexpanded_dirs.load(Ordering::Relaxed),
             orphaned: 0,
+            folder_only: false,
         }
     }
 }
@@ -572,15 +577,27 @@ pub struct ScanTree {
 /// Bound of the scanner → builder channel, in batches (back-pressure keeps memory flat).
 pub const CHANNEL_BOUND: usize = 256;
 
-/// Runs `scanner` on the calling thread while a helper thread builds the node table.
+/// Runs `scanner` on the calling thread while a helper thread builds the node table, with the
+/// default [`BuildLimits`].
 pub fn run_scan(
     scanner: &dyn Scanner,
     root: &ScanRoot,
     progress: &ScanProgress,
     cancel: &CancelToken,
 ) -> Result<ScanTree, ScanError> {
+    run_scan_with(scanner, root, progress, cancel, BuildLimits::default())
+}
+
+/// [`run_scan`] with explicit limits (folder-only switch-over point).
+pub fn run_scan_with(
+    scanner: &dyn Scanner,
+    root: &ScanRoot,
+    progress: &ScanProgress,
+    cancel: &CancelToken,
+    limits: BuildLimits,
+) -> Result<ScanTree, ScanError> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_BOUND);
-    let builder = TreeBuilder::new(scanner.columns());
+    let builder = TreeBuilder::with_limits(scanner.columns(), limits);
     std::thread::scope(|s| {
         let handle = s.spawn(move || builder.consume(rx));
         let sink = ChannelSink::new(tx);
@@ -596,6 +613,7 @@ pub fn run_scan(
             (Ok(o), Ok(b)) => (o, b),
         };
         outcome.orphaned += built.orphaned;
+        outcome.folder_only = built.folder_only;
         Ok(ScanTree {
             volume: scanner.volume().clone(),
             table: built.table,

@@ -600,3 +600,150 @@ proptest! {
         check_invariants(&t);
     }
 }
+
+// ----- folder-only (degraded) mode -----
+
+fn scan_limited(scanner: &MockScanner, max_nodes: usize) -> AggregatedTree {
+    let t = crate::scan::run_scan_with(
+        scanner,
+        &ScanRoot::new("/"),
+        &ScanProgress::new(),
+        &CancelToken::new(),
+        crate::scan::BuildLimits { max_nodes },
+    )
+    .unwrap();
+    aggregate(t)
+}
+
+/// `(path, stats)` of every directory, depth first.
+fn dir_stats_by_path(t: &AggregatedTree) -> BTreeMap<String, DirStats> {
+    fn walk(t: &AggregatedTree, id: NodeId, path: &str, out: &mut BTreeMap<String, DirStats>) {
+        out.insert(path.to_string(), *t.stats(id).unwrap());
+        for &c in t.children(id, SizeMode::Allocated) {
+            if t.table().flags(c).contains(NodeFlags::IS_DIR) {
+                let name = t.table().display_name(c);
+                walk(t, c, &format!("{path}/{name}"), out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(t, t.root(), "", &mut out);
+    out
+}
+
+fn folder_only_sample() -> MockNode {
+    dir(
+        "",
+        [
+            file("r1", 10),
+            file("r2", 20).allocated(4096),
+            dir(
+                "a",
+                [
+                    file("x", 100),
+                    online_only("cloud.bin", 5000),
+                    dir("deep", [file("leaf", 1).allocated(4096), file("leaf2", 7)]),
+                ],
+            ),
+            dir("b", [file("y", 3), file("z", 4), dir("empty", [])]),
+            junction("j"),
+            unexpanded("od"),
+        ],
+    )
+}
+
+#[test]
+fn folder_only_totals_equal_full_build() {
+    for order in [EmitOrder::DepthFirst, EmitOrder::Reverse] {
+        for chunk in [usize::MAX, 1, 2] {
+            let sc = MockScanner::new(mock_volume(true), folder_only_sample())
+                .order(order)
+                .chunk(chunk);
+            let full = scan(&sc);
+            let degraded = scan_limited(&sc, 5);
+            assert!(!full.is_folder_only());
+            assert!(degraded.is_folder_only());
+            assert!(degraded.outcome().folder_only);
+            assert_eq!(
+                dir_stats_by_path(&full),
+                dir_stats_by_path(&degraded),
+                "{order:?} chunk {chunk}"
+            );
+            // Only directories and one synthetic leaf per directory with files remain.
+            let t = degraded.table();
+            let (mut dirs, mut folded, mut other) = (0, 0, 0);
+            for i in 0..degraded.len() {
+                let f = t.flags(NodeId(i as u32));
+                if f.contains(NodeFlags::IS_DIR) {
+                    dirs += 1;
+                } else if f.contains(NodeFlags::FOLDED_FILES) {
+                    folded += 1;
+                } else {
+                    other += 1;
+                }
+            }
+            assert_eq!((dirs, folded, other), (7, 4, 0));
+        }
+    }
+}
+
+#[test]
+fn folder_only_not_triggered_below_limit() {
+    let sc = MockScanner::new(mock_volume(true), folder_only_sample());
+    let full = scan(&sc);
+    let same = scan_limited(&sc, 1000);
+    assert!(!same.is_folder_only());
+    assert_eq!(same.len(), full.len());
+    assert_eq!(dir_stats_by_path(&full), dir_stats_by_path(&same));
+}
+
+#[test]
+fn folder_only_counts_cloud_and_files() {
+    let sc = MockScanner::new(mock_volume(true), folder_only_sample());
+    let d = scan_limited(&sc, 5);
+    let a = d.stats(find(&d, "a")).unwrap();
+    assert_eq!(a.file_count, 4);
+    assert_eq!(a.online_only_bytes, 5000);
+    assert_eq!(a.cloud_bytes, 5000);
+    let leaf = find(&d, "a/(files)");
+    assert!(d.table().flags(leaf).contains(NodeFlags::FOLDED_FILES));
+    let info = d.table().folded(leaf).unwrap();
+    assert_eq!((info.file_count, info.online_only_bytes), (2, 5000));
+    assert_eq!(d.size(leaf, SizeMode::Logical), 5100);
+}
+
+#[test]
+fn folder_only_queries_and_treemap_work() {
+    use crate::query::{NodeKind, SortKey, TreemapKind, children, node_details, treemap};
+    let sc = MockScanner::new(mock_volume(true), folder_only_sample());
+    let d = scan_limited(&sc, 5);
+    let a = find(&d, "a");
+    let page = children(&d, a, SizeMode::Logical, SortKey::SizeDesc, 0, 10).unwrap();
+    let row = page
+        .items
+        .iter()
+        .find(|r| r.kind == NodeKind::FolderFiles)
+        .expect("folded row");
+    assert_eq!(
+        (row.file_count, row.logical, row.has_children),
+        (Some(2), 5100, false)
+    );
+    assert_eq!(page.items.len(), 2); // deep + (files)
+    let details = node_details(&d, NodeId(row.id)).unwrap();
+    assert_eq!(details.row.kind, NodeKind::FolderFiles);
+
+    let tm = treemap(&d, d.root(), SizeMode::Logical, 4, 100).unwrap();
+    assert_eq!(tm.size, d.size(d.root(), SizeMode::Logical));
+    fn sum(n: &crate::query::TreemapNode) -> u64 {
+        if n.children.is_empty() {
+            n.size
+        } else {
+            n.children.iter().map(sum).sum()
+        }
+    }
+    assert!(sum(&tm) <= tm.size);
+    fn has_folded(n: &crate::query::TreemapNode) -> bool {
+        n.kind == TreemapKind::FolderFiles || n.children.iter().any(has_folded)
+    }
+    assert!(has_folded(&tm));
+}

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 pub use names::{NameArena, NameRef};
 pub use table::{
-    Column, ExtraName, LINK_COUNT_UNKNOWN, NewNode, NodeTable, OptionalColumns, PlatformExtra,
-    STREAM_COUNT_UNKNOWN, StreamInfo,
+    Column, ExtraName, FoldedFiles, LINK_COUNT_UNKNOWN, NewNode, NodeTable, OptionalColumns,
+    PlatformExtra, STREAM_COUNT_UNKNOWN, StreamInfo,
 };
 pub use volume::{FsKind, VolumeInfo};
 
@@ -82,6 +82,10 @@ impl NodeFlags {
     pub const HAS_EXTRA_NAMES: Self = Self(1 << 5);
     /// Directory could only be partially enumerated (errors were skipped).
     pub const INCOMPLETE: Self = Self(1 << 6);
+    /// Synthetic leaf standing for all files directly inside its parent directory (folder-only
+    /// mode, spec §5.2). Its sizes are the sums over those files; the file count and cloud
+    /// bytes are in [`NodeTable::folded`].
+    pub const FOLDED_FILES: Self = Self(1 << 7);
 
     /// `true` if every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {

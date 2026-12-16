@@ -27,4 +27,9 @@ unknownReparse: number,
 /**
  * Entries dropped because they could not be placed under the scan root (MFT scans).
  */
-orphaned: number, volumeLabel: string, };
+orphaned: number, 
+/**
+ * Degraded mode (spec §5.2): the scan was too large for per-file nodes, so only folder
+ * totals are kept. File-level features are unavailable for this scan.
+ */
+folderOnly: boolean, volumeLabel: string, };
