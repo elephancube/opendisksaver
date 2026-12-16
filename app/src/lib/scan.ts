@@ -91,6 +91,7 @@ export function canFastScan(volume: VolumeEntry | undefined): boolean {
 export const FALLBACK_REASONS = [
   'uacDeclined',
   'helperMissing',
+  'helperUnsafeLocation',
   'helperFailed',
   'unsupportedVolume',
 ] as const;

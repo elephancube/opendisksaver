@@ -396,6 +396,13 @@ fn failure_codes_and_downcast() {
             ClientError::HelperNotFound(PathBuf::from("x")),
             "helperMissing",
         ),
+        (
+            ClientError::HelperLocationUnsafe {
+                path: PathBuf::from("x"),
+                detail: String::new(),
+            },
+            "helperUnsafeLocation",
+        ),
         (ClientError::ConnectTimeout, "helperFailed"),
         (ClientError::HelperExited { code: Some(1) }, "helperFailed"),
     ];

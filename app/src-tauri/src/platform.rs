@@ -67,7 +67,7 @@ pub fn mft_scanner(volume: VolumeInfo, parent_window: Option<isize>) -> Option<A
 }
 
 /// If `e` means "the fast scan is not possible, use the walk scan instead", the reason code
-/// (`uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`) shown to the user.
+/// (`uacDeclined`, `helperMissing`, `helperUnsafeLocation`, `helperFailed`, `unsupportedVolume`) shown to the user.
 pub fn fallback_reason(e: &ScanError) -> Option<&'static str> {
     #[cfg(windows)]
     {

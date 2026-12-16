@@ -55,6 +55,9 @@ pub enum MftFailure {
     ElevationDeclined,
     /// The helper executable does not exist.
     HelperMissing(PathBuf),
+    /// The helper is installed where the current user could modify it, so it is not run
+    /// elevated (e.g. a per-user or portable install).
+    HelperLocationUnsafe(PathBuf),
     /// The helper could not be started, died, timed out, or spoke an invalid protocol.
     HelperFailed(String),
     /// The scan root is not a volume root or the volume cannot be read by the helper
@@ -64,11 +67,13 @@ pub enum MftFailure {
 
 /// Stable reason codes, shared with the UI (`scan.fallback.<code>`).
 impl MftFailure {
-    /// Code of the reason: `uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`.
+    /// Code of the reason: `uacDeclined`, `helperMissing`, `helperUnsafeLocation`,
+    /// `helperFailed`, `unsupportedVolume`.
     pub fn reason_code(&self) -> &'static str {
         match self {
             Self::ElevationDeclined => "uacDeclined",
             Self::HelperMissing(_) => "helperMissing",
+            Self::HelperLocationUnsafe(_) => "helperUnsafeLocation",
             Self::HelperFailed(_) => "helperFailed",
             Self::Unsupported(_) => "unsupportedVolume",
         }
@@ -92,6 +97,13 @@ impl fmt::Display for MftFailure {
         match self {
             Self::ElevationDeclined => f.write_str("administrator permission was declined"),
             Self::HelperMissing(p) => write!(f, "MFT helper not found at {}", p.display()),
+            Self::HelperLocationUnsafe(p) => {
+                write!(
+                    f,
+                    "MFT helper at {} is in a user-writable location",
+                    p.display()
+                )
+            }
             Self::HelperFailed(m) => write!(f, "MFT helper failed: {m}"),
             Self::Unsupported(m) => write!(f, "fast scan is not possible here: {m}"),
         }
@@ -105,6 +117,7 @@ impl From<ClientError> for MftFailure {
         match e {
             ClientError::ElevationCancelled => Self::ElevationDeclined,
             ClientError::HelperNotFound(p) => Self::HelperMissing(p),
+            ClientError::HelperLocationUnsafe { path, .. } => Self::HelperLocationUnsafe(path),
             other => Self::HelperFailed(other.to_string()),
         }
     }

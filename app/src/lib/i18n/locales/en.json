@@ -26,6 +26,7 @@
   "scan.cancelledNotice": "The scan was cancelled.",
   "scan.fallback.uacDeclined": "Administrator permission was not granted, so the standard scan was used instead.",
   "scan.fallback.helperMissing": "The fast-scan helper was not found, so the standard scan was used instead.",
+  "scan.fallback.helperUnsafeLocation": "The fast-scan helper is installed in a folder your account can change, so it was not run as administrator and the standard scan was used instead. Install OpenDiskSaver for all users (Program Files) to use fast scan.",
   "scan.fallback.helperFailed": "The fast scan could not be completed, so the standard scan was used instead.",
   "scan.fallback.unsupportedVolume": "The fast scan cannot read this drive, so the standard scan was used instead.",
   "scan.noVolumes": "No drives found.",

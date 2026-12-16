@@ -44,3 +44,10 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# Optimized build with debug assertions, for measuring the fast scan on a real volume from
+# test binaries. Debug assertions disable the release-only helper location and client image
+# checks (which require an installed opendisksaver.exe), so never ship this profile.
+[profile.profiling]
+inherits = "release"
+debug-assertions = true

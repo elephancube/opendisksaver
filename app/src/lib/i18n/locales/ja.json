@@ -26,6 +26,7 @@
   "scan.cancelledNotice": "スキャンをキャンセルしました。",
   "scan.fallback.uacDeclined": "管理者権限が許可されなかったため、通常走査に切り替えました。",
   "scan.fallback.helperMissing": "高速スキャン用のヘルパーが見つからないため、通常走査に切り替えました。",
+  "scan.fallback.helperUnsafeLocation": "高速スキャン用のヘルパーが、このアカウントで変更できるフォルダにあるため、管理者として実行せず通常走査に切り替えました。高速スキャンを使うには、すべてのユーザー向けに（Program Filesへ）インストールしてください。",
   "scan.fallback.helperFailed": "高速スキャンを完了できなかったため、通常走査に切り替えました。",
   "scan.fallback.unsupportedVolume": "このドライブは高速スキャンで読み取れないため、通常走査に切り替えました。",
   "scan.noVolumes": "ドライブが見つかりません。",

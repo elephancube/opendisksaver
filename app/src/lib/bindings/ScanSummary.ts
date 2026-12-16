@@ -9,7 +9,7 @@ import type { SkipReasonCount } from "./SkipReasonCount";
 export type ScanSummary = { elevated: boolean, method: ScanMethod, 
 /**
  * Set when the fast scan was requested but the walk scan ran instead; the reason code
- * (`uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`).
+ * (`uacDeclined`, `helperMissing`, `helperUnsafeLocation`, `helperFailed`, `unsupportedVolume`).
  */
 fallbackReason: string | null, startedAtMs: number, finishedAtMs: number, durationMs: number, totals: ProgressSnapshot, skipped: number, skippedByReason: Array<SkipReasonCount>, 
 /**

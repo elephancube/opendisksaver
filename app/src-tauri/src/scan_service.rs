@@ -107,7 +107,7 @@ pub struct ScanSummary {
     pub elevated: bool,
     pub method: ScanMethod,
     /// Set when the fast scan was requested but the walk scan ran instead; the reason code
-    /// (`uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`).
+    /// (`uacDeclined`, `helperMissing`, `helperUnsafeLocation`, `helperFailed`, `unsupportedVolume`).
     pub fallback_reason: Option<String>,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
