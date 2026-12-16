@@ -6,4 +6,7 @@
 
 pub mod attrs;
 pub mod model;
+pub mod scan;
+pub mod traversal;
+pub mod volume;
 pub mod wtf8;

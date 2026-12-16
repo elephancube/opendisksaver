@@ -8,6 +8,7 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
+ods-core = { path = "../ods-core" }
 
 [lints]
 workspace = true

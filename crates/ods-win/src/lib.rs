@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 pub mod single_instance;
+pub mod volume;
 
 #[cfg(test)]
 mod tests {
