@@ -2072,12 +2072,17 @@ dependencies = [
 [[package]]
 name = "ods-mft-helper"
 version = "0.1.0"
+dependencies = [
+ "ods-win",
+]
 
 [[package]]
 name = "ods-win"
 version = "0.1.0"
 dependencies = [
  "ods-core",
+ "ods-ipc",
+ "ods-mft",
  "rayon",
  "tempfile",
  "tracing",

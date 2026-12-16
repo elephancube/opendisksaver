@@ -9,11 +9,14 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 ods-core = { path = "../ods-core" }
+ods-ipc = { path = "../ods-ipc" }
+ods-mft = { path = "../ods-mft" }
 rayon = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = { workspace = true }
+ods-mft = { path = "../ods-mft", features = ["test-util"] }
 
 [lints]
 workspace = true

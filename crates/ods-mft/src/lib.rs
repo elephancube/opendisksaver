@@ -39,9 +39,12 @@ mod record;
 mod runlist;
 mod volume;
 
+#[cfg(feature = "test-util")]
+pub mod fixture;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod testutil;
 
 pub use boot::{BOOT_READ_SIZE, BootSector};

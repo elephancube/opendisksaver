@@ -5,6 +5,20 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
+build = "build.rs"
+
+# The binary requires elevation (embedded manifest), so it has no unit tests: a test
+# harness built from it could not start non-elevated. The logic and its tests live in
+# `ods_win::mft_pipe`.
+[[bin]]
+name = "ods-mft-helper"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false
+
+[target.'cfg(windows)'.dependencies]
+ods-win = { path = "../ods-win" }
 
 [lints]
 workspace = true

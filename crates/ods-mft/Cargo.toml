@@ -14,3 +14,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[features]
+# Exposes `ods_mft::fixture` (synthetic volume images) to other crates' tests.
+test-util = []
