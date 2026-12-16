@@ -3,20 +3,24 @@ import { detectLocale, formatBytes, translate } from './core';
 
 describe('translate', () => {
   it('interpolates params', () => {
-    expect(translate('en', 'demo.freeSpace', { size: '1 GB' })).toBe('1 GB free');
-    expect(translate('ja', 'demo.freeSpace', { size: '1 GB' })).toBe('空き 1 GB');
+    expect(translate('en', 'error.pathNotFound', { path: 'C:\\x' })).toBe('Path not found: C:\\x');
+    expect(translate('ja', 'scan.volume.free', { free: '1 GB', total: '2 GB' })).toBe(
+      '2 GB 中 1 GB 空き',
+    );
   });
   it('keeps unknown placeholders intact', () => {
-    expect(translate('en', 'demo.freeSpace')).toBe('{size} free');
+    expect(translate('en', 'error.accessDenied')).toBe('Access denied: {path}');
   });
   it('selects plural forms', () => {
-    expect(translate('en', 'demo.itemCount', { count: 1 })).toBe('1 item');
-    expect(translate('en', 'demo.itemCount', { count: 2 })).toBe('2 items');
-    expect(translate('ja', 'demo.itemCount', { count: 1 })).toBe('1 件');
+    expect(translate('en', 'scan.volumeCount', { count: 1 })).toBe('1 drive found');
+    expect(translate('en', 'scan.volumeCount', { count: 2 })).toBe('2 drives found');
+    expect(translate('ja', 'scan.volumeCount', { count: 1 })).toBe(
+      '1 個のドライブが見つかりました',
+    );
   });
   it('falls back to en, then to the key', () => {
-    const catalog = { en: { 'demo.freeSpace': '{size} free' }, ja: {} };
-    expect(translate('ja', 'demo.freeSpace', { size: 'X' }, catalog)).toBe('X free');
+    const catalog = { en: { 'error.pathNotFound': 'nf {path}' }, ja: {} };
+    expect(translate('ja', 'error.pathNotFound', { path: 'X' }, catalog)).toBe('nf X');
     expect(translate('en', 'no.such.key' as never)).toBe('no.such.key');
   });
 });

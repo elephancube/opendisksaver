@@ -1,30 +1,22 @@
 <script lang="ts">
-  import { LOCALES, fmt, locale, t } from './lib/i18n/index.svelte';
+  import Header from './components/Header.svelte';
+  import ResultsView from './views/ResultsView.svelte';
+  import ScanView from './views/ScanView.svelte';
+  import { view } from './lib/stores/view.svelte';
+  import './app.css';
 </script>
 
+<Header />
 <main>
-  <h1>{t('app.title')}</h1>
-  <p>{t('app.subtitle')}</p>
-  <label>
-    {t('settings.language')}
-    <select bind:value={locale.value}>
-      {#each LOCALES as code (code)}
-        <option value={code}>
-          {t(code === 'en' ? 'settings.language.en' : 'settings.language.ja')}
-        </option>
-      {/each}
-    </select>
-  </label>
-  <p>
-    {t('demo.itemCount', { count: 3 })} / {t('demo.freeSpace', {
-      size: fmt.bytes(1.5 * 1024 ** 3),
-    })}
-  </p>
+  {#if view.value === 'scan'}
+    <ScanView />
+  {:else}
+    <ResultsView />
+  {/if}
 </main>
 
 <style>
   main {
-    font-family: system-ui, sans-serif;
-    padding: 2rem;
+    padding: 1.25rem;
   }
 </style>
