@@ -2,9 +2,13 @@
   import Breadcrumbs from '../components/Breadcrumbs.svelte';
   import FolderTree from '../components/FolderTree.svelte';
   import SizeModeToggle from '../components/SizeModeToggle.svelte';
+  import ScanSummary from '../components/ScanSummary.svelte';
   import Treemap from '../components/Treemap.svelte';
-  import { t } from '../lib/i18n/index.svelte';
+  import { formatElapsed } from '../lib/scan';
+  import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
+
+  let open = $state(false);
 </script>
 
 <section class="results">
@@ -16,6 +20,31 @@
       <Breadcrumbs />
       <SizeModeToggle />
     </div>
+    {#if results.summary}
+      {@const s = results.summary}
+      <div class="strip">
+        <button
+          type="button"
+          class="strip-toggle"
+          aria-expanded={open}
+          aria-controls="scan-summary-details"
+          onclick={() => (open = !open)}
+        >
+          <span aria-hidden="true">{open ? '▾' : '▸'}</span>
+          <span class="strip-title">{t('results.summary.toggle')}</span>
+          <span class="strip-line">
+            {t('results.summary.line', {
+              duration: formatElapsed(s.durationMs),
+              files: fmt.number(s.totals.files),
+              skipped: fmt.number(s.skipped),
+            })}
+          </span>
+        </button>
+        {#if open}
+          <div id="scan-summary-details" class="strip-body"><ScanSummary summary={s} /></div>
+        {/if}
+      </div>
+    {/if}
     <div class="panes">
       <div class="tree-pane"><FolderTree /></div>
       <div class="map-pane" aria-label={t('results.treemapLabel')}>
@@ -38,6 +67,32 @@
     justify-content: space-between;
     align-items: center;
     gap: 1rem;
+  }
+  .strip-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: 100%;
+    padding: 0.2rem 0.5rem;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    cursor: pointer;
+  }
+  .strip-title {
+    font-weight: 600;
+  }
+  .strip-line {
+    opacity: 0.8;
+    font-variant-numeric: tabular-nums;
+  }
+  .strip-body {
+    max-height: 40vh;
+    overflow: auto;
+    margin-top: 0.25rem;
   }
   .panes {
     display: grid;

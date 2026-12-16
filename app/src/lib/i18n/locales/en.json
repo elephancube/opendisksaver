@@ -30,6 +30,8 @@
   "scan.progress.allocated": "Actual disk usage",
   "scan.progress.skipped": "Skipped",
   "scan.progress.elapsed": "Elapsed",
+  "results.summary.toggle": "Scan summary",
+  "results.summary.line": "{duration} · {files} files · skipped {skipped}",
   "scan.summary.heading": "Scan summary",
   "scan.summary.method": "Method",
   "scan.summary.privilege": "Privileges",

@@ -36,4 +36,10 @@ cloud: boolean,
 /**
  * Online-only cloud file (false for directories and "other").
  */
-onlineOnly: boolean, };
+onlineOnly: boolean, 
+/**
+ * Logical bytes of cloud placeholder files below this node (directories: subtree total;
+ * files: `size` if cloud; "other": sum of the folded items). May exceed `size` in allocated mode; clamp when
+ * computing a ratio.
+ */
+cloudBytes: number, };

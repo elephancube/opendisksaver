@@ -97,10 +97,12 @@ export const mockApi: Api = {
         otherCount: null,
         cloud: false,
         onlineOnly: false,
+        cloudBytes: 0,
       })),
       otherCount: null,
       cloud: false,
       onlineOnly: false,
+      cloudBytes: 0,
     }),
   getNode: (_scanId, node) => {
     const row = rows.find((r) => r.id === node) ?? rows[0]!;

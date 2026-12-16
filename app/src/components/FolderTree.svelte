@@ -373,12 +373,12 @@
   .viewport {
     flex: 1;
     min-height: 0;
-    overflow: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
     position: relative;
   }
   .spacer {
     position: relative;
-    min-width: 36rem;
   }
   .window {
     position: absolute;
@@ -431,7 +431,12 @@
     text-overflow: ellipsis;
   }
   .tag {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 9rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 0.75rem;
     padding: 0 0.35rem;
     border: 1px solid var(--border);
@@ -440,18 +445,22 @@
   }
   .count {
     flex: none;
+    width: 5.5rem;
+    text-align: right;
+    white-space: nowrap;
     font-size: 0.8rem;
     opacity: 0.7;
   }
   .size {
     flex: none;
-    width: 6rem;
+    width: 5.5rem;
     text-align: right;
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
   .bar {
     flex: none;
-    width: 4.5rem;
+    width: 3.5rem;
     height: 0.5rem;
     background: color-mix(in srgb, var(--fg) 12%, transparent);
     border-radius: 3px;

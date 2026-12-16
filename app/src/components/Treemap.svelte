@@ -4,7 +4,13 @@
   import type { TreemapNode } from '../lib/bindings/TreemapNode';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
-  import { hitTest, layoutNested, rectFileColor, type LayoutRect } from '../lib/treemap/nested';
+  import {
+    hitTest,
+    layoutNested,
+    leafDirColor,
+    rectFileColor,
+    type LayoutRect,
+  } from '../lib/treemap/nested';
 
   const HEADER = 16;
 
@@ -83,6 +89,8 @@
       case 'unexpanded':
       case 'notFollowed':
         return '#cc79a7';
+      case 'dir':
+        return leafDirColor(r);
       default:
         return '#8a8f98';
     }
@@ -104,7 +112,7 @@
     const border = css.getPropertyValue('--border').trim() || '#888';
     const accent = css.getPropertyValue('--accent').trim() || '#06f';
     ctx.clearRect(0, 0, width, height);
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = `12px ${css.fontFamily || 'sans-serif'}`;
     ctx.textBaseline = 'middle';
 
     for (const r of rects) {

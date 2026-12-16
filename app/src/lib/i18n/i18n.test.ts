@@ -16,6 +16,12 @@ describe('translate', () => {
     expect(translate('en', 'scan.volumeCount', { count: 2 })).toBe('2 drives found');
     expect(translate('ja', 'scan.volumeCount', { count: 1 })).toBe('1個のドライブが見つかりました');
   });
+  it('groups digits of numeric params', () => {
+    expect(translate('en', 'scan.volumeCount', { count: 1976132 })).toBe('1,976,132 drives found');
+    expect(translate('ja', 'scan.volumeCount', { count: 1976132 })).toBe(
+      '1,976,132個のドライブが見つかりました',
+    );
+  });
   it('falls back to en, then to the key', () => {
     const catalog = { en: { 'error.pathNotFound': 'nf {path}' }, ja: {} };
     expect(translate('ja', 'error.pathNotFound', { path: 'X' }, catalog)).toBe('nf X');

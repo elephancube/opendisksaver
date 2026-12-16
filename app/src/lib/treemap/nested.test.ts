@@ -4,6 +4,7 @@ import {
   CLOUD_COLOR,
   fileColor,
   hitTest,
+  leafDirColor,
   layoutNested,
   ONLINE_ONLY_COLOR,
   rectFileColor,
@@ -12,7 +13,7 @@ import {
 
 let nextId = 1;
 const file = (size: number, name = 'a.txt'): TreemapNode => ({
-  id: nextId++, name, size, kind: 'file', children: [], otherCount: null, cloud: false, onlineOnly: false,
+  id: nextId++, name, size, kind: 'file', children: [], otherCount: null, cloud: false, onlineOnly: false, cloudBytes: 0,
 }); // prettier-ignore
 const dir = (children: TreemapNode[]): TreemapNode => ({
   id: nextId++,
@@ -23,9 +24,10 @@ const dir = (children: TreemapNode[]): TreemapNode => ({
   otherCount: null,
   cloud: false,
   onlineOnly: false,
+  cloudBytes: 0,
 });
 const other = (size: number, n: number): TreemapNode => ({
-  id: null, name: '', size, kind: 'other', children: [], otherCount: n, cloud: false, onlineOnly: false,
+  id: null, name: '', size, kind: 'other', children: [], otherCount: n, cloud: false, onlineOnly: false, cloudBytes: 0,
 }); // prettier-ignore
 
 const tree = dir([
@@ -126,5 +128,21 @@ describe('cloud colouring', () => {
     expect(rectFileColor(byName('a.jpg'))).toBe(CLOUD_COLOR);
     expect(rectFileColor(byName('b.jpg'))).toBe(ONLINE_ONLY_COLOR);
     expect(rectFileColor(byName('c.jpg'))).toBe(fileColor('c.jpg'));
+  });
+});
+
+describe('leaf directory colouring', () => {
+  it('is neutral without cloud data and tints toward cloud proportionally', () => {
+    expect(leafDirColor({ size: 100, cloudBytes: 0 })).toBe('rgb(140, 127, 112)');
+    expect(leafDirColor({ size: 100, cloudBytes: 100 })).toBe('rgb(86, 180, 233)');
+    expect(leafDirColor({ size: 100, cloudBytes: 500 })).toBe('rgb(86, 180, 233)');
+    const half = leafDirColor({ size: 100, cloudBytes: 50 });
+    expect(half).not.toBe(leafDirColor({ size: 100, cloudBytes: 0 }));
+    expect(half).not.toBe(leafDirColor({ size: 100, cloudBytes: 100 }));
+  });
+  it('propagates cloudBytes into layout rects', () => {
+    const d: TreemapNode = { ...dir([]), size: 100, cloudBytes: 40 };
+    const [r] = layoutNested({ ...dir([d]), size: 100 }, { x: 0, y: 0, w: 100, h: 100 });
+    expect(r!.cloudBytes).toBe(40);
   });
 });

@@ -23,11 +23,14 @@ export function detectLocale(lang: string | undefined): Locale {
   return lang?.toLowerCase().startsWith('ja') ? 'ja' : 'en';
 }
 
-function interpolate(template: string, params?: Params): string {
+function interpolate(locale: Locale, template: string, params?: Params): string {
   if (!params) return template;
-  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    name in params ? String(params[name]) : match,
-  );
+  return template.replace(/\{(\w+)\}/g, (match, name: string) => {
+    if (!(name in params)) return match;
+    const value = params[name];
+    // Numbers get locale-aware grouping (1,976,132); pre-formatted strings pass through.
+    return typeof value === 'number' ? new Intl.NumberFormat(locale).format(value) : String(value);
+  });
 }
 
 function lookup(catalog: Catalog, locale: Locale, key: string): string | undefined {
@@ -51,7 +54,7 @@ export function translate(
     template =
       lookup(catalog, locale, `${key}.${category}`) ?? lookup(catalog, locale, `${key}.other`);
   }
-  return interpolate(template ?? key, params);
+  return interpolate(locale, template ?? key, params);
 }
 
 export function formatNumber(locale: Locale, value: number, options?: Intl.NumberFormatOptions) {

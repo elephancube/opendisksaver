@@ -30,6 +30,8 @@
   "scan.progress.allocated": "実際のディスク使用量",
   "scan.progress.skipped": "スキップ",
   "scan.progress.elapsed": "経過時間",
+  "results.summary.toggle": "スキャンの概要",
+  "results.summary.line": "{duration} · {files}ファイル · スキップ {skipped}",
   "scan.summary.heading": "スキャン結果の概要",
   "scan.summary.method": "方式",
   "scan.summary.privilege": "権限",

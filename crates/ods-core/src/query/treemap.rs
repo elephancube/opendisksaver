@@ -60,6 +60,10 @@ pub struct TreemapNode {
     pub cloud: bool,
     /// Online-only cloud file (false for directories and "other").
     pub online_only: bool,
+    /// Logical bytes of cloud placeholder files below this node (directories: subtree total;
+    /// files: `size` if cloud; "other": sum of the folded items). May exceed `size` in allocated mode; clamp when
+    /// computing a ratio.
+    pub cloud_bytes: u64,
 }
 
 struct Slot {
@@ -102,6 +106,7 @@ pub fn treemap(
             other_count: None,
             cloud: cloud_flags(tree, node).0,
             online_only: cloud_flags(tree, node).1,
+            cloud_bytes: cloud_bytes(tree, node, mode),
         },
         kids: Vec::new(),
     }];
@@ -137,6 +142,7 @@ pub fn treemap(
                         other_count: None,
                         cloud: cloud_flags(tree, c).0,
                         online_only: cloud_flags(tree, c).1,
+                        cloud_bytes: cloud_bytes(tree, c, mode),
                     },
                     kids: Vec::new(),
                 });
@@ -157,6 +163,7 @@ pub fn treemap(
                         other_count: Some(rest.len() as u32),
                         cloud: false,
                         online_only: false,
+                        cloud_bytes: rest.iter().map(|&c| cloud_bytes(tree, c, mode)).sum(),
                     },
                     kids: Vec::new(),
                 });
@@ -193,6 +200,20 @@ fn placeholder() -> TreemapNode {
         other_count: None,
         cloud: false,
         online_only: false,
+        cloud_bytes: 0,
+    }
+}
+
+/// Cloud bytes of a node: directories use the aggregated subtree stats, files their own size
+/// when they are cloud placeholders.
+fn cloud_bytes(tree: &AggregatedTree, id: NodeId, mode: SizeMode) -> u64 {
+    if let Some(s) = tree.stats(id) {
+        return s.cloud_bytes;
+    }
+    if cloud_flags(tree, id).0 {
+        tree.size(id, mode)
+    } else {
+        0
     }
 }
 

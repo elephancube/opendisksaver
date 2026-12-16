@@ -24,6 +24,8 @@ export interface LayoutRect extends Rect {
   otherCount: number | null;
   cloud: boolean;
   onlineOnly: boolean;
+  /** Cloud bytes below this rect (see `TreemapNode.cloudBytes`). */
+  cloudBytes: number;
   /** True when children were laid out inside this rect. */
   framed: boolean;
 }
@@ -79,6 +81,7 @@ function place(
       otherCount: node.otherCount,
       cloud: node.cloud,
       onlineOnly: node.onlineOnly,
+      cloudBytes: Number(node.cloudBytes),
       framed,
     });
     if (framed) place(node, inner, depth + 1, o, out);
@@ -104,6 +107,29 @@ export function rectFileColor(r: Pick<LayoutRect, 'name' | 'cloud' | 'onlineOnly
   if (r.onlineOnly) return ONLINE_ONLY_COLOR;
   if (r.cloud) return CLOUD_COLOR;
   return fileColor(r.name);
+}
+
+/** Neutral fill of directories drawn as leaves (distinct from frames and the hatched "other"). */
+export const LEAF_DIR_COLOR = '#8c7f70';
+
+/** Share (0..1) of a rect's size that is cloud data. */
+export function cloudRatio(r: Pick<LayoutRect, 'size' | 'cloudBytes'>): number {
+  if (r.size <= 0 || r.cloudBytes <= 0) return 0;
+  return Math.min(1, r.cloudBytes / r.size);
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** Fill of a leaf directory: neutral, tinted toward the cloud colour by its cloud share. */
+export function leafDirColor(r: Pick<LayoutRect, 'size' | 'cloudBytes'>): string {
+  const k = cloudRatio(r);
+  const a = hexToRgb(LEAF_DIR_COLOR);
+  const b = hexToRgb(CLOUD_COLOR);
+  const m = a.map((v, i) => Math.round(v + (b[i]! - v) * k));
+  return `rgb(${m[0]}, ${m[1]}, ${m[2]})`;
 }
 
 const PALETTE = [
