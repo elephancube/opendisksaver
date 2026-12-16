@@ -54,6 +54,9 @@ pub use entry::{
     ROOT_RECORD, frn_record, frn_sequence, make_frn,
 };
 pub use error::MftError;
-pub use parser::{MftParser, MftSink, parse_mft_bytes};
+pub use parser::{
+    MAX_EARLY_EXTENSIONS, MAX_NAMES_PER_ENTRY, MAX_PENDING_BASES, MftParser, MftSink,
+    parse_mft_bytes,
+};
 pub use runlist::DataRun;
-pub use volume::{DEFAULT_CHUNK_SIZE, MemVolume, MftReader, VolumeRead};
+pub use volume::{DEFAULT_CHUNK_SIZE, MAX_MFT_EXTENSIONS, MemVolume, MftReader, VolumeRead};

@@ -4,6 +4,7 @@
 use crate::bytes::{span, u8_at, u16_at, u32_at, u64_at};
 use crate::entry::{FRN_RECORD_MASK, MftName};
 use crate::fixup;
+use crate::parser::MAX_NAMES_PER_ENTRY;
 
 pub(crate) const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 pub(crate) const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
@@ -299,7 +300,10 @@ pub(crate) struct Accum {
     pub fn_times: Option<[u64; 3]>,
     /// Reparse tag from `$FILE_NAME` (the "EA size / reparse tag" field), 0 if none.
     pub fn_reparse: u32,
+    /// At most [`MAX_NAMES_PER_ENTRY`] names; the rest are counted in `names_dropped`.
     pub names: Vec<MftName>,
+    /// Names dropped because `names` was full.
+    pub names_dropped: u64,
     pub data: Option<Size>,
     pub wof: Option<Size>,
     pub ads_count: u32,
@@ -319,7 +323,13 @@ impl Accum {
         if self.fn_reparse == 0 {
             self.fn_reparse = other.fn_reparse;
         }
-        self.names.extend(other.names);
+        let room = MAX_NAMES_PER_ENTRY.saturating_sub(self.names.len());
+        let extra = other.names.len().saturating_sub(room);
+        self.names_dropped = self
+            .names_dropped
+            .saturating_add(other.names_dropped)
+            .saturating_add(extra as u64);
+        self.names.extend(other.names.into_iter().take(room));
         self.data = self.data.or(other.data);
         self.wof = self.wof.or(other.wof);
         self.add_ads(other.ads_count, other.ads_logical, other.ads_allocated);
@@ -369,7 +379,9 @@ impl Accum {
                 if self.fn_reparse == 0 {
                     self.fn_reparse = u32_at(v, 0x3C).ok_or(())?;
                 }
-                if namespace != NAMESPACE_DOS {
+                if namespace != NAMESPACE_DOS && self.names.len() >= MAX_NAMES_PER_ENTRY {
+                    self.names_dropped = self.names_dropped.saturating_add(1);
+                } else if namespace != NAMESPACE_DOS {
                     let name = raw
                         .chunks_exact(2)
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -418,12 +430,13 @@ const LIST_ENTRY_MIN: usize = 0x1A;
 /// Extension records listed in a resident attribute list value, excluding `own_record`.
 /// `None` if the list is malformed.
 pub(crate) fn list_segments(v: &[u8], own_record: u64) -> Option<Vec<(u64, u16)>> {
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<(u64, u16)> = Vec::new();
     for e in list_entries(v) {
         let e = e.ok()?;
         let rec = e.segment & FRN_RECORD_MASK;
         let seq = (e.segment >> 48) as u16;
-        if rec != own_record && !out.contains(&(rec, seq)) {
+        if rec != own_record && seen.insert((rec, seq)) {
             out.push((rec, seq));
         }
     }

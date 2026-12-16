@@ -9,7 +9,8 @@
 //!
 //! - [`Pipe::create_server`] creates the helper's end: `FILE_FLAG_FIRST_PIPE_INSTANCE`,
 //!   one instance, byte mode, `PIPE_REJECT_REMOTE_CLIENTS`, and a security descriptor whose
-//!   DACL grants exactly [`CLIENT_ACCESS`] to one user SID and nothing to anyone else.
+//!   DACL grants exactly [`CLIENT_ACCESS`] to one user SID, only `READ_CONTROL` to the owner
+//!   and nothing to anyone else, with a medium no-read-up/no-write-up label.
 //! - [`Pipe::connect_client`] opens the UI's end with exactly [`CLIENT_ACCESS`] and an
 //!   identification-level security quality of service.
 //! - [`Pipe::reader`] / [`Pipe::writer`] adapt the pipe to [`std::io::Read`] /
@@ -204,9 +205,14 @@ pub(crate) fn is_canonical_sid_syntax(sid: &str) -> bool {
 }
 
 /// The SDDL of the server pipe's security descriptor for `client_sid`:
-/// a protected DACL with a single allow ACE of [`CLIENT_ACCESS`] for that SID, plus an
-/// explicit medium mandatory label (no-write-up) so an elevated creator does not leave the
-/// object at an integrity level the non-elevated UI cannot open.
+///
+/// - a protected DACL with a single allow ACE of [`CLIENT_ACCESS`] for that SID;
+/// - an `OWNER RIGHTS` ACE granting only `READ_CONTROL`, which replaces the implicit
+///   `READ_CONTROL | WRITE_DAC` of the owner (the elevated creator), so not even the owner
+///   can rewrite the DACL through a handle;
+/// - an explicit medium mandatory label with no-write-up **and** no-read-up, so an elevated
+///   creator does not leave the object at an integrity level the non-elevated UI cannot
+///   open, while low-integrity processes (sandboxes) of the same user cannot open it at all.
 pub(crate) fn server_sddl(client_sid: &str) -> io::Result<String> {
     if !is_canonical_sid_syntax(client_sid) {
         return Err(io::Error::new(
@@ -215,7 +221,7 @@ pub(crate) fn server_sddl(client_sid: &str) -> io::Result<String> {
         ));
     }
     Ok(format!(
-        "D:P(A;;0x{CLIENT_ACCESS:x};;;{client_sid})S:(ML;;NW;;;ME)"
+        "D:P(A;;0x{CLIENT_ACCESS:x};;;{client_sid})(A;;RC;;;OW)S:(ML;;NWNR;;;ME)"
     ))
 }
 
@@ -661,11 +667,11 @@ mod tests {
         let name = unique_name("dacl");
         let pipe = Pipe::create_server(&name, &sid).unwrap();
         let dacl = sddl_of(&pipe, DACL_SECURITY_INFORMATION);
-        assert_eq!(dacl, format!("D:P(A;;0x100083;;;{sid})"));
+        assert_eq!(dacl, format!("D:P(A;;0x100083;;;{sid})(A;;RC;;;OW)"));
         let label = sddl_of(&pipe, LABEL_SECURITY_INFORMATION);
         // The system may add the auto-inherited flag (`S:AI(...)`); one medium label ACE.
         assert!(label.starts_with("S:"), "{label}");
-        assert!(label.ends_with("(ML;;NW;;;ME)"), "{label}");
+        assert!(label.ends_with("(ML;;NWNR;;;ME)"), "{label}");
         assert_eq!(label.matches('(').count(), 1, "{label}");
         let owner = sddl_of(&pipe, OWNER_SECURITY_INFORMATION);
         assert!(owner.starts_with("O:"), "{owner}");

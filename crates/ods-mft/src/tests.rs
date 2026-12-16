@@ -340,6 +340,106 @@ fn out_of_order_and_abort() {
 }
 
 #[test]
+fn names_per_entry_are_capped() {
+    // A base with an unknown (non-resident) list accepts every matching extension record;
+    // 40 extension records with 30 names each exceed the cap.
+    const BIG: usize = 4096;
+    let base = RecordBuilder::new(BIG)
+        .seq(2)
+        .si(0, [0; 3])
+        .attr_list_nonresident(&[(1, Some(9))], 300)
+        .name(ROOT, "base", NS_WIN32);
+    let mut recs = vec![(1000, base.build())];
+    for i in 0..40u64 {
+        let mut b = RecordBuilder::new(BIG).seq(1).extension_of(1000 | 2 << 48);
+        for j in 0..30 {
+            b = b.name(ROOT, &format!("n{i}_{j}"), NS_WIN32);
+        }
+        recs.push((1001 + i, b.build()));
+    }
+    let (e, stats) = run(&recs);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].names.len(), MAX_NAMES_PER_ENTRY);
+    assert_eq!(e[0].link_count as usize, MAX_NAMES_PER_ENTRY);
+    assert_eq!(
+        stats.names_dropped,
+        (1 + 40 * 30 - MAX_NAMES_PER_ENTRY) as u64
+    );
+}
+
+#[test]
+fn pending_bases_are_capped() {
+    let mut out = Vec::new();
+    let mut p = MftParser::with_limits(1, 100);
+    let recs = [
+        (50, listed_base(50, 1, &[(60, 1)]).build()),
+        // Over the cap: emitted at once, incomplete.
+        (51, listed_base(51, 1, &[(61, 1)]).build()),
+        (60, ext(50, 1, 1).data_resident("", 5).build()),
+        (61, ext(51, 1, 1).data_resident("", 6).build()),
+    ];
+    for (n, r) in recs {
+        p.feed(n, &mut r.clone(), &mut |e: MftEntry| {
+            out.push(e);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    }
+    let stats = p
+        .finish(&mut |e: MftEntry| {
+            out.push(e);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(
+        out.iter().map(MftEntry::record).collect::<Vec<_>>(),
+        [51, 50]
+    );
+    assert_eq!(by_record(&out, 50).logical, 5);
+    assert_eq!(by_record(&out, 51).logical, 0);
+    assert_eq!(stats.incomplete_entries, 1);
+    assert_eq!(
+        stats.skipped_orphan_extension, 1,
+        "61 arrived after 51 was emitted"
+    );
+}
+
+#[test]
+fn early_extensions_are_capped() {
+    let (out, stats) = {
+        let mut out = Vec::new();
+        let mut p = MftParser::with_limits(100, 2);
+        let recs = [
+            (60, ext(70, 1, 1).data_resident("", 500).build()),
+            (61, ext(71, 1, 1).data_resident("", 501).build()),
+            // Over the cap: dropped.
+            (62, ext(72, 1, 1).data_resident("", 502).build()),
+            (70, listed_base(70, 1, &[(60, 1)]).build()),
+            (71, listed_base(71, 1, &[(61, 1)]).build()),
+            (72, listed_base(72, 1, &[(62, 1)]).build()),
+            // Room again: 70 and 71 took their early records.
+            (73, ext(75, 1, 1).data_resident("", 503).build()),
+            (75, listed_base(75, 1, &[(73, 1)]).build()),
+        ];
+        let mut sink = |e: MftEntry| {
+            out.push(e);
+            ControlFlow::Continue(())
+        };
+        for (n, r) in recs {
+            p.feed(n, &mut r.clone(), &mut sink).unwrap();
+        }
+        let stats = p.finish(&mut sink).unwrap();
+        (out, stats)
+    };
+    assert_eq!(by_record(&out, 70).logical, 500);
+    assert_eq!(by_record(&out, 71).logical, 501);
+    assert_eq!(by_record(&out, 72).logical, 0);
+    assert_eq!(by_record(&out, 75).logical, 503);
+    assert_eq!(stats.skipped_orphan_extension, 1, "62 dropped");
+    assert_eq!(stats.incomplete_entries, 1, "72 never got 62");
+}
+
+#[test]
 fn parses_standalone_mft_bytes() {
     let mut bytes = [
         file("$MFT").build(),
@@ -589,6 +689,38 @@ fn reads_mft_with_nonresident_attribute_list_and_chained_extensions() {
     assert_eq!(
         stats.incomplete_entries, 0,
         "unknown list: $MFT emitted at finish"
+    );
+}
+
+#[test]
+fn too_many_mft_extension_records_are_rejected() {
+    let n = 32;
+    let mut list = vec![list_entry(0x80, "", 0, 1 << 48)];
+    for r in 0..=MAX_MFT_EXTENSIONS as u64 {
+        list.push(list_entry(0x80, "", 64 + r, (100 + r) | 1 << 48));
+    }
+    let list = list.concat();
+    let clusters = (list.len() as u64).div_ceil(CLUSTER);
+    let rec0 = RecordBuilder::new(RS)
+        .si(0x06, [0; 3])
+        .attr_list_nonresident(&[(clusters, Some(300))], list.len() as u64)
+        .name(ROOT, "$MFT", NS_WIN32)
+        .data_nonresident(
+            "",
+            0,
+            &[(64, Some(16))],
+            64 * CLUSTER,
+            (n * RS) as u64,
+            None,
+            0,
+        );
+    let recs = records(rec0.build(), n, &[]);
+    let mut vol = build_volume(512, 1, RS, 300 + clusters, &[(Some(16), 64)], &recs);
+    vol[300 * 512..300 * 512 + list.len()].copy_from_slice(&list);
+    let err = MftReader::open(MemVolume(vol)).unwrap_err();
+    assert!(
+        matches!(err, MftError::MftLayout(m) if m.contains("too many")),
+        "{err}"
     );
 }
 

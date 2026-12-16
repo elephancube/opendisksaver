@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,7 @@ use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -45,6 +47,14 @@ pub struct ClientConfig {
     pub write_timeout: Duration,
     /// Caps enforced on the helper's stream.
     pub limits: ClientLimits,
+    /// Refuse to launch an [`HelperLauncher::Elevated`] helper that the current user could
+    /// modify, replace or plant DLLs next to ([`ClientError::HelperLocationUnsafe`]; see
+    /// [`verify_helper_location`]).
+    ///
+    /// Defaults to `true` in release builds and `false` in debug builds, because debug
+    /// builds run the helper from `target\`, which is user-writable. Skipped when the
+    /// current process is itself elevated (no privilege boundary is crossed then).
+    pub verify_helper_location: bool,
 }
 
 impl Default for ClientConfig {
@@ -55,6 +65,7 @@ impl Default for ClientConfig {
             read_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(10),
             limits: ClientLimits::default(),
+            verify_helper_location: cfg!(not(debug_assertions)),
         }
     }
 }
@@ -94,6 +105,15 @@ pub fn default_helper_path() -> io::Result<PathBuf> {
 pub enum ClientError {
     /// The helper executable does not exist.
     HelperNotFound(PathBuf),
+    /// The helper executable or one of its directories can be modified by the current
+    /// (non-elevated) user, so running it elevated would let any of the user's processes
+    /// gain administrator rights. Not launched. Fix: install per machine (`Program Files`).
+    HelperLocationUnsafe {
+        /// The helper path that was refused.
+        path: PathBuf,
+        /// What is wrong (which path is writable, or why the check failed).
+        detail: String,
+    },
     /// The user declined the UAC prompt.
     ElevationCancelled,
     /// Starting the helper failed.
@@ -122,6 +142,11 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HelperNotFound(p) => write!(f, "MFT helper not found at {}", p.display()),
+            Self::HelperLocationUnsafe { path, detail } => write!(
+                f,
+                "refusing to run the MFT helper at {} elevated: {detail}",
+                path.display()
+            ),
             Self::ElevationCancelled => f.write_str("elevation was cancelled by the user"),
             Self::Launch(e) => write!(f, "cannot start the MFT helper: {e}"),
             Self::HelperExited { code } => write!(f, "the MFT helper exited early ({code:?})"),
@@ -211,6 +236,42 @@ impl Drop for ComGuard {
     }
 }
 
+/// Checks that `helper` cannot be modified by the current user and returns the canonical
+/// path to launch (see [`ClientConfig::verify_helper_location`]).
+///
+/// The helper file must not be writable, deletable or re-permissionable by the current
+/// (non-elevated) token; its directory must not allow adding, deleting or renaming entries;
+/// and no ancestor directory may be renamed or re-permissioned. Paths that do not resolve
+/// to a local drive are refused.
+pub fn verify_helper_location(helper: &Path) -> Result<PathBuf, ClientError> {
+    use super::location::{Unsafe, verify_helper_location as verify};
+    verify(helper).map_err(|e| match e {
+        Unsafe::NotFound => ClientError::HelperNotFound(helper.to_owned()),
+        Unsafe::Writable { path, rights } => ClientError::HelperLocationUnsafe {
+            path: helper.to_owned(),
+            detail: format!(
+                "{} is modifiable by the current user (rights 0x{rights:x})",
+                path.display()
+            ),
+        },
+        Unsafe::Other(detail) => ClientError::HelperLocationUnsafe {
+            path: helper.to_owned(),
+            detail,
+        },
+    })
+}
+
+/// The System32 directory (working directory of the elevated helper).
+fn system_directory() -> io::Result<PathBuf> {
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a valid writable buffer; its length is passed implicitly.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
+}
+
 fn launch_elevated(
     helper: &Path,
     params: &str,
@@ -219,6 +280,8 @@ fn launch_elevated(
     let _com = ComGuard::init();
     let file = HSTRING::from(helper.as_os_str());
     let params = HSTRING::from(params);
+    // Start in System32 rather than the UI's (possibly user-writable) current directory.
+    let dir = HSTRING::from(system_directory().map_err(ClientError::Launch)?.as_os_str());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -226,6 +289,7 @@ fn launch_elevated(
         lpVerb: w!("runas"),
         lpFile: windows::core::PCWSTR(file.as_ptr()),
         lpParameters: windows::core::PCWSTR(params.as_ptr()),
+        lpDirectory: windows::core::PCWSTR(dir.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
     };
@@ -295,10 +359,15 @@ impl MftSession {
                 if !helper.is_file() {
                     return Err(ClientError::HelperNotFound(helper.clone()));
                 }
+                let helper = if config.verify_helper_location && !crate::elevation::is_elevated() {
+                    verify_helper_location(helper)?
+                } else {
+                    helper.clone()
+                };
                 let params = args
                     .to_command_line()
                     .map_err(|e| ClientError::Launch(io::Error::other(e)))?;
-                launch_elevated(helper, &params, *parent_window)?
+                launch_elevated(&helper, &params, *parent_window)?
             }
             HelperLauncher::Direct {
                 program,

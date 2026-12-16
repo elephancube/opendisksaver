@@ -5,11 +5,12 @@
 //!
 //! ```text
 //! ods-mft-helper.exe --pipe \\.\pipe\OpenDiskSaver.mft.<32 hex> --client-pid <decimal>
-//!                    --user-sid S-1-<digits>-… --nonce <64 hex>
+//!                    --client-created <decimal> --user-sid S-1-<digits>-… --nonce <64 hex>
 //! ```
 //!
-//! Exactly these four options, in this order, each exactly once. Hex is lower case. None of
-//! the values can contain spaces or quotes, so the command line needs no quoting.
+//! Exactly these five options, in this order, each exactly once. Decimals have no sign and
+//! no leading zeros; hex is lower case. None of the values can contain spaces or quotes, so
+//! the command line needs no quoting.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -49,6 +50,9 @@ pub struct HelperArgs {
     pub pipe_name: String,
     /// Process id of the UI that launched the helper; the only accepted pipe client.
     pub client_pid: u32,
+    /// Creation time (raw `FILETIME`) of that process, so the helper can tell it apart from
+    /// a later process that reuses the PID.
+    pub client_created: u64,
     /// String SID of the UI's user; the only SID granted access to the pipe.
     pub user_sid: String,
     /// Handshake nonce (see `ods_ipc`).
@@ -60,6 +64,7 @@ impl fmt::Debug for HelperArgs {
         f.debug_struct("HelperArgs")
             .field("pipe_name", &self.pipe_name)
             .field("client_pid", &self.client_pid)
+            .field("client_created", &self.client_created)
             .field("user_sid", &self.user_sid)
             .finish_non_exhaustive()
     }
@@ -67,16 +72,18 @@ impl fmt::Debug for HelperArgs {
 
 impl HelperArgs {
     /// Fresh arguments for a helper serving `client_pid`: a random pipe name and nonce from
-    /// the OS RNG and the current user's SID.
+    /// the OS RNG, the creation time of process `client_pid` and the current user's SID.
     pub fn generate(client_pid: u32) -> io::Result<Self> {
         let mut id = [0u8; PIPE_ID_LEN];
         fill_random(&mut id)?;
         let mut nonce = [0u8; NONCE_LEN];
         fill_random(&mut nonce)?;
         let user_sid = crate::single_instance::current_user_sid().map_err(io::Error::from)?;
+        let client_created = super::process::creation_time_of(client_pid)?;
         let args = Self {
             pipe_name: format!("{PIPE_PREFIX}{}", hex(&id)),
             client_pid,
+            client_created,
             user_sid,
             nonce,
         };
@@ -92,6 +99,8 @@ impl HelperArgs {
             self.pipe_name.clone(),
             "--client-pid".into(),
             self.client_pid.to_string(),
+            "--client-created".into(),
+            self.client_created.to_string(),
             "--user-sid".into(),
             self.user_sid.clone(),
             "--nonce".into(),
@@ -112,17 +121,28 @@ impl HelperArgs {
             .iter()
             .map(|a| a.to_str().ok_or(ArgsError("non-Unicode argument")))
             .collect::<Result<_, _>>()?;
-        let [o1, pipe, o2, pid, o3, sid, o4, nonce] = strs.as_slice() else {
-            return Err(ArgsError("expected exactly four options"));
+        let [o1, pipe, o2, pid, o3, created, o4, sid, o5, nonce] = strs.as_slice() else {
+            return Err(ArgsError("expected exactly five options"));
         };
-        if [*o1, *o2, *o3, *o4] != ["--pipe", "--client-pid", "--user-sid", "--nonce"] {
+        if [*o1, *o2, *o3, *o4, *o5]
+            != [
+                "--pipe",
+                "--client-pid",
+                "--client-created",
+                "--user-sid",
+                "--nonce",
+            ]
+        {
             return Err(ArgsError("unexpected option"));
         }
-        let client_pid = parse_pid(pid)?;
+        let client_pid = u32::try_from(parse_decimal(pid, "malformed client pid")?)
+            .map_err(|_| ArgsError("malformed client pid"))?;
+        let client_created = parse_decimal(created, "malformed client creation time")?;
         let nonce = unhex::<NONCE_LEN>(nonce).ok_or(ArgsError("malformed nonce"))?;
         let parsed = Self {
             pipe_name: (*pipe).to_owned(),
             client_pid,
+            client_created,
             user_sid: (*sid).to_owned(),
             nonce,
         };
@@ -140,6 +160,9 @@ impl HelperArgs {
         if self.client_pid == 0 {
             return Err(ArgsError("client pid is zero"));
         }
+        if self.client_created == 0 {
+            return Err(ArgsError("client creation time is zero"));
+        }
         if !is_canonical_sid(&self.user_sid) {
             return Err(ArgsError("malformed user SID"));
         }
@@ -147,15 +170,16 @@ impl HelperArgs {
     }
 }
 
-fn parse_pid(s: &str) -> Result<u32, ArgsError> {
-    const BAD: ArgsError = ArgsError("malformed client pid");
-    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(BAD);
+/// A canonical unsigned decimal (`0` or no leading zeros, ASCII digits only, fits a u64).
+fn parse_decimal(s: &str, what: &'static str) -> Result<u64, ArgsError> {
+    let bad = ArgsError(what);
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad);
     }
     if s.len() > 1 && s.starts_with('0') {
-        return Err(BAD);
+        return Err(bad);
     }
-    s.parse::<u32>().map_err(|_| BAD)
+    s.parse::<u64>().map_err(|_| bad)
 }
 
 /// `true` if `sid` is a syntactically canonical string SID that Windows accepts and formats
@@ -196,27 +220,32 @@ mod tests {
 
     #[test]
     fn generate_parse_roundtrip() {
-        let a = HelperArgs::generate(1234).unwrap();
+        let me = std::process::id();
+        let a = HelperArgs::generate(me).unwrap();
         assert!(a.pipe_name.starts_with(PIPE_PREFIX));
         assert_eq!(a.pipe_name.len(), PIPE_PREFIX.len() + 32);
         let b = HelperArgs::parse(&os(&a.to_args())).unwrap();
         assert_eq!(a, b);
         let line = a.to_command_line().unwrap();
         assert!(!line.contains('"'));
-        assert_eq!(line.split(' ').count(), 8);
+        assert_eq!(line.split(' ').count(), 10);
+        assert_eq!(
+            a.client_created,
+            super::super::process::creation_time_of(me).unwrap()
+        );
     }
 
     #[test]
     fn generate_is_random() {
-        let a = HelperArgs::generate(1).unwrap();
-        let b = HelperArgs::generate(1).unwrap();
+        let a = HelperArgs::generate(std::process::id()).unwrap();
+        let b = HelperArgs::generate(std::process::id()).unwrap();
         assert_ne!(a.pipe_name, b.pipe_name);
         assert_ne!(a.nonce, b.nonce);
     }
 
     #[test]
     fn rejects_anything_unexpected() {
-        let good = HelperArgs::generate(42).unwrap().to_args();
+        let good = HelperArgs::generate(std::process::id()).unwrap().to_args();
         assert!(HelperArgs::parse(&os(&good)).is_ok());
         let mutate = |i: usize, v: &str| {
             let mut a = good.clone();
@@ -241,13 +270,20 @@ mod tests {
             (3, "012"),
             (3, "4294967296"),
             (3, "12a"),
-            (5, "S-1-5-21-1)(A;;GA;;;WD)"),
-            (5, "WD"),
-            (5, "S-1-5-21-01"),
+            (4, "--client-pid"),
+            (5, "0"),
+            (5, "-1"),
+            (5, "0123"),
+            (5, "18446744073709551616"),
+            (5, "1e9"),
             (5, ""),
-            (7, &"A".repeat(64)),
-            (7, &"0".repeat(63)),
-            (7, &"0".repeat(66)),
+            (7, "S-1-5-21-1)(A;;GA;;;WD)"),
+            (7, "WD"),
+            (7, "S-1-5-21-01"),
+            (7, ""),
+            (9, &"A".repeat(64)),
+            (9, &"0".repeat(63)),
+            (9, &"0".repeat(66)),
         ] {
             assert!(mutate(i, v).is_err(), "accepted {i}={v:?}");
         }
@@ -256,7 +292,7 @@ mod tests {
         swapped.swap(0, 2);
         swapped.swap(1, 3);
         assert!(HelperArgs::parse(&os(&swapped)).is_err());
-        assert!(HelperArgs::parse(&os(&good[..6])).is_err());
+        assert!(HelperArgs::parse(&os(&good[..8])).is_err());
         let mut extra = good.clone();
         extra.push("--verbose".into());
         assert!(HelperArgs::parse(&os(&extra)).is_err());

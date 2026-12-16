@@ -9,6 +9,9 @@
 //! cargo build -p ods-mft-helper
 //! cargo test -p ods-win --test mft_pipe elevated_scan_of_c -- --ignored --nocapture
 //! ```
+//!
+//! Use a debug helper: a release helper only serves `opendisksaver.exe` from its own
+//! directory, not this test binary.
 #![cfg(windows)]
 
 use std::ffi::OsString;
@@ -22,8 +25,8 @@ use ods_ipc::{ErrorKind, ProtocolError, ScanOptions, ServerMsg, VolumeSpec};
 use ods_mft::fixture::{sample_entry_count, sample_volume};
 use ods_mft::{MemVolume, VolumeRead};
 use ods_win::mft_pipe::{
-    ClientConfig, ClientError, HelperArgs, HelperLauncher, MftSession, ServerConfig, ServerOutcome,
-    serve,
+    ClientConfig, ClientError, EXIT_CLIENT_DISCONNECTED, HelperArgs, HelperLauncher, MftSession,
+    ServerConfig, ServerOutcome, harden_process, serve,
 };
 
 /// Delays every read, so a scan takes long enough to be cancelled or interrupted.
@@ -35,6 +38,25 @@ struct SlowVolume {
 impl VolumeRead for SlowVolume {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         thread::sleep(self.delay);
+        self.inner.read_at(offset, buf)
+    }
+}
+
+/// Answers the first `fast` reads at once (boot sector, `$MFT` record 0), then blocks for
+/// `delay` per read, like a hung disk.
+struct HangingVolume {
+    inner: MemVolume,
+    fast: usize,
+    delay: Duration,
+}
+
+impl VolumeRead for HangingVolume {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.fast == 0 {
+            thread::sleep(self.delay);
+        } else {
+            self.fast -= 1;
+        }
         self.inner.read_at(offset, buf)
     }
 }
@@ -295,29 +317,199 @@ fn not_ntfs_is_reported() {
     let _ = server.join();
 }
 
+#[test]
+fn client_running_another_image_is_refused() {
+    let args = HelperArgs::generate(me()).unwrap();
+    let mut config = quick_server(args.clone());
+    let windir = std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into());
+    config.client_image = Some(PathBuf::from(windir).join("System32").join("cmd.exe"));
+    let outcome = serve(&config, |_: &VolumeSpec| Ok(sample_volume(1)));
+    assert!(
+        matches!(outcome, ServerOutcome::UntrustedClient { ref reason } if reason.contains("cmd.exe")),
+        "{outcome}"
+    );
+    assert_eq!(outcome.exit_code(), 5);
+    // No pipe was created.
+    let err = MftSession::connect(
+        &args.pipe_name,
+        me(),
+        &args.nonce,
+        &ClientConfig {
+            connect_timeout: Duration::from_millis(100),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ClientError::ConnectTimeout), "{err}");
+}
+
+#[test]
+fn client_running_the_expected_image_is_served() {
+    let args = HelperArgs::generate(me()).unwrap();
+    let mut config = quick_server(args.clone());
+    // Another spelling of the same file: compared canonically and case-insensitively.
+    let exe = std::env::current_exe().unwrap();
+    config.client_image = Some(PathBuf::from(exe.to_string_lossy().to_uppercase()));
+    let server = spawn_server(config, sample_volume(10));
+    let mut session =
+        MftSession::connect(&args.pipe_name, me(), &args.nonce, &client_config()).unwrap();
+    session
+        .start_scan(VolumeSpec::DriveLetter(b'C'), ScanOptions::default())
+        .unwrap();
+    let (_, last) = drain(&mut session);
+    assert!(matches!(last, ServerMsg::Done(_)), "{last:?}");
+    drop(session);
+    assert!(matches!(
+        server.join().unwrap(),
+        ServerOutcome::Completed(_)
+    ));
+}
+
+#[test]
+fn client_of_another_user_is_refused() {
+    let mut args = HelperArgs::generate(me()).unwrap();
+    args.user_sid = "S-1-5-18".into();
+    let outcome = serve(&quick_server(args), |_: &VolumeSpec| Ok(sample_volume(1)));
+    assert!(
+        matches!(outcome, ServerOutcome::UntrustedClient { ref reason } if reason.contains("runs as")),
+        "{outcome}"
+    );
+}
+
+#[test]
+fn reused_client_pid_is_detected() {
+    let mut args = HelperArgs::generate(me()).unwrap();
+    args.client_created += 1;
+    let outcome = serve(&quick_server(args), |_: &VolumeSpec| Ok(sample_volume(1)));
+    assert!(matches!(outcome, ServerOutcome::ClientGone), "{outcome}");
+}
+
+#[test]
+fn handshake_has_a_total_deadline() {
+    let args = HelperArgs::generate(me()).unwrap();
+    let mut config = quick_server(args.clone());
+    config.handshake_deadline = Duration::from_millis(300);
+    let server = thread::spawn(move || serve(&config, |_: &VolumeSpec| Ok(sample_volume(1))));
+    // Connect but never say Hello.
+    let t = Instant::now();
+    let pipe =
+        ods_win::pipe::Pipe::connect_client(&args.pipe_name, Duration::from_secs(10), || None)
+            .unwrap();
+    let outcome = server.join().unwrap();
+    assert!(
+        matches!(outcome, ServerOutcome::Handshake(ProtocolError::Io(ref e)) if e.kind() == io::ErrorKind::TimedOut),
+        "{outcome}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    drop(pipe);
+}
+
+#[test]
+fn watchdog_stops_a_stalled_scan() {
+    let args = HelperArgs::generate(me()).unwrap();
+    let mut config = quick_server(args.clone());
+    config.max_stall = Duration::from_millis(300);
+    let volume = HangingVolume {
+        inner: sample_volume(1_000),
+        fast: 2,
+        delay: Duration::from_secs(2),
+    };
+    let server = spawn_server(config, volume);
+    let mut session =
+        MftSession::connect(&args.pipe_name, me(), &args.nonce, &client_config()).unwrap();
+    session
+        .start_scan(VolumeSpec::DriveLetter(b'C'), ScanOptions::default())
+        .unwrap();
+    let t = Instant::now();
+    // The stream ends without a terminal message: an error for the client.
+    let mut result = Ok(None);
+    for _ in 0..10 {
+        result = session.next_message();
+        if !matches!(result, Ok(Some(_))) {
+            break;
+        }
+    }
+    assert!(result.is_err(), "{result:?}");
+    let outcome = server.join().unwrap();
+    assert!(
+        matches!(outcome, ServerOutcome::WatchdogExpired),
+        "{outcome}"
+    );
+    assert_eq!(outcome.exit_code(), 9);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+#[test]
+fn watchdog_caps_the_total_runtime() {
+    let args = HelperArgs::generate(me()).unwrap();
+    let mut config = quick_server(args.clone());
+    config.max_runtime = Duration::from_millis(500);
+    let volume = SlowVolume {
+        inner: sample_volume(20_000),
+        delay: Duration::from_millis(50),
+    };
+    let server = spawn_server(config, volume);
+    let mut session =
+        MftSession::connect(&args.pipe_name, me(), &args.nonce, &client_config()).unwrap();
+    session
+        .start_scan(VolumeSpec::DriveLetter(b'C'), ScanOptions::default())
+        .unwrap();
+    while let Ok(Some(_)) = session.next_message() {}
+    assert!(matches!(
+        server.join().unwrap(),
+        ServerOutcome::WatchdogExpired
+    ));
+}
+
 // ---------------------------------------------------------------------------------------
 // Child-process helper: this test binary re-launched as the server.
 // ---------------------------------------------------------------------------------------
 
 /// Arguments that make this test binary run only [`helper_child_entry`], followed by the
 /// helper arguments (which libtest treats as non-matching filters).
-fn child_prefix() -> Vec<String> {
-    ["helper_child_entry", "--exact", "--test-threads=1", "--"]
-        .map(String::from)
-        .to_vec()
+fn child_prefix(mode: &str) -> Vec<String> {
+    [
+        "helper_child_entry",
+        "--exact",
+        "--test-threads=1",
+        "--",
+        mode,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
+/// Exit code of the child helper if [`harden_process`] failed.
+const EXIT_HARDEN_FAILED: i32 = 42;
+
 /// Acts as the helper when launched with helper arguments; a no-op in a normal test run.
+///
+/// The argument right before `--pipe` selects the mode: `normal` serves a small fixture;
+/// `hard` does the same with [`ServerConfig::hard_exit`]; `hang` uses `hard_exit` and a
+/// volume whose scan reads hang for a minute.
 #[test]
 fn helper_child_entry() {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let Some(pos) = argv.iter().position(|a| a == "--pipe") else {
         return;
     };
+    if harden_process().is_err() {
+        std::process::exit(EXIT_HARDEN_FAILED);
+    }
     let args = HelperArgs::parse(&argv[pos..]).expect("valid helper args");
-    let outcome = serve(&ServerConfig::new(args), |_: &VolumeSpec| {
-        Ok(sample_volume(1_000))
-    });
+    let mode = argv[pos - 1].to_str().unwrap_or_default();
+    let mut config = ServerConfig::new(args);
+    config.hard_exit = mode != "normal";
+    let outcome = if mode == "hang" {
+        let volume = HangingVolume {
+            inner: sample_volume(1_000),
+            fast: 2,
+            delay: Duration::from_secs(60),
+        };
+        serve(&config, move |_: &VolumeSpec| Ok(volume))
+    } else {
+        serve(&config, |_: &VolumeSpec| Ok(sample_volume(1_000)))
+    };
     std::process::exit(i32::from(outcome.exit_code()));
 }
 
@@ -325,7 +517,7 @@ fn helper_child_entry() {
 fn child_process_helper_end_to_end() {
     let launcher = HelperLauncher::Direct {
         program: std::env::current_exe().unwrap(),
-        prefix_args: child_prefix(),
+        prefix_args: child_prefix("normal"),
     };
     let mut session = MftSession::launch(&launcher, &client_config()).expect("launch");
     session
@@ -342,11 +534,50 @@ fn child_process_helper_end_to_end() {
 fn child_process_helper_exits_on_disconnect() {
     let launcher = HelperLauncher::Direct {
         program: std::env::current_exe().unwrap(),
-        prefix_args: child_prefix(),
+        prefix_args: child_prefix("normal"),
     };
     let session = MftSession::launch(&launcher, &client_config()).expect("launch");
     // Disconnect right after the handshake, before StartScan: exit code 3.
     assert_eq!(session.close_and_wait(Duration::from_secs(10)), Some(3));
+}
+
+#[test]
+fn hard_exit_helper_still_exits_cleanly_after_a_full_scan() {
+    let launcher = HelperLauncher::Direct {
+        program: std::env::current_exe().unwrap(),
+        prefix_args: child_prefix("hard"),
+    };
+    for _ in 0..3 {
+        let mut session = MftSession::launch(&launcher, &client_config()).expect("launch");
+        session
+            .start_scan(VolumeSpec::DriveLetter(b'C'), ScanOptions::default())
+            .unwrap();
+        let (_, last) = drain(&mut session);
+        assert!(matches!(last, ServerMsg::Done(_)), "{last:?}");
+        // Closing right after `Done` is the normal end, not a mid-scan disconnect.
+        assert_eq!(session.close_and_wait(Duration::from_secs(10)), Some(0));
+    }
+}
+
+#[test]
+fn child_process_helper_exits_at_once_when_client_leaves_mid_read() {
+    let launcher = HelperLauncher::Direct {
+        program: std::env::current_exe().unwrap(),
+        prefix_args: child_prefix("hang"),
+    };
+    let mut session = MftSession::launch(&launcher, &client_config()).expect("launch");
+    session
+        .start_scan(VolumeSpec::DriveLetter(b'C'), ScanOptions::default())
+        .unwrap();
+    assert!(matches!(
+        session.next_message().unwrap(),
+        Some(ServerMsg::ScanStarted(_))
+    ));
+    // The helper is now blocked in a volume read for a minute; leaving must end it anyway.
+    let t = Instant::now();
+    let code = session.close_and_wait(Duration::from_secs(20));
+    assert_eq!(code, Some(u32::from(EXIT_CLIENT_DISCONNECTED)));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -371,6 +602,31 @@ fn elevated_launch_requires_existing_helper() {
     };
     let err = MftSession::launch(&launcher, &client_config()).unwrap_err();
     assert!(matches!(err, ClientError::HelperNotFound(_)), "{err}");
+}
+
+#[test]
+fn elevated_launch_refuses_a_user_writable_helper() {
+    if ods_win::elevation::is_elevated() {
+        // The check is skipped for elevated callers, and launching would really run it.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("ods-mft-helper.exe");
+    std::fs::write(&helper, b"MZ").unwrap();
+    let launcher = HelperLauncher::Elevated {
+        helper,
+        parent_window: None,
+    };
+    let config = ClientConfig {
+        verify_helper_location: true,
+        ..client_config()
+    };
+    // Refused before ShellExecuteExW: no UAC prompt.
+    let err = MftSession::launch(&launcher, &config).unwrap_err();
+    assert!(
+        matches!(err, ClientError::HelperLocationUnsafe { .. }),
+        "{err}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

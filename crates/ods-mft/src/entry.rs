@@ -146,6 +146,9 @@ pub struct MftStats {
     pub skipped_unmapped: u64,
     /// Skipped: record numbers fed out of increasing order (standalone parser misuse).
     pub skipped_out_of_order: u64,
+    /// Names dropped because an entry already had [`crate::MAX_NAMES_PER_ENTRY`] names (only
+    /// on corrupt or crafted volumes; not a record skip).
+    pub names_dropped: u64,
 }
 
 impl MftStats {

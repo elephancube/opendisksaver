@@ -11,9 +11,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, ReadFile,
+    FILE_TYPE_DISK, GetFileType, OPEN_EXISTING, ReadFile,
 };
-use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
 use windows::core::HSTRING;
 
 /// Largest single `ReadFile` request.
@@ -32,7 +33,50 @@ pub struct RawVolume {
 
 impl RawVolume {
     /// Opens `spec` for raw reading. Errors are mapped to the protocol's [`ErrorKind`].
+    ///
+    /// The handle must refer to a disk device (`FILE_TYPE_DISK`) whose file system answers
+    /// `FSCTL_GET_NTFS_VOLUME_DATA`, i.e. a mounted NTFS volume; anything else is refused
+    /// before a single byte is read.
     pub fn open(spec: &VolumeSpec) -> Result<Self, RemoteError> {
+        let volume = Self::open_raw(spec)?;
+        volume.verify_ntfs()?;
+        Ok(volume)
+    }
+
+    fn verify_ntfs(&self) -> Result<(), RemoteError> {
+        let h = HANDLE(self.handle.as_raw_handle());
+        // SAFETY: valid handle owned by `self`.
+        if unsafe { GetFileType(h) } != FILE_TYPE_DISK {
+            return Err(RemoteError::new(
+                ErrorKind::UnsupportedVolume,
+                "not a disk volume",
+            ));
+        }
+        let mut data = NTFS_VOLUME_DATA_BUFFER::default();
+        let mut returned = 0u32;
+        // SAFETY: synchronous query on a valid handle; no input buffer; the output buffer is
+        // `data` with its exact size, and `returned` is a valid out pointer.
+        unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                None,
+                0,
+                Some((&raw mut data).cast()),
+                size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .map_err(|e| {
+            RemoteError::new(
+                ErrorKind::NotNtfs,
+                &format!("not a mounted NTFS volume: {e}"),
+            )
+        })
+    }
+
+    fn open_raw(spec: &VolumeSpec) -> Result<Self, RemoteError> {
         spec.validate()
             .map_err(|e| RemoteError::new(ErrorKind::BadRequest, &e.to_string()))?;
         let path = spec.device_path();

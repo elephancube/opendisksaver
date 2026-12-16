@@ -1,5 +1,6 @@
 //! Reading the `$MFT` of a volume through [`VolumeRead`].
 
+use std::collections::BTreeSet;
 use std::io;
 
 use crate::boot::{BOOT_READ_SIZE, BootSector};
@@ -15,6 +16,14 @@ pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Largest `$ATTRIBUTE_LIST` of `$MFT` that is read (NTFS limits lists to 256 KiB).
 const MAX_ATTR_LIST: u64 = 1024 * 1024;
+
+/// Most extension records of `$MFT` itself that are accepted. Real volumes have a handful;
+/// more means a corrupt or crafted attribute list.
+pub const MAX_MFT_EXTENSIONS: usize = 4096;
+
+/// Most passes over the not yet located `$MFT` extension records. Each pass locates the
+/// records mapped by the extents found so far; real chains need one or two.
+const MAX_EXTENSION_ROUNDS: usize = 16;
 
 /// Random-access reads from a raw volume.
 ///
@@ -285,27 +294,34 @@ fn resolve_extensions<V: VolumeRead>(
     seq0: u16,
     extents: &mut Vec<Extent>,
 ) -> Result<(), MftError> {
-    let mut todo: Vec<u64> = Vec::new();
+    let mut todo: BTreeSet<u64> = BTreeSet::new();
     for e in record::list_entries(list) {
         let e = e.map_err(|()| MftError::MftLayout("malformed $MFT attribute list"))?;
         let rec = e.segment & FRN_RECORD_MASK;
-        if e.ty == ATTR_DATA && e.name_len == 0 && rec != 0 && !todo.contains(&rec) {
-            todo.push(rec);
+        if e.ty == ATTR_DATA && e.name_len == 0 && rec != 0 {
+            todo.insert(rec);
+            if todo.len() > MAX_MFT_EXTENSIONS {
+                return Err(MftError::MftLayout("too many $MFT extension records"));
+            }
         }
     }
     let rs = boot.record_size as usize;
+    let mut rounds = 0usize;
     while !todo.is_empty() {
+        rounds += 1;
+        if rounds > MAX_EXTENSION_ROUNDS {
+            return Err(MftError::MftLayout(
+                "$MFT extension records chained too deeply",
+            ));
+        }
         let mut known = extents.clone();
         let runs = build_runs_lenient(&mut known);
-        let before = todo.len();
-        let mut i = 0;
-        while i < todo.len() {
-            let rec_no = todo[i];
+        let mut located = Vec::new();
+        for &rec_no in &todo {
             let Some(byte) = rec_no.checked_mul(rs as u64) else {
                 return Err(MftError::MftLayout("$MFT extension record out of range"));
             };
             if !covered(&runs, byte, rs as u64, u64::from(boot.cluster_size)) {
-                i += 1;
                 continue;
             }
             let mut rec = read_runs(volume, boot, &runs, byte, rs)?;
@@ -320,10 +336,13 @@ fn resolve_extensions<V: VolumeRead>(
                     "$MFT extension record has an attribute list",
                 ));
             }
-            todo.swap_remove(i);
+            located.push(rec_no);
         }
-        if todo.len() == before {
+        if located.is_empty() {
             return Err(MftError::MftLayout("cannot locate $MFT extension records"));
+        }
+        for rec_no in located {
+            todo.remove(&rec_no);
         }
     }
     Ok(())
@@ -350,6 +369,7 @@ fn build_runs(extents: &mut [Extent]) -> Result<Vec<DataRun>, MftError> {
 }
 
 /// Like [`build_runs`] but keeps whatever decodes (used while extents are still missing).
+/// The result is sorted by VCN.
 fn build_runs_lenient(extents: &mut [Extent]) -> Vec<DataRun> {
     extents.sort_by_key(|e| e.start_vcn);
     let mut runs = Vec::new();
@@ -359,10 +379,12 @@ fn build_runs_lenient(extents: &mut [Extent]) -> Vec<DataRun> {
             runs.extend(part);
         }
     }
+    runs.sort_by_key(|r| r.vcn);
     runs
 }
 
 /// `true` if every cluster of `[byte, byte + len)` of the stream is mapped to the volume.
+/// `runs` must be sorted by VCN; overlapping runs may make the answer a false "no".
 fn covered(runs: &[DataRun], byte: u64, len: u64, cluster: u64) -> bool {
     let first = byte / cluster;
     let Some(last) = byte
@@ -373,12 +395,16 @@ fn covered(runs: &[DataRun], byte: u64, len: u64, cluster: u64) -> bool {
     };
     let mut vcn = first;
     while vcn <= last {
-        match runs
-            .iter()
-            .find(|r| r.vcn <= vcn && vcn - r.vcn < r.clusters && r.lcn.is_some())
-        {
-            Some(r) => vcn = r.vcn + r.clusters,
-            None => return false,
+        // The last run starting at or before `vcn`.
+        let i = runs.partition_point(|r| r.vcn <= vcn);
+        match i.checked_sub(1).map(|i| &runs[i]) {
+            Some(r) if vcn - r.vcn < r.clusters && r.lcn.is_some() => {
+                match r.vcn.checked_add(r.clusters) {
+                    Some(next) => vcn = next,
+                    None => return true,
+                }
+            }
+            _ => return false,
         }
     }
     true

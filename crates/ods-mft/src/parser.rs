@@ -21,8 +21,19 @@
 //!   the end are emitted and counted as incomplete.
 //!
 //! Only parsed attributes are kept per pending file (names, a few sizes), never record bytes.
+//!
+//! # Memory bounds
+//!
+//! A crafted `$MFT` must not make the (elevated) parser hold unbounded state:
+//!
+//! - every entry keeps at most [`MAX_NAMES_PER_ENTRY`] names; further names are dropped and
+//!   counted in [`MftStats::names_dropped`];
+//! - at most [`MAX_PENDING_BASES`] base records wait for extension records at a time; a
+//!   base that would exceed the cap is emitted at once and counted as incomplete;
+//! - at most [`MAX_EARLY_EXTENSIONS`] early extension records are parked at a time; further
+//!   ones are dropped and counted as orphans.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::entry::{
@@ -31,6 +42,16 @@ use crate::entry::{
 };
 use crate::error::MftError;
 use crate::record::{self, Accum, AttrList, RecordError, RecordInfo};
+
+/// Most names kept per entry. Equal to the IPC per-record cap (`ods_ipc::MAX_NAMES_PER_RECORD`)
+/// and to NTFS's hard-link limit, so real volumes never hit it.
+pub const MAX_NAMES_PER_ENTRY: usize = 1024;
+
+/// Most base records held back at once while they wait for extension records.
+pub const MAX_PENDING_BASES: usize = 65_536;
+
+/// Most extension records parked at once because they arrived before their base record.
+pub const MAX_EARLY_EXTENSIONS: usize = 65_536;
 
 /// NTFS-internal bits stored in `$STANDARD_INFORMATION` that are not Win32 attributes
 /// (`DUP_FILE_NAME_INDEX_PRESENT`, `DUP_VIEW_INDEX_PRESENT`).
@@ -64,15 +85,14 @@ struct Base {
     seq: u16,
     is_dir: bool,
     accum: Accum,
-    /// Expected extension records and whether each was merged; `None` = unknown (accept any).
-    expected: Option<Vec<(u64, u16, bool)>>,
+    /// Expected extension records `(record, sequence)` not merged yet; `None` = unknown
+    /// (accept any).
+    expected: Option<HashSet<(u64, u16)>>,
 }
 
 impl Base {
     fn complete(&self) -> bool {
-        self.expected
-            .as_ref()
-            .is_some_and(|e| e.iter().all(|&(_, _, seen)| seen))
+        self.expected.as_ref().is_some_and(HashSet::is_empty)
     }
 
     /// Merges an extension record if it belongs to this base. Returns `false` for orphans.
@@ -82,14 +102,10 @@ impl Base {
         }
         match &mut self.expected {
             None => {}
-            Some(list) => {
-                let Some(slot) = list
-                    .iter_mut()
-                    .find(|(r, s, seen)| *r == record && *s == rec_seq && !*seen)
-                else {
+            Some(missing) => {
+                if !missing.remove(&(record, rec_seq)) {
                     return false;
-                };
-                slot.2 = true;
+                }
             }
         }
         self.accum.merge(accum);
@@ -123,12 +139,45 @@ pub struct MftParser {
     pending: BTreeMap<u64, Pending>,
     stats: MftStats,
     last: Option<u64>,
+    /// Entries of `pending` that hold a base record.
+    pending_bases: usize,
+    /// Early extension records parked in `pending`.
+    early_count: usize,
+    limits: Limits,
+}
+
+/// Caps on the parser's held-back state (see the module docs).
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    pending_bases: usize,
+    early: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            pending_bases: MAX_PENDING_BASES,
+            early: MAX_EARLY_EXTENSIONS,
+        }
+    }
 }
 
 impl MftParser {
     /// A new parser.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A parser with smaller caps (tests).
+    #[cfg(test)]
+    pub(crate) fn with_limits(pending_bases: usize, early: usize) -> Self {
+        Self {
+            limits: Limits {
+                pending_bases,
+                early,
+            },
+            ..Self::default()
+        }
     }
 
     /// Statistics so far.
@@ -191,11 +240,15 @@ impl MftParser {
         let h = self.info.header;
         let accum = std::mem::take(&mut self.info.accum);
         let list = std::mem::take(&mut self.info.list);
-        let early = self
-            .pending
-            .remove(&record)
-            .map(|p| p.early)
-            .unwrap_or_default();
+        let early = match self.pending.remove(&record) {
+            Some(p) => {
+                // A base record is fed only once, so this entry held early records only.
+                debug_assert!(p.base.is_none());
+                self.early_count -= p.early.len();
+                p.early
+            }
+            None => Vec::new(),
+        };
         let expected = match list {
             AttrList::Absent => {
                 self.stats.skipped_orphan_extension += early.len() as u64;
@@ -205,7 +258,7 @@ impl MftParser {
                 if segs.is_empty() && early.is_empty() {
                     return self.emit(record, h.seq, h.is_dir(), accum, sink);
                 }
-                Some(segs.into_iter().map(|(r, s)| (r, s, false)).collect())
+                Some(segs.into_iter().collect())
             }
             AttrList::Unknown => None,
         };
@@ -222,7 +275,12 @@ impl MftParser {
         }
         if base.complete() {
             self.emit(record, base.seq, base.is_dir, base.accum, sink)
+        } else if self.pending_bases >= self.limits.pending_bases {
+            // Too many files wait for extensions: emit this one with what it has.
+            self.stats.incomplete_entries += 1;
+            self.emit(record, base.seq, base.is_dir, base.accum, sink)
         } else {
+            self.pending_bases += 1;
             self.pending.insert(
                 record,
                 Pending {
@@ -256,18 +314,27 @@ impl MftParser {
                 } else if base.complete()
                     && let Some(Pending { base: Some(b), .. }) = self.pending.remove(&base_record)
                 {
+                    self.pending_bases -= 1;
                     return self.emit(base_record, b.seq, b.is_dir, b.accum, sink);
                 }
             }
-            Some(p) => p.early.push(Early {
-                record,
-                rec_seq: h.seq,
-                base_seq,
-                accum,
-            }),
+            // Too many early extension records parked: drop this one.
+            Some(_) | None if base_record > record && self.early_count >= self.limits.early => {
+                self.stats.skipped_orphan_extension += 1;
+            }
+            Some(p) => {
+                self.early_count += 1;
+                p.early.push(Early {
+                    record,
+                    rec_seq: h.seq,
+                    base_seq,
+                    accum,
+                });
+            }
             // The base was already parsed and does not expect extensions (or is not in use).
             None if base_record < record => self.stats.skipped_orphan_extension += 1,
             None => {
+                self.early_count += 1;
                 self.pending.insert(
                     base_record,
                     Pending {
@@ -288,6 +355,8 @@ impl MftParser {
     /// Emits everything still pending and returns the statistics.
     pub fn finish<S: MftSink + ?Sized>(mut self, sink: &mut S) -> Result<MftStats, MftError> {
         let pending = std::mem::take(&mut self.pending);
+        self.pending_bases = 0;
+        self.early_count = 0;
         for (record, p) in pending {
             self.stats.skipped_orphan_extension += p.early.len() as u64;
             if let Some(b) = p.base {
@@ -312,6 +381,7 @@ impl MftParser {
         sink: &mut S,
     ) -> Result<(), MftError> {
         let nonresident_reparse = accum.has_reparse_attr && accum.reparse_tag.is_none();
+        self.stats.names_dropped += accum.names_dropped;
         match finalize(record, seq, is_dir, accum) {
             Some(entry) => {
                 self.stats.entries += 1;
