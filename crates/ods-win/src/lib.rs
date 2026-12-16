@@ -3,6 +3,8 @@
 
 #![cfg(windows)]
 
+pub mod single_instance;
+
 #[cfg(test)]
 mod tests {
     #[test]
