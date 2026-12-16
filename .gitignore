@@ -20,3 +20,6 @@ Thumbs.db
 
 # Test disk images
 *.vhdx
+
+# Local feasibility spikes (never committed)
+spikes/
