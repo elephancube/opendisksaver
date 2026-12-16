@@ -4,10 +4,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn smoke() {
-        assert_eq!(1 + 1, 2);
-    }
-}
+pub mod attrs;
+pub mod model;
+pub mod wtf8;
