@@ -19,6 +19,8 @@ ts-rs = { version = "12", default-features = false, features = ["serde-compat", 
 rayon = "1"
 tempfile = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Length-prefixed IPC frames between the MFT helper and the UI (MIT OR Apache-2.0).
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
