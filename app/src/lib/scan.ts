@@ -3,6 +3,7 @@ import type { ProgressEvent } from './bindings/ProgressEvent';
 import type { ProgressSnapshot } from './bindings/ProgressSnapshot';
 import type { ScanId } from './bindings/ScanId';
 import type { ScanSummary } from './bindings/ScanSummary';
+import type { VolumeEntry } from './bindings/VolumeEntry';
 
 export type ScanPhase = 'idle' | 'scanning' | 'done' | 'cancelled' | 'failed';
 
@@ -12,6 +13,10 @@ export interface ScanState {
   snapshot: ProgressSnapshot;
   summary: ScanSummary | null;
   error: ErrorPayload | null;
+  /** The administrator MFT scan was requested for this scan. */
+  fast: boolean;
+  /** Why the requested fast scan was replaced by the standard scan (reason code), if it was. */
+  fallbackReason: string | null;
 }
 
 export const EMPTY_SNAPSHOT: ProgressSnapshot = {
@@ -23,13 +28,21 @@ export const EMPTY_SNAPSHOT: ProgressSnapshot = {
 };
 
 export function initialScanState(): ScanState {
-  return { phase: 'idle', scanId: null, snapshot: EMPTY_SNAPSHOT, summary: null, error: null };
+  return {
+    phase: 'idle',
+    scanId: null,
+    snapshot: EMPTY_SNAPSHOT,
+    summary: null,
+    error: null,
+    fast: false,
+    fallbackReason: null,
+  };
 }
 
-/** The user pressed Start. Allowed from any non-scanning phase. */
-export function startScan(state: ScanState): ScanState {
+/** The user pressed Start (`fast`: the administrator scan). Allowed from any non-scanning phase. */
+export function startScan(state: ScanState, fast = false): ScanState {
   if (state.phase === 'scanning') return state;
-  return { ...initialScanState(), phase: 'scanning' };
+  return { ...initialScanState(), phase: 'scanning', fast };
 }
 
 /** The start command itself was rejected (e.g. busy, volume locked). */
@@ -45,6 +58,9 @@ export function applyEvent(state: ScanState, event: ProgressEvent): ScanState {
   switch (event.kind) {
     case 'progress':
       return { ...state, scanId, snapshot: event.snapshot };
+    case 'fallback':
+      // The standard scan restarts from zero under the same scan id.
+      return { ...state, scanId, fallbackReason: event.reason, snapshot: EMPTY_SNAPSHOT };
     case 'completed':
       return {
         ...state,
@@ -52,6 +68,7 @@ export function applyEvent(state: ScanState, event: ProgressEvent): ScanState {
         scanId,
         summary: event.summary,
         snapshot: event.summary.totals,
+        fallbackReason: event.summary.fallbackReason,
       };
     case 'cancelled':
       return { ...state, phase: 'cancelled', scanId };
@@ -64,6 +81,19 @@ export function applyEvent(state: ScanState, event: ProgressEvent): ScanState {
 export function reset(): ScanState {
   return initialScanState();
 }
+
+/** The fast (MFT) scan reads NTFS metadata, so it is offered for unlocked NTFS drives only. */
+export function canFastScan(volume: VolumeEntry | undefined): boolean {
+  return volume !== undefined && !volume.locked && volume.info.fsKind === 'ntfs';
+}
+
+/** Reason codes the backend reports for a fast-scan fallback (`scan.fallback.<code>`). */
+export const FALLBACK_REASONS = [
+  'uacDeclined',
+  'helperMissing',
+  'helperFailed',
+  'unsupportedVolume',
+] as const;
 
 /** Formats elapsed milliseconds as `m:ss` or `h:mm:ss`. */
 export function formatElapsed(ms: number): string {

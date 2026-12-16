@@ -7,4 +7,4 @@ import type { ScanSummary } from "./ScanSummary";
 /**
  * Events delivered to the `on_progress` callback.
  */
-export type ProgressEvent = { "kind": "progress", scanId: ScanId, snapshot: ProgressSnapshot, } | { "kind": "completed", scanId: ScanId, summary: ScanSummary, } | { "kind": "cancelled", scanId: ScanId, } | { "kind": "failed", scanId: ScanId, error: ErrorPayload, };
+export type ProgressEvent = { "kind": "progress", scanId: ScanId, snapshot: ProgressSnapshot, } | { "kind": "fallback", scanId: ScanId, reason: string, } | { "kind": "completed", scanId: ScanId, summary: ScanSummary, } | { "kind": "cancelled", scanId: ScanId, } | { "kind": "failed", scanId: ScanId, error: ErrorPayload, };

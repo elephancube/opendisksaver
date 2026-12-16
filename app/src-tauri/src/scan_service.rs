@@ -34,7 +34,6 @@ pub enum ScanMethod {
     /// Directory walk (no elevation needed).
     Walk,
     /// MFT read via the elevated helper.
-    #[allow(dead_code)] // constructed once the MFT helper exists (M2); used in tests
     Mft,
 }
 
@@ -47,6 +46,8 @@ pub struct ScanResult {
     /// Whether the process was elevated when the scan ran.
     pub elevated: bool,
     pub method: ScanMethod,
+    /// Why the requested fast scan was replaced by the walk scan (`uacDeclined`, ...).
+    pub fallback_reason: Option<String>,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
     pub duration_ms: u64,
@@ -60,6 +61,7 @@ impl ScanResult {
         ScanSummary {
             elevated: self.elevated,
             method: self.method,
+            fallback_reason: self.fallback_reason.clone(),
             started_at_ms: self.started_at_ms,
             finished_at_ms: self.finished_at_ms,
             duration_ms: self.duration_ms,
@@ -78,6 +80,7 @@ impl ScanResult {
             not_followed_links: self.tree.outcome().not_followed_links,
             unexpanded_dirs: self.tree.outcome().unexpanded_dirs,
             unknown_reparse: self.tree.outcome().unknown_reparse,
+            orphaned: self.tree.outcome().orphaned,
             volume_label: self.tree.volume().label.clone(),
         }
     }
@@ -90,6 +93,9 @@ impl ScanResult {
 pub struct ScanSummary {
     pub elevated: bool,
     pub method: ScanMethod,
+    /// Set when the fast scan was requested but the walk scan ran instead; the reason code
+    /// (`uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`).
+    pub fallback_reason: Option<String>,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
     pub duration_ms: u64,
@@ -102,6 +108,8 @@ pub struct ScanSummary {
     pub unexpanded_dirs: u64,
     /// Directories with an unknown reparse tag, not followed.
     pub unknown_reparse: u64,
+    /// Entries dropped because they could not be placed under the scan root (MFT scans).
+    pub orphaned: u64,
     pub volume_label: String,
 }
 
@@ -168,6 +176,10 @@ pub enum ProgressEvent {
         scan_id: ScanId,
         snapshot: ProgressSnapshot,
     },
+    /// The requested fast scan failed before producing a result; the walk scan now runs
+    /// under the same scan id (counters restart from zero).
+    #[serde(rename_all = "camelCase")]
+    Fallback { scan_id: ScanId, reason: String },
     #[serde(rename_all = "camelCase")]
     Completed {
         scan_id: ScanId,
@@ -240,10 +252,25 @@ impl ScanService {
 
     /// Starts scanning `root` on a background thread. `on_progress` is called from background
     /// threads: `Progress` about every [`PROGRESS_INTERVAL`], then exactly one final event.
+    #[cfg(test)]
     pub fn start(
         &self,
         scanner: Arc<dyn Scanner>,
         method: ScanMethod,
+        root: impl Into<PathBuf>,
+        on_progress: impl Fn(ProgressEvent) + Send + 'static,
+    ) -> Result<ScanId, ServiceError> {
+        self.start_with_fallback(scanner, method, None, root, on_progress)
+    }
+
+    /// Like [`Self::start`]; if `scanner` fails in a way `fallback.reason_of` recognizes, a
+    /// [`ProgressEvent::Fallback`] is emitted and `fallback.scanner` (a walk scan) runs instead.
+    /// User cancellation never falls back.
+    pub fn start_with_fallback(
+        &self,
+        scanner: Arc<dyn Scanner>,
+        method: ScanMethod,
+        fallback: Option<Fallback>,
         root: impl Into<PathBuf>,
         on_progress: impl Fn(ProgressEvent) + Send + 'static,
     ) -> Result<ScanId, ServiceError> {
@@ -265,7 +292,18 @@ impl ScanService {
         let root = root.into();
         let spawned = std::thread::Builder::new()
             .name("ods-scan".into())
-            .spawn(move || worker(inner, id, scanner, method, root, cancel, on_progress));
+            .spawn(move || {
+                worker(
+                    inner,
+                    id,
+                    scanner,
+                    method,
+                    fallback,
+                    root,
+                    cancel,
+                    on_progress,
+                )
+            });
         if let Err(e) = spawned {
             lock(&self.inner).running = None;
             tracing::error!("failed to spawn scan thread: {e}");
@@ -344,11 +382,21 @@ impl Scanner for RootNamed {
     }
 }
 
+/// The scan to run when the primary (fast) scanner cannot be used.
+pub struct Fallback {
+    /// The walk scanner.
+    pub scanner: Arc<dyn Scanner>,
+    /// Maps a primary scanner error to a reason code, or `None` if the error is final.
+    pub reason_of: fn(&ScanError) -> Option<&'static str>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker(
     inner: Arc<Mutex<Inner>>,
     id: ScanId,
     scanner: Arc<dyn Scanner>,
     method: ScanMethod,
+    fallback: Option<Fallback>,
     root: PathBuf,
     cancel: CancelToken,
     on_progress: impl Fn(ProgressEvent) + Send + 'static,
@@ -358,7 +406,8 @@ fn worker(
         let f = Arc::clone(&on_progress);
         move |ev: ProgressEvent| (f.lock().unwrap_or_else(PoisonError::into_inner))(ev)
     };
-    let progress = Arc::new(ScanProgress::new());
+    // The ticker reads whichever attempt is current; a fallback starts with fresh counters.
+    let progress = Arc::new(Mutex::new(Arc::new(ScanProgress::new())));
     let started_at_ms = now_ms();
     let clock = Instant::now();
 
@@ -368,23 +417,45 @@ fn worker(
         let emit = emit.clone();
         std::thread::spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(PROGRESS_INTERVAL) {
+                let current = Arc::clone(&progress.lock().unwrap_or_else(PoisonError::into_inner));
                 emit(ProgressEvent::Progress {
                     scan_id: id,
-                    snapshot: progress.snapshot(),
+                    snapshot: current.snapshot(),
                 });
             }
         })
     };
 
     // Name the root node after the mount path so `query::path_of` yields full paths.
-    let scanner = RootNamed {
-        inner: scanner,
-        name: root.to_string_lossy().into_owned(),
-    };
+    let root_name = root.to_string_lossy().into_owned();
     let scan_root = ScanRoot::new(root);
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run_scan(&scanner, &scan_root, &progress, &cancel)
-    }));
+    let attempt = |scanner: Arc<dyn Scanner>| {
+        let fresh = Arc::new(ScanProgress::new());
+        *progress.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
+        let scanner = RootNamed {
+            inner: scanner,
+            name: root_name.clone(),
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            run_scan(&scanner, &scan_root, &fresh, &cancel)
+        }));
+        (outcome, fresh)
+    };
+    let (mut outcome, mut final_progress) = attempt(scanner);
+    let mut method = method;
+    let mut fallback_reason: Option<String> = None;
+    if let (Ok(Err(e)), Some(fb)) = (&outcome, fallback)
+        && let Some(reason) = (fb.reason_of)(e)
+    {
+        tracing::warn!("fast scan {id:?} unavailable ({reason}): {e}; using the walk scan");
+        emit(ProgressEvent::Fallback {
+            scan_id: id,
+            reason: reason.to_owned(),
+        });
+        fallback_reason = Some(reason.to_owned());
+        method = ScanMethod::Walk;
+        (outcome, final_progress) = attempt(fb.scanner);
+    }
     drop(stop_tx);
     let _ = ticker.join();
 
@@ -396,10 +467,11 @@ fn worker(
                 tree,
                 elevated: crate::platform::is_elevated(),
                 method,
+                fallback_reason,
                 started_at_ms,
                 finished_at_ms: now_ms(),
                 duration_ms: clock.elapsed().as_millis() as u64,
-                totals: progress.snapshot(),
+                totals: final_progress.snapshot(),
             });
             let summary = result.summary();
             lock(&inner).latest = Some(result);
@@ -587,6 +659,113 @@ mod tests {
         final_event(&rx);
         assert!(svc.result(first).is_none());
         assert_eq!(svc.result(second).unwrap().method, ScanMethod::Mft);
+    }
+
+    /// Always fails with an I/O error, like an MFT scanner whose helper cannot start.
+    struct Failing(VolumeInfo);
+
+    impl Scanner for Failing {
+        fn volume(&self) -> &VolumeInfo {
+            &self.0
+        }
+        fn scan(
+            &self,
+            _root: &ScanRoot,
+            _sink: &dyn ScanSink,
+            _progress: &ScanProgress,
+            _cancel: &CancelToken,
+        ) -> Result<ScanOutcome, ScanError> {
+            Err(ScanError::Io(std::io::Error::other("helper unavailable")))
+        }
+    }
+
+    fn io_reason(e: &ScanError) -> Option<&'static str> {
+        matches!(e, ScanError::Io(_)).then_some("helperFailed")
+    }
+
+    fn failing_with_fallback(svc: &ScanService, cb: impl Fn(ProgressEvent) + Send + 'static) {
+        svc.start_with_fallback(
+            Arc::new(Failing(mock_volume(true))),
+            ScanMethod::Mft,
+            Some(Fallback {
+                scanner: Arc::new(mock(None)),
+                reason_of: io_reason,
+            }),
+            "C:\\",
+            cb,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_fast_scan_falls_back_to_walk() {
+        let svc = ScanService::new();
+        let (cb, rx) = collector();
+        failing_with_fallback(&svc, cb);
+        let mut saw_fallback = false;
+        let ev = loop {
+            let e = rx.recv_timeout(WAIT).unwrap();
+            match e {
+                ProgressEvent::Fallback { ref reason, .. } => {
+                    assert_eq!(reason, "helperFailed");
+                    saw_fallback = true;
+                }
+                ProgressEvent::Progress { .. } => {}
+                other => break other,
+            }
+        };
+        assert!(saw_fallback, "Fallback must precede the final event");
+        let ProgressEvent::Completed { summary, scan_id } = ev else {
+            panic!("expected Completed, got {ev:?}");
+        };
+        assert_eq!(summary.method, ScanMethod::Walk);
+        assert_eq!(summary.fallback_reason.as_deref(), Some("helperFailed"));
+        assert_eq!(
+            summary.totals.files, 2,
+            "counters restart for the walk scan"
+        );
+        assert_eq!(svc.result(scan_id).unwrap().method, ScanMethod::Walk);
+    }
+
+    #[test]
+    fn unrecognized_or_final_errors_do_not_fall_back() {
+        let svc = ScanService::new();
+        let (cb, rx) = collector();
+        svc.start_with_fallback(
+            Arc::new(Failing(mock_volume(true))),
+            ScanMethod::Mft,
+            Some(Fallback {
+                scanner: Arc::new(mock(None)),
+                reason_of: |_| None,
+            }),
+            "C:\\",
+            cb,
+        )
+        .unwrap();
+        let (_, ev) = final_event(&rx);
+        assert!(matches!(ev, ProgressEvent::Failed { .. }), "{ev:?}");
+    }
+
+    #[test]
+    fn cancelling_does_not_fall_back() {
+        let svc = ScanService::new();
+        let (cb, rx) = collector();
+        let (g, release) = gated();
+        svc.start_with_fallback(
+            g,
+            ScanMethod::Mft,
+            Some(Fallback {
+                scanner: Arc::new(mock(None)),
+                reason_of: io_reason,
+            }),
+            "C:\\",
+            cb,
+        )
+        .unwrap();
+        svc.cancel();
+        release.send(()).unwrap();
+        let (_, ev) = final_event(&rx);
+        assert!(matches!(ev, ProgressEvent::Cancelled { .. }), "{ev:?}");
     }
 
     #[test]

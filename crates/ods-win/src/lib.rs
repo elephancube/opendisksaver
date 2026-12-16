@@ -1,4 +1,4 @@
-//! Windows platform implementation: walk scanner, volume enumeration, single-instance guard,
+//! Windows platform implementation: walk scanner, MFT scanner, volume enumeration, single-instance guard,
 //! the elevated MFT helper's named-pipe transport, and (later) Recycle Bin, Cloud Files and
 //! hardlink support.
 
@@ -6,6 +6,7 @@
 
 pub mod elevation;
 pub mod mft_pipe;
+pub mod mft_scanner;
 pub mod pipe;
 pub mod rng;
 pub mod single_instance;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import Breadcrumbs from '../components/Breadcrumbs.svelte';
   import FolderTree from '../components/FolderTree.svelte';
+  import FallbackNotice from '../components/FallbackNotice.svelte';
   import SizeModeToggle from '../components/SizeModeToggle.svelte';
   import ScanSummary from '../components/ScanSummary.svelte';
   import Treemap from '../components/Treemap.svelte';
@@ -22,6 +23,9 @@
     </div>
     {#if results.summary}
       {@const s = results.summary}
+      {#if s.fallbackReason}
+        <FallbackNotice reason={s.fallbackReason} />
+      {/if}
       <div class="strip">
         <button
           type="button"

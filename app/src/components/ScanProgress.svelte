@@ -2,24 +2,36 @@
   import type { ProgressSnapshot } from '../lib/bindings/ProgressSnapshot';
   import { formatElapsed } from '../lib/scan';
   import { fmt, t } from '../lib/i18n/index.svelte';
+  import FallbackNotice from './FallbackNotice.svelte';
 
   let {
     label,
     snapshot,
     elapsedMs,
     cancelling = false,
+    fast = false,
+    fallbackReason = null,
     oncancel,
   }: {
     label: string;
     snapshot: ProgressSnapshot;
     elapsedMs: number;
     cancelling?: boolean;
+    /** The administrator MFT scan is running (a permission prompt may be showing). */
+    fast?: boolean;
+    /** Set when the fast scan was replaced by the standard scan. */
+    fallbackReason?: string | null;
     oncancel: () => void;
   } = $props();
 </script>
 
 <div class="panel" aria-live="polite">
   <h3>{t('scan.progress.heading', { label })}</h3>
+  {#if fallbackReason}
+    <FallbackNotice reason={fallbackReason} />
+  {:else if fast}
+    <p class="hint">{t('scan.progress.fastNote')}</p>
+  {/if}
   <dl>
     <dt>{t('scan.progress.files')}</dt>
     <dd>{fmt.number(snapshot.files)}</dd>
@@ -48,6 +60,10 @@
   }
   h3 {
     margin: 0 0 0.75rem;
+  }
+  .hint {
+    margin: 0 0 0.75rem;
+    opacity: 0.8;
   }
   dl {
     display: grid;

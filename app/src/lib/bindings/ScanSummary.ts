@@ -6,7 +6,12 @@ import type { SkipReasonCount } from "./SkipReasonCount";
 /**
  * Serializable summary of a completed scan.
  */
-export type ScanSummary = { elevated: boolean, method: ScanMethod, startedAtMs: number, finishedAtMs: number, durationMs: number, totals: ProgressSnapshot, skipped: number, skippedByReason: Array<SkipReasonCount>, 
+export type ScanSummary = { elevated: boolean, method: ScanMethod, 
+/**
+ * Set when the fast scan was requested but the walk scan ran instead; the reason code
+ * (`uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`).
+ */
+fallbackReason: string | null, startedAtMs: number, finishedAtMs: number, durationMs: number, totals: ProgressSnapshot, skipped: number, skippedByReason: Array<SkipReasonCount>, 
 /**
  * Links (junctions, symlinks, ...) not followed.
  */
@@ -18,4 +23,8 @@ unexpandedDirs: number,
 /**
  * Directories with an unknown reparse tag, not followed.
  */
-unknownReparse: number, volumeLabel: string, };
+unknownReparse: number, 
+/**
+ * Entries dropped because they could not be placed under the scan root (MFT scans).
+ */
+orphaned: number, volumeLabel: string, };

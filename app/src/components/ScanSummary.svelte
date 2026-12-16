@@ -35,6 +35,10 @@
       <dt>{t('scan.summary.cloudUnexpanded')}</dt>
       <dd>{fmt.number(summary.unexpandedDirs)}</dd>
     {/if}
+    {#if summary.orphaned > 0}
+      <dt>{t('scan.summary.orphaned')}</dt>
+      <dd>{fmt.number(summary.orphaned)}</dd>
+    {/if}
     {#if summary.unknownReparse > 0}
       <dt>{t('scan.summary.unknownReparse')}</dt>
       <dd>{fmt.number(summary.unknownReparse)}</dd>

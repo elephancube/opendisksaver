@@ -40,15 +40,15 @@ export const scan = {
   get elapsedMs() {
     return Math.max(0, now - startedAt);
   },
-  async start(mountPath: string) {
+  async start(mountPath: string, fast = false) {
     if (state.phase === 'scanning') return;
     results.clear();
-    state = startScan(state);
+    state = startScan(state, fast);
     startedAt = now = Date.now();
     stopTimer();
     timer = setInterval(() => (now = Date.now()), 250);
     try {
-      const id = await api.scanStart(mountPath, onEvent);
+      const id = await api.scanStart(mountPath, fast, onEvent);
       if (state.phase === 'scanning' && state.scanId === null) state = { ...state, scanId: id };
     } catch (e) {
       stopTimer();

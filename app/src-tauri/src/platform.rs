@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ods_core::model::VolumeInfo;
-use ods_core::scan::Scanner;
+use ods_core::scan::{ScanError, Scanner};
 use ods_core::volume::{VolumeEntry, VolumeError, VolumeProvider};
 
 /// `true` if the process runs elevated (always `false` off Windows).
@@ -46,5 +46,36 @@ pub fn walk_scanner(volume: VolumeInfo, mount: &Path) -> Arc<dyn Scanner> {
     #[cfg(not(windows))]
     {
         Arc::new(ods_core::scan::StdWalkScanner::for_root(mount).with_volume(volume))
+    }
+}
+
+/// The fast scanner (elevated MFT helper) for `volume`, or `None` where it does not exist.
+/// `parent_window` is the native window handle the permission prompt attaches to.
+pub fn mft_scanner(volume: VolumeInfo, parent_window: Option<isize>) -> Option<Arc<dyn Scanner>> {
+    #[cfg(windows)]
+    {
+        Some(Arc::new(ods_win::mft_scanner::MftScanner::new(
+            volume,
+            parent_window,
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (volume, parent_window);
+        None
+    }
+}
+
+/// If `e` means "the fast scan is not possible, use the walk scan instead", the reason code
+/// (`uacDeclined`, `helperMissing`, `helperFailed`, `unsupportedVolume`) shown to the user.
+pub fn fallback_reason(e: &ScanError) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        ods_win::mft_scanner::MftFailure::from_scan_error(e).map(|f| f.reason_code())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        None
     }
 }

@@ -4,6 +4,7 @@
   import ScanProgress from '../components/ScanProgress.svelte';
   import VolumeList from '../components/VolumeList.svelte';
   import { scan } from '../lib/scan.svelte';
+  import { canFastScan } from '../lib/scan';
   import { t } from '../lib/i18n/index.svelte';
 
   let volumes = $state<VolumeEntry[]>([]);
@@ -13,6 +14,7 @@
 
   const phase = $derived(scan.state.phase);
   const selectedVolume = $derived(volumes.find((v) => v.mountPath === selected));
+  const fastAvailable = $derived(canFastScan(selectedVolume));
 
   $effect(() => {
     api.listVolumes().then(
@@ -25,8 +27,8 @@
     if (phase !== 'scanning') cancelling = false;
   });
 
-  function start() {
-    if (selected) void scan.start(selected);
+  function start(fast: boolean) {
+    if (selected) void scan.start(selected, fast);
   }
 
   function cancel() {
@@ -47,6 +49,8 @@
       snapshot={scan.state.snapshot}
       elapsedMs={scan.elapsedMs}
       {cancelling}
+      fast={scan.state.fast}
+      fallbackReason={scan.state.fallbackReason}
       oncancel={cancel}
     />
   {:else}
@@ -64,9 +68,15 @@
       <p>{t('scan.selectHint')}</p>
       <VolumeList {volumes} {selected} onselect={(m) => (selected = m)} />
       <div class="actions">
-        <button type="button" class="primary" disabled={!selected} onclick={start}>
+        <button type="button" class="primary" disabled={!selected} onclick={() => start(false)}>
           {t('scan.start')}
         </button>
+        <button type="button" disabled={!fastAvailable} onclick={() => start(true)}>
+          {t('scan.startFast')}
+        </button>
+        <p class="hint">
+          {selected && !fastAvailable ? t('scan.fastUnavailable') : t('scan.fastHint')}
+        </p>
       </div>
     {/if}
   {/if}
@@ -75,6 +85,20 @@
 <style>
   .actions {
     margin-top: 1rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+  }
+  .hint {
+    flex-basis: 100%;
+    margin: 0;
+    font-size: 0.85em;
+    opacity: 0.75;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
   .notice {
     display: flex;

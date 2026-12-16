@@ -35,8 +35,16 @@ export type { ErrorPayload } from './bindings/ErrorPayload';
 export interface Api {
   appInfo(): Promise<AppInfo>;
   listVolumes(): Promise<VolumeEntry[]>;
-  /** Starts a scan; `onProgress` receives progress and exactly one final event. */
-  scanStart(volumeMountPath: string, onProgress: (event: ProgressEvent) => void): Promise<ScanId>;
+  /**
+   * Starts a scan; `onProgress` receives progress and exactly one final event. `fast` asks for
+   * the administrator MFT scan; if it cannot run, a `fallback` event precedes the final event
+   * and the standard scan runs instead.
+   */
+  scanStart(
+    volumeMountPath: string,
+    fast: boolean,
+    onProgress: (event: ProgressEvent) => void,
+  ): Promise<ScanId>;
   scanCancel(): Promise<void>;
   getChildren(
     scanId: ScanId,
@@ -61,10 +69,10 @@ export interface Api {
 export const tauriApi: Api = {
   appInfo: () => invoke<AppInfo>('app_info'),
   listVolumes: () => invoke<VolumeEntry[]>('list_volumes'),
-  scanStart(volumeMountPath, onProgress) {
+  scanStart(volumeMountPath, fast, onProgress) {
     const channel = new Channel<ProgressEvent>();
     channel.onmessage = onProgress;
-    return invoke<ScanId>('scan_start', { volumeMountPath, onProgress: channel });
+    return invoke<ScanId>('scan_start', { volumeMountPath, fast, onProgress: channel });
   },
   scanCancel: () => invoke<void>('scan_cancel'),
   getChildren: (scanId, node, mode, sort, offset, limit) =>

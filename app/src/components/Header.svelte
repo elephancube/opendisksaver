@@ -1,10 +1,19 @@
 <script lang="ts">
   import { LOCALES, locale, t } from '../lib/i18n/index.svelte';
   import { view, type ViewName } from '../lib/stores/view.svelte';
+  import { scan } from '../lib/scan.svelte';
+  import { results } from '../lib/stores/results.svelte';
 
-  // Placeholders until the backend reports real values (M1-10 / M3).
+  // The UI process itself never runs elevated (spec 4.1); only the MFT helper does, so the
+  // privilege badge reflects the app and the method badge shows how the drive is being read.
   const elevated = false;
-  const method: 'walk' | 'mft' = 'walk';
+  const method = $derived<'walk' | 'mft'>(
+    scan.state.phase === 'scanning'
+      ? scan.state.fast && !scan.state.fallbackReason
+        ? 'mft'
+        : 'walk'
+      : (results.summary?.method ?? 'walk'),
+  );
 
   const views: ViewName[] = ['scan', 'results'];
 </script>

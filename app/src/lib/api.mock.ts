@@ -52,18 +52,24 @@ const rows: NodeRow[] = [
 
 const SCAN_ID = 1;
 
+/** Test hook: when set, fast scans report this fallback reason and run as standard scans. */
+export const mockControl: { fallbackReason: string | null } = { fallbackReason: null };
+
 export const mockApi: Api = {
   appInfo: () => Promise.resolve({ version: '0.0.0-mock', elevated: false, os: 'mock' }),
   listVolumes: () => Promise.resolve(structuredClone(volumes)),
-  scanStart(_mountPath, onProgress) {
+  scanStart(_mountPath, fast, onProgress) {
     const totals = { files: 0, dirs: 0, bytesLogical: 0, bytesAllocated: 0, skipped: 0 };
+    const fallbackReason = fast ? mockControl.fallbackReason : null;
     setTimeout(() => {
+      if (fallbackReason) onProgress({ kind: 'fallback', scanId: SCAN_ID, reason: fallbackReason });
       onProgress({
         kind: 'completed',
         scanId: SCAN_ID,
         summary: {
           elevated: false,
-          method: 'walk',
+          method: fast && !fallbackReason ? 'mft' : 'walk',
+          fallbackReason,
           startedAtMs: 0,
           finishedAtMs: 0,
           durationMs: 0,
@@ -73,6 +79,7 @@ export const mockApi: Api = {
           notFollowedLinks: 0,
           unexpandedDirs: 0,
           unknownReparse: 0,
+          orphaned: 0,
           volumeLabel: 'Windows',
         },
       });

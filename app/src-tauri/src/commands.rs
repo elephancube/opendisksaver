@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ods_core::aggregate::SizeMode;
-use ods_core::model::NodeId;
+use ods_core::model::{FsKind, NodeId, VolumeInfo};
 use ods_core::query::{self, Crumb, NodeDetails, NodeRow, Page, QueryError, SortKey, TreemapNode};
 use ods_core::volume::VolumeEntry;
 use serde::Serialize;
@@ -17,7 +17,7 @@ use ts_rs::TS;
 
 use crate::platform;
 use crate::scan_service::{
-    ErrorPayload, ProgressEvent, ScanId, ScanMethod, ScanResult, ScanService,
+    ErrorPayload, Fallback, ProgressEvent, ScanId, ScanMethod, ScanResult, ScanService,
 };
 
 /// Static information about the running app.
@@ -97,10 +97,26 @@ pub async fn list_volumes() -> Result<Vec<VolumeEntry>, ErrorPayload> {
         })
 }
 
+/// The fast scan reads the NTFS master file table, so it only applies to NTFS volume roots.
+fn check_fast_scan(volume: &VolumeInfo) -> Result<(), ErrorPayload> {
+    if volume.fs_kind == FsKind::Ntfs {
+        Ok(())
+    } else {
+        Err(ErrorPayload::new(
+            "scan.fastUnsupported",
+            serde_json::json!({}),
+        ))
+    }
+}
+
+/// `fast` requests the administrator MFT scan; if it cannot run (permission prompt declined,
+/// helper missing or failing) the walk scan runs instead and the UI is told why.
 #[tauri::command]
 pub async fn scan_start(
+    window: tauri::WebviewWindow,
     service: State<'_, ScanService>,
     volume_mount_path: String,
+    fast: bool,
     on_progress: Channel<ProgressEvent>,
 ) -> Result<ScanId, ErrorPayload> {
     let volumes = tauri::async_runtime::spawn_blocking(platform::list_volumes)
@@ -114,9 +130,32 @@ pub async fn scan_start(
         })?;
     let volume = pick_scannable(volumes, &volume_mount_path)?;
     let mount = volume.mount_path.clone();
-    let scanner = platform::walk_scanner(volume.info, Path::new(&mount));
+    let walk = platform::walk_scanner(volume.info.clone(), Path::new(&mount));
+    let (scanner, method, fallback) = if fast {
+        check_fast_scan(&volume.info)?;
+        // The prompt belongs to the main window; the handle is only an integer to Windows.
+        let hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+        match platform::mft_scanner(volume.info, hwnd) {
+            Some(mft) => (
+                mft,
+                ScanMethod::Mft,
+                Some(Fallback {
+                    scanner: walk,
+                    reason_of: platform::fallback_reason,
+                }),
+            ),
+            None => {
+                return Err(ErrorPayload::new(
+                    "scan.fastUnsupported",
+                    serde_json::json!({}),
+                ));
+            }
+        }
+    } else {
+        (walk, ScanMethod::Walk, None)
+    };
     service
-        .start(scanner, ScanMethod::Walk, mount, move |ev| {
+        .start_with_fallback(scanner, method, fallback, mount, move |ev| {
             // The window may be gone; nothing to do then.
             let _ = on_progress.send(ev);
         })
@@ -216,6 +255,18 @@ mod tests {
         assert_eq!(
             pick_scannable(volumes(), "Z:\\").unwrap_err().code,
             "scan.volumeNotFound"
+        );
+    }
+
+    #[test]
+    fn fast_scan_requires_ntfs() {
+        let mut v = volumes().remove(0).info;
+        v.fs_kind = FsKind::Ntfs;
+        assert!(check_fast_scan(&v).is_ok());
+        v.fs_kind = FsKind::ExFat;
+        assert_eq!(
+            check_fast_scan(&v).unwrap_err().code,
+            "scan.fastUnsupported"
         );
     }
 
