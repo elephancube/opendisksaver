@@ -162,7 +162,15 @@ export interface Api {
    * Undo of "make online-only": pins items (`null`: all repinnable) of `opId` again with their
    * previous state. Restoring `pinned` downloads the file again (ask the user first).
    */
-  historyRepin(opId: OperationId, itemIds: number[] | null): Promise<RepinReport>;
+  /**
+   * Undo of "make online-only". `confirmDownloads` must be `true` when an item would be
+   * restored to "always keep on this device" (downloaded again); the user confirms that first.
+   */
+  historyRepin(
+    opId: OperationId,
+    itemIds: number[] | null,
+    confirmDownloads: boolean,
+  ): Promise<RepinReport>;
   /** Recycle Bin action: computes the preview of a selection (kept in the backend). */
   actionPreview(scanId: ScanId, selection: Selection): Promise<PreviewHandle>;
   /** A page of a preview's accepted items. */
@@ -269,7 +277,8 @@ export const tauriApi: Api = {
     invoke<Page<HistoryItemRow>>('history_items', { opId, offset, limit }),
   historyExportCsv: (opId) => invoke<string>('history_export_csv', { opId }),
   historyRestore: (opId, itemIds) => invoke<RestoreReport>('history_restore', { opId, itemIds }),
-  historyRepin: (opId, itemIds) => invoke<RepinReport>('history_repin', { opId, itemIds }),
+  historyRepin: (opId, itemIds, confirmDownloads) =>
+    invoke<RepinReport>('history_repin', { opId, itemIds, confirmDownloads }),
   actionPreview: (scanId, selection) =>
     invoke<PreviewHandle>('action_preview', { scanId, selection }),
   actionPreviewItems: (previewId, filter, offset, limit) =>

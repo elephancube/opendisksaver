@@ -27,6 +27,7 @@ fn intent(action: ActionKind, path: &str) -> IntentItem {
         fs_id: None,
         volume_serial: None,
         related: None,
+        unpin: None,
     }
 }
 
@@ -615,7 +616,8 @@ fn real_recycle_bin_round_trip() {
 mod repin_tests {
     use ods_core::online_only::mock::{MockOnlineOnly, checks};
     use ods_core::online_only::{
-        DirEntry, PinRecord, PlaceholderCheck, PlaceholderStatus, UnpinPolicy, UnpinnedItem,
+        DirEntry, PinRecord, PlaceholderCheck, PlaceholderStatus, UnpinExpect, UnpinPolicy,
+        UnpinnedItem,
     };
 
     use super::*;
@@ -652,6 +654,7 @@ mod repin_tests {
                             UnpinPolicy {
                                 allow_pinned: *pinned,
                             },
+                            &UnpinExpect::NONE,
                         )
                         .unwrap();
                     Outcome::unpinned(u.record)
@@ -690,7 +693,12 @@ mod repin_tests {
         fn check(&self, path: &Path) -> Result<PlaceholderCheck, OnlineOnlyError> {
             self.inner.check(path)
         }
-        fn unpin_file(&self, _: &Path, _: UnpinPolicy) -> Result<UnpinnedItem, OnlineOnlyError> {
+        fn unpin_file(
+            &self,
+            _: &Path,
+            _: UnpinPolicy,
+            _: &UnpinExpect,
+        ) -> Result<UnpinnedItem, OnlineOnlyError> {
             panic!("undo never unpins")
         }
         fn repin(&self, path: &Path, record: &PinRecord) -> Result<(), OnlineOnlyError> {
@@ -734,7 +742,7 @@ mod repin_tests {
             inner: &ops,
             dir: dir.path().to_path_buf(),
         };
-        let r = repin(&js, Some(&checking), &op, None, false).unwrap();
+        let r = repin(&js, Some(&checking), &op, None, false, true).unwrap();
         assert_eq!(
             st(&r),
             vec![(0, RepinStatus::Repinned), (1, RepinStatus::Repinned)]
@@ -754,9 +762,99 @@ mod repin_tests {
         );
         // Not offered again.
         assert_eq!(index.summary(&op).unwrap().repinnable, 0);
-        let again = repin(&js, Some(&ops), &op, Some(&[0]), false).unwrap();
+        let again = repin(&js, Some(&ops), &op, Some(&[0]), false, false).unwrap();
         assert_eq!(st(&again), vec![(0, RepinStatus::NotRepinnable)]);
         assert!(again.repin_operation.is_none());
+    }
+
+    #[test]
+    fn repin_to_pinned_needs_the_download_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = JournalService::open(dir.path());
+        let ops = MockOnlineOnly::new();
+        let op = unpin_op(&js, &ops, &[("C:/s/a", false), ("C:/s/b", true)]);
+        // Restoring `pinned` (downloads again) is refused without the confirmation; nothing
+        // is journaled or changed.
+        for sel in [None, Some(&[1u32][..])] {
+            assert_eq!(
+                repin(&js, Some(&ops), &op, sel, false, false)
+                    .unwrap_err()
+                    .code,
+                "history.confirmDownloads"
+            );
+        }
+        assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Unpinned);
+        assert_eq!(summary(&js, &op).repinnable, 2);
+        assert_eq!(load_index(&js).unwrap().operations.len(), 1);
+        // An item that downloads nothing needs no confirmation.
+        let r = repin(&js, Some(&ops), &op, Some(&[0]), false, false).unwrap();
+        assert_eq!(st(&r), vec![(0, RepinStatus::Repinned)]);
+        let r = repin(&js, Some(&ops), &op, Some(&[1]), false, true).unwrap();
+        assert_eq!(st(&r), vec![(1, RepinStatus::Repinned)]);
+        assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Pinned);
+    }
+
+    /// M1: an unpin item whose result line was never written (crash, journal failure) is
+    /// pinned again from the record of its intent; one that was never unpinned is refused
+    /// without any change.
+    #[test]
+    fn repin_falls_back_to_the_intent_record_when_the_result_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = JournalService::open(dir.path());
+        let ops = MockOnlineOnly::new();
+        ops.add("C:/s/a", checks::local_in_sync(10, 100));
+        ops.add("C:/s/b", checks::local_in_sync(10, 101));
+        let record = |p: &str| {
+            let c = ops.check(Path::new(p)).unwrap();
+            PinRecord {
+                previous: PinState::Unspecified,
+                fs_id: c.observed.fs_id,
+                volume_serial: c.observed.volume_serial,
+                method: ods_core::online_only::UnpinMethod::PinState,
+                unexpected_file: false,
+            }
+        };
+        let (ra, rb) = (record("C:/s/a"), record("C:/s/b"));
+        // The app ended after unpinning `a` and before `b` and before the result line.
+        let op = js
+            .with(|j| {
+                let mut op = j.begin_operation(ActionKind::Unpin, false)?;
+                let items = [("C:/s/a", ra), ("C:/s/b", rb)]
+                    .into_iter()
+                    .map(|(p, r)| IntentItem {
+                        unpin: Some(r),
+                        ..intent(ActionKind::Unpin, p)
+                    })
+                    .collect();
+                let _batch = j.write_intents(&mut op, items)?;
+                Ok(op.id().clone())
+            })
+            .unwrap();
+        ops.unpin_file(
+            Path::new("C:/s/a"),
+            UnpinPolicy::default(),
+            &UnpinExpect::NONE,
+        )
+        .unwrap();
+        let s = summary(&js, &op);
+        assert_eq!(s.pending.count, 2);
+        assert_eq!(s.repinnable, 2);
+        let r = repin(&js, Some(&ops), &op, None, false, false).unwrap();
+        assert_eq!(
+            st(&r),
+            vec![
+                (0, RepinStatus::Repinned),
+                (
+                    1,
+                    RepinStatus::Refused {
+                        reason: "pinChanged".into()
+                    }
+                ),
+            ]
+        );
+        assert_eq!(pin_of(&ops, "C:/s/a"), PinState::Unspecified);
+        assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Unspecified);
+        assert_eq!(summary(&js, &op).repinnable, 0);
     }
 
     #[test]
@@ -771,13 +869,13 @@ mod repin_tests {
         );
 
         // Dry run: simulated, nothing changes, still offered.
-        let r = repin(&js, None, &op, None, true).unwrap();
+        let r = repin(&js, None, &op, None, true, false).unwrap();
         assert!(r.dry_run);
         assert!(r.items.iter().all(|i| i.status == RepinStatus::Simulated));
         assert_eq!(pin_of(&ops, "C:/s/a"), PinState::Unpinned);
         assert_eq!(summary(&js, &op).repinnable, 3);
         assert_eq!(
-            repin(&js, None, &op, None, false).unwrap_err().code,
+            repin(&js, None, &op, None, false, false).unwrap_err().code,
             "history.unsupported"
         );
 
@@ -789,7 +887,7 @@ mod repin_tests {
                 ods_core::pipeline::ObserveError::NotFound,
             ))
         });
-        let r = repin(&js, Some(&ops), &op, None, false).unwrap();
+        let r = repin(&js, Some(&ops), &op, None, false, false).unwrap();
         assert_eq!(
             st(&r),
             vec![

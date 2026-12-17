@@ -41,6 +41,7 @@ const summary = (over: Partial<OnlineOnlySummary> = {}): OnlineOnlySummary => ({
   logical: 30,
   allocated: 30,
   expectedFreed: 30,
+  alreadyUnpinned: tally(0),
   pinnedIncluded: tally(0),
   pinnedAvailable: tally(1),
   roots: [],
@@ -64,6 +65,7 @@ const progress = (over: Partial<FollowUpProgress> = {}): FollowUpProgress => ({
   pending: { items: 1, allocated: 10 },
   awaitingProvider: 1,
   notInSync: 0,
+  providerSchedule: 0,
   failed: { items: 0, allocated: 0 },
   freeBefore: 100,
   freeNow: 110,
@@ -146,6 +148,7 @@ describe('online-only preview', () => {
       'osError',
       'volumeGone',
       'identityChanged',
+      'pathChanged',
       'missing',
     ];
     for (const c of codes) expect(codeMessage('actions.skip', c).key).toBe(`actions.skip.${c}`);
@@ -158,6 +161,7 @@ describe('follow-up', () => {
       { status: 'freed' },
       { status: 'pending', reason: 'awaitingProvider' },
       { status: 'pending', reason: 'notInSync' },
+      { status: 'pending', reason: 'providerSchedule' },
       { status: 'failed', reason: 'missing' },
       { status: 'failed', reason: 'identityChanged' },
       { status: 'failed', reason: 'notPlaceholder' },
@@ -178,6 +182,27 @@ describe('follow-up', () => {
     expect(
       followUpHeadline(progress({ finished: true, pending: { items: 0, allocated: 0 } })),
     ).toBe('online.followUp.done');
+    // Only files left to the provider's own schedule: not "time is up".
+    expect(
+      followUpHeadline(progress({ finished: true, awaitingProvider: 0, providerSchedule: 1 })),
+    ).toBe('online.followUp.doneProvider');
+  });
+
+  it('words files that were already unpinned before', () => {
+    const w = warningMessage(
+      { kind: 'alreadyUnpinned', items: 2, allocated: 5 },
+      {
+        number: String,
+        bytes: (n) => `${n} B`,
+      },
+    );
+    expect(w).toEqual({
+      key: 'actions.warning.alreadyUnpinned',
+      params: { count: '2', size: '5 B' },
+    });
+    expect(w.key in en).toBe(true);
+    expect('online.followUp.providerSchedule' in en).toBe(true);
+    expect('online.result.unpinnedUnexpectedItem' in en).toBe(true);
   });
 });
 
@@ -221,7 +246,12 @@ describe('mock flow', () => {
     expect(op && canRepin(op)).toBe(true);
     expect(op?.repinDownloads.count).toBe(1);
     expect(op?.followUp?.freed.count).toBe(1);
-    const r = await mockApi.historyRepin(op!.id, null);
+    // Restoring "always keep on this device" needs the confirmation.
+    await expect(mockApi.historyRepin(op!.id, null, false)).rejects.toMatchObject({
+      code: 'history.confirmDownloads',
+    });
+    expect('error.history.confirmDownloads' in en).toBe(true);
+    const r = await mockApi.historyRepin(op!.id, null, true);
     expect(r.items.map((i) => i.status.kind)).toEqual(['repinned', 'repinned']);
     expect(r.items.map((i) => i.downloads)).toEqual([false, true]);
     const after = (await mockApi.historyList(0, 50)).items.find((o) => o.id === op!.id);

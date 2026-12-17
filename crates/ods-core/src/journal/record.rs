@@ -46,8 +46,12 @@ pub enum ActionKind {
     /// Undo: restore an item from the Recycle Bin.
     Restore,
     /// Undo of `unpin`: restore the recorded pin state (`related` = `<op>#<item>` of the
-    /// unpin item). Older readers do not know this kind and skip such operations.
+    /// unpin item).
     Repin,
+    /// A kind written by a newer version. Such operations and items are listed as "unknown
+    /// operation" and are never undoable; never written.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How an operation ended.
@@ -222,6 +226,12 @@ pub struct IntentItem {
     /// Related path or identity: for `hardlinkReplace` the file the item is linked to; for
     /// `restore` the Recycle Bin identity being restored.
     pub related: Option<String>,
+    /// `unpin` items: the pin state and file identity seen at re-validation, before anything
+    /// was changed. Undo falls back to it for an item whose result line was never written
+    /// (the app ended or the journal failed mid-batch); the platform still refuses another
+    /// file or a pin state other than `UNPINNED`, so an item that was never unpinned is left
+    /// alone.
+    pub unpin: Option<PinRecord>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -280,6 +290,9 @@ pub(crate) struct IntentLine {
     pub volume_serial: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub related: Option<String>,
+    /// See [`IntentItem::unpin`]. Older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpin: Option<PinRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +349,7 @@ impl IntentLine {
                 .map(|id| format!("{:032x}", id.0)),
             volume_serial: it.volume_serial.map(|s| format!("{s:016x}")),
             related: it.related.clone(),
+            unpin: it.unpin,
         }
     }
 
@@ -357,6 +371,7 @@ impl IntentLine {
                 .as_deref()
                 .and_then(|h| u64::from_str_radix(h, 16).ok()),
             related: self.related.clone(),
+            unpin: self.unpin,
         }
     }
 }
@@ -389,6 +404,7 @@ mod tests {
             fs_id: Some(FsId(0x0001_0000_0000_1234)),
             volume_serial: Some(0xABCD_1234),
             related: None,
+            unpin: None,
         };
         let op = OperationId("op".into());
         let line = Line::new(Record::Intent(IntentLine::new(&op, 0, 7, 5, &item)));
@@ -448,6 +464,66 @@ mod tests {
     }
 
     #[test]
+    fn unknown_action_kinds_do_not_break_reading() {
+        let l: Line = serde_json::from_str(
+            r#"{"schemaVersion":2,"type":"opStart","op":"o","ts":1,"kind":"fancyNewKind","dryRun":false}"#,
+        )
+        .unwrap();
+        let Record::OpStart(s) = l.record else {
+            panic!("not opStart")
+        };
+        assert_eq!(s.kind, ActionKind::Unknown);
+        let l: Line = serde_json::from_str(
+            r#"{"schemaVersion":2,"type":"intent","op":"o","batch":0,"item":0,"ts":1,"action":"fancyNewKind","path":"p","size":1}"#,
+        )
+        .unwrap();
+        let Record::Intent(i) = l.record else {
+            panic!("not intent")
+        };
+        assert_eq!(i.to_item().action, ActionKind::Unknown);
+        // Known kinds are unchanged.
+        let k: ActionKind = serde_json::from_str(r#""repin""#).unwrap();
+        assert_eq!(k, ActionKind::Repin);
+    }
+
+    #[test]
+    fn intent_undo_record_round_trips_and_is_optional() {
+        let rec = PinRecord {
+            previous: crate::online_only::PinState::Pinned,
+            fs_id: Some(FsId(5)),
+            volume_serial: Some(7),
+            method: crate::online_only::UnpinMethod::PinState,
+            unexpected_file: false,
+        };
+        let item = IntentItem {
+            action: ActionKind::Unpin,
+            path: "p".into(),
+            canonical: None,
+            size: 1,
+            fs_id: Some(FsId(5)),
+            volume_serial: Some(7),
+            related: None,
+            unpin: Some(rec),
+        };
+        let op = OperationId("o".into());
+        let s = serde_json::to_string(&Line::new(Record::Intent(IntentLine::new(
+            &op, 0, 0, 0, &item,
+        ))))
+        .unwrap();
+        assert!(s.contains(r#""unpin":{"previous":"pinned""#), "{s}");
+        let Record::Intent(back) = serde_json::from_str::<Line>(&s).unwrap().record else {
+            panic!("not intent")
+        };
+        assert_eq!(back.to_item(), item);
+        // Lines without it (older versions, other actions) still read.
+        let s = s.replace(r#","unpin":"#, r#","x":"#);
+        let Record::Intent(back) = serde_json::from_str::<Line>(&s).unwrap().record else {
+            panic!("not intent")
+        };
+        assert_eq!(back.to_item().unpin, None);
+    }
+
+    #[test]
     fn unknown_fs_id_is_not_written() {
         let item = IntentItem {
             action: ActionKind::Unpin,
@@ -457,6 +533,7 @@ mod tests {
             fs_id: Some(FsId::UNKNOWN),
             volume_serial: None,
             related: None,
+            unpin: None,
         };
         let l = IntentLine::new(&OperationId("o".into()), 0, 0, 0, &item);
         assert!(l.fs_id.is_none());

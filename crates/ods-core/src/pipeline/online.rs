@@ -36,8 +36,15 @@
 //! # Preview ([`preview_online_only`])
 //!
 //! Files, logical and allocated bytes, and the **bytes expected to be freed**: the allocated
-//! size of the files (all are local, in sync and not hardlinked), per sync root. The same
+//! size of the files (all are local, in sync and not hardlinked), per sync root, without the
+//! files that were already unpinned ([`OnlineOnlySummary::already_unpinned`], Dropbox's
+//! default: unpinning them changes nothing, the provider frees them when it decides). The same
 //! bulk confirmation, dry-run and sync-discovery rules as the Recycle Bin preview apply.
+//!
+//! Preview accuracy (not safety): a file whose own attributes say "not pinned" is counted even
+//! if its folder is pinned; the re-validation refuses it as `parentPinned` (it reads the
+//! parent's attributes), so the preview may count more than is unpinned. The scan attributes
+//! of the parent could exclude such files earlier.
 //!
 //! # Re-validation and execution ([`execute_online_only`])
 //!
@@ -46,15 +53,18 @@
 //! the other actions — type, cloud reparse tag, volume serial, `fs_id`, size, last write time,
 //! final path, denylist, supported sync root — then the placeholder state read on that handle
 //! with [`PlaceholderCheck::unpin_refusal`]) → journal intents (flushed) → for each file that
-//! passed, [`OnlineOnlyOps::unpin_file`], which opens the file once more, applies the same
-//! eligibility rules on that handle and unpins on it → journal results (flushed) with the
-//! [`PinRecord`] of every unpinned file. Each file's policy allows a pinned state only if the
-//! file was pinned at scan time and the user opted in, so a file the user pinned after the
-//! scan is refused. If the file id reported by `unpin_file` is not the scanned one (the path
-//! was swapped for another eligible placeholder in between), the file is pinned back right
-//! away and skipped as `identityChanged`; only if that fails is the unpin journaled (as a
-//! success, so it can still be undone). Dry runs re-validate, journal `simulated` and never
-//! call `unpin_file`. A vanished volume or a journal failure stops the operation; a cancel
+//! passed, [`OnlineOnlyOps::unpin_file`], which opens the file once more, refuses another
+//! file than the re-validated one (file id, volume serial, final path: [`UnpinExpect`]),
+//! applies the same eligibility rules on that handle and unpins on it → journal results
+//! (flushed) with the [`PinRecord`] of every unpinned file. The intent already carries the pin
+//! state and identity seen at re-validation, so a file whose result line is never written
+//! (crash, journal failure) can still be pinned again from history. Each file's policy allows
+//! a pinned state only if the file was pinned at scan time and the user opted in, so a file
+//! the user pinned after the scan is refused. As a second line of defence, if the file id
+//! reported by `unpin_file` is not the expected one, the file is pinned back right away and
+//! skipped as `identityChanged`; only if that fails is the unpin journaled, as a success
+//! marked [`PinRecord::unexpected_file`] (reported, and still undoable). Dry runs re-validate,
+//! journal `simulated` and never call `unpin_file`. A vanished volume or a journal failure stops the operation; a cancel
 //! takes effect between files.
 //!
 //! The data is not deleted: the provider frees the local copy later. The unpinned files are
@@ -78,13 +88,15 @@ use super::select::{
 };
 use super::{ActionJournal, BATCH_MAX_ITEMS, ScanContext};
 use crate::aggregate::SizeMode;
+use crate::attrs::FileAttrs;
 use crate::canon::{CanonicalPath, node_path, node_paths, win32_alters_name};
 use crate::cloud::{CloudFileState, CloudService, SyncRootIndex, cloud_file_state};
 use crate::denylist::DenyDecision;
 use crate::journal::{ActionKind, EndStatus, IntentItem, NotRunReason, Outcome};
 use crate::model::{NodeFlags, NodeId};
 use crate::online_only::{
-    OnlineOnlyError, OnlineOnlyOps, PinRecord, PlaceholderCheck, UnpinPolicy,
+    OnlineOnlyError, OnlineOnlyOps, PinRecord, PinState, PlaceholderCheck, UnpinExpect,
+    UnpinMethod, UnpinPolicy,
 };
 use crate::pipeline::ObserveError;
 use crate::query::{Page, path_of};
@@ -121,6 +133,10 @@ pub struct OnlineOnlyItem {
     pub allocated: u64,
     /// Pinned at scan time (taken because the user opted in).
     pub pinned: bool,
+    /// Already unpinned at scan time (`UNPINNED` attribute while still local; Dropbox marks
+    /// every file so by default): unpinning changes nothing and the provider frees it on its
+    /// own schedule, so it is not counted in the expected space.
+    pub already_unpinned: bool,
     /// Scan-time state.
     pub expected: Expected,
 }
@@ -206,9 +222,12 @@ pub struct OnlineOnlySummary {
     pub logical: u64,
     /// Their allocated bytes.
     pub allocated: u64,
-    /// Bytes expected to be freed once the provider has dehydrated them (the allocated size
-    /// of local, in-sync files).
+    /// Bytes expected to be freed once the provider has dehydrated them: the allocated size
+    /// of the local, in-sync files this action unpins (not of [`Self::already_unpinned`]).
     pub expected_freed: u64,
+    /// Of the files, those already unpinned before (Dropbox's default): this action does not
+    /// change them, and the provider frees them on its own schedule (maybe much later).
+    pub already_unpinned: FileTally,
     /// Of the files, the pinned ones (included only with the opt-in).
     pub pinned_included: FileTally,
     /// Pinned files of the selection that the opt-in would add (zero when it is on).
@@ -434,6 +453,9 @@ impl Selector<'_, '_> {
             return Ok(false);
         }
         let table = tree.table();
+        let attrs = table.attrs(id);
+        let already_unpinned =
+            attrs.contains(FileAttrs::UNPINNED) && !attrs.contains(FileAttrs::PINNED);
         self.out.items.push(OnlineOnlyItem {
             node: id,
             path: display(self.ctx, id),
@@ -442,6 +464,7 @@ impl Selector<'_, '_> {
             logical,
             allocated,
             pinned: a.pinned,
+            already_unpinned,
             expected: Expected::of(table, id),
         });
         Ok(true)
@@ -620,8 +643,12 @@ pub fn preview_online_only(
     let mut per_root: BTreeMap<SyncRootIndex, (FileTally, FileTally)> = BTreeMap::new();
     let mut total = FileTally::default();
     let mut pinned = FileTally::default();
+    let mut already_unpinned = FileTally::default();
     for i in &chosen.items {
         total.add(i.logical, i.allocated);
+        if i.already_unpinned {
+            already_unpinned.add(i.logical, i.allocated);
+        }
         let e = per_root.entry(i.root).or_default();
         e.0.add(i.logical, i.allocated);
         if i.pinned {
@@ -670,6 +697,12 @@ pub fn preview_online_only(
     } else {
         warnings.push(PreviewWarning::ProviderFreesLater);
     }
+    if already_unpinned.files > 0 {
+        warnings.push(PreviewWarning::AlreadyUnpinned {
+            items: already_unpinned.files,
+            allocated: already_unpinned.allocated,
+        });
+    }
     if pinned.files > 0 {
         warnings.push(PreviewWarning::PinnedIncluded {
             items: pinned.files,
@@ -687,7 +720,8 @@ pub fn preview_online_only(
         files: total.files,
         logical: total.logical,
         allocated: total.allocated,
-        expected_freed: total.allocated,
+        expected_freed: total.allocated.saturating_sub(already_unpinned.allocated),
+        already_unpinned,
         pinned_included: pinned,
         pinned_available: chosen.pinned_available,
         roots: per_root
@@ -906,18 +940,47 @@ enum Unpinned {
     VolumeGone,
 }
 
-/// Unpins one re-validated file (see the [module docs](self) for the identity re-check).
+/// What re-validation saw of one file: the identity `unpin_file` must find again, and the
+/// undo record written with the intent.
+#[derive(Debug, Clone)]
+struct Revalidated {
+    expect: UnpinExpect,
+    record: PinRecord,
+}
+
+impl Revalidated {
+    fn of(c: &PlaceholderCheck) -> Self {
+        Self {
+            expect: UnpinExpect::of(&c.observed),
+            record: PinRecord {
+                previous: c.info().map_or(PinState::Unspecified, |i| i.pin),
+                fs_id: c.observed.fs_id,
+                volume_serial: c.observed.volume_serial,
+                method: UnpinMethod::PinState,
+                unexpected_file: false,
+            },
+        }
+    }
+}
+
+/// Unpins one re-validated file. `unpin_file` refuses another file than `expect` on the handle
+/// it acts on; as a second line of defence, a result naming another file id than the scanned
+/// one is pinned back at once (see the [module docs](self)).
 fn unpin_one(
     ops: &dyn OnlineOnlyOps,
     path: &Path,
     item: &OnlineOnlyItem,
+    expect: &UnpinExpect,
     stable: bool,
 ) -> Unpinned {
-    match ops.unpin_file(path, item.policy()) {
+    match ops.unpin_file(path, item.policy(), expect) {
         Ok(u) => {
-            let swapped = stable
+            let swapped = (stable
                 && item
                     .expected
+                    .fs_id
+                    .is_some_and(|want| u.record.fs_id != Some(want)))
+                || expect
                     .fs_id
                     .is_some_and(|want| u.record.fs_id != Some(want));
             if swapped {
@@ -929,7 +992,15 @@ fn unpin_one(
                         },
                         None,
                     ),
-                    Err(_) => Unpinned::Done(Outcome::unpinned(u.record), Some(u.record)),
+                    Err(_) => {
+                        // Not a plain success: an unexpected file stays unpinned. Journaled
+                        // with its record so that undo can still pin it again.
+                        let record = PinRecord {
+                            unexpected_file: true,
+                            ..u.record
+                        };
+                        Unpinned::Done(Outcome::unpinned(record), Some(record))
+                    }
                 };
             }
             Unpinned::Done(Outcome::unpinned(u.record), Some(u.record))
@@ -1037,10 +1108,10 @@ pub fn execute_online_only(
         }
 
         // 1. Re-validation, right before the batch.
-        let mut checks: Vec<Result<(), String>> = Vec::with_capacity(batch.len());
+        let mut checks: Vec<Result<Revalidated, String>> = Vec::with_capacity(batch.len());
         for it in batch {
             match revalidate_online_item(ctx, it, platform.ops) {
-                Ok(_) => checks.push(Ok(())),
+                Ok(c) => checks.push(Ok(Revalidated::of(&c))),
                 Err(OnlineRevalidation::Skip(code)) => checks.push(Err(code)),
                 Err(OnlineRevalidation::VolumeGone) => {
                     stop = Some(StopCause::VolumeGone);
@@ -1059,10 +1130,12 @@ pub fn execute_online_only(
             continue;
         }
 
-        // 2. Write-ahead intents.
+        // 2. Write-ahead intents, with the pin state and identity seen at re-validation (undo
+        //    falls back to them if the result line is never written).
         let intents: Vec<IntentItem> = batch
             .iter()
-            .map(|it| IntentItem {
+            .zip(&checks)
+            .map(|(it, check)| IntentItem {
                 action: ActionKind::Unpin,
                 path: it.path.clone(),
                 canonical: Some(canonical_string(&it.canonical)),
@@ -1070,6 +1143,7 @@ pub fn execute_online_only(
                 fs_id: it.expected.fs_id,
                 volume_serial: Some(serial),
                 related: None,
+                unpin: check.as_ref().ok().map(|r| r.record),
             })
             .collect();
         let pending = match journal.write_intents(&mut op, intents) {
@@ -1099,8 +1173,8 @@ pub fn execute_online_only(
                     },
                     None,
                 ),
-                Ok(()) if dry_run => (Outcome::Simulated, None),
-                Ok(()) if stop.is_some() || cancel.is_cancelled() => {
+                Ok(_) if dry_run => (Outcome::Simulated, None),
+                Ok(_) if stop.is_some() || cancel.is_cancelled() => {
                     let s = stop.unwrap_or(StopCause::Cancelled);
                     stop = Some(s);
                     (
@@ -1110,9 +1184,9 @@ pub fn execute_online_only(
                         None,
                     )
                 }
-                Ok(()) => {
+                Ok(r) => {
                     let path = PathBuf::from(&pending.items()[k].path);
-                    match unpin_one(platform.ops, &path, it, volume.fs_id_stable) {
+                    match unpin_one(platform.ops, &path, it, &r.expect, volume.fs_id_stable) {
                         Unpinned::Done(o, rec) => (o, rec),
                         Unpinned::VolumeGone => {
                             stop = Some(StopCause::VolumeGone);

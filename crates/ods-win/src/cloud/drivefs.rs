@@ -8,10 +8,14 @@
 //!   every text column whose name contains `path` and whose value is an absolute local path
 //!   (`X:\…`) of an existing folder counts as a sync folder. Extra folders only make the result
 //!   more conservative (`Keep`); stale entries whose folder is gone are ignored. The database
-//!   is read with Windows' own SQLite ([`super::sqlite`], no new dependency), without locks
-//!   and without writing. If Google Drive is installed but this fails, a
+//!   is read with Windows' own SQLite ([`super::sqlite`], no new dependency) from a private
+//!   copy (including its write-ahead log, so a folder added a moment ago is seen); the
+//!   original is never opened. If a DriveFS data folder exists but its settings cannot be
+//!   found or read, or they mention local folders of which none was recognized as a sync
+//!   folder (the schema may have changed), a
 //!   [`DiscoveryWarning`](ods_core::cloud::DiscoveryWarning) says that sync folders may be
-//!   missing.
+//!   missing. Registry keys left behind by an uninstalled Google Drive, without a data
+//!   folder, are not a reason to warn: there is nothing to protect.
 //! - **Streaming**: the virtual drive (FAT32, label "Google Drive") lists cloud content on
 //!   demand and is never scanned ([`ods_core::cloud::cloud_virtual_drive`]); the space that
 //!   streaming really uses is the local cache, measured here for information.
@@ -68,7 +72,12 @@ fn data_dirs() -> (Vec<PathBuf>, bool) {
             dirs.push(p.join("DriveFS"));
         }
     }
-    dirs.retain(|d| d.is_dir());
+    // Keep folders that exist, and (fail-safe) those whose existence cannot be checked: reading
+    // them then fails and warns.
+    dirs.retain(|d| match std::fs::metadata(d) {
+        Ok(m) => m.is_dir(),
+        Err(e) => !super::is_not_found(&e),
+    });
     dirs.sort();
     dirs.dedup();
     let installed = installed_by_registry || !dirs.is_empty();
@@ -100,6 +109,17 @@ pub(crate) fn mirror_candidates(cells: &[(String, String)]) -> Vec<PathBuf> {
     out
 }
 
+/// `true` if the settings mention a local folder outside the DriveFS data folders in a column
+/// that [`mirror_candidates`] does not read: mirroring may be configured under a schema this
+/// version does not understand.
+pub(crate) fn unrecognized_local_paths(cells: &[(String, String)], data_dirs: &[PathBuf]) -> bool {
+    cells
+        .iter()
+        .filter(|(col, _)| !col.to_ascii_lowercase().contains("path"))
+        .filter_map(|(_, v)| local_path(v))
+        .any(|p| !data_dirs.iter().any(|d| within(&p, d)))
+}
+
 /// `true` if `p` lies in `dir` (case-insensitive, component-wise).
 fn within(p: &Path, dir: &Path) -> bool {
     let lower = |x: &Path| x.to_string_lossy().to_lowercase();
@@ -125,6 +145,11 @@ pub(super) fn mirror_roots(d: &mut SyncRootDiscovery) {
     let src = SyncRootSource::GoogleDriveMirror;
     let (dirs, installed) = data_dirs();
     if !installed {
+        return;
+    }
+    if dirs.is_empty() {
+        // Registry keys without a data folder (e.g. left by an uninstall): nothing to protect.
+        tracing::debug!("Google Drive registry settings found but no data folder; skipped");
         return;
     }
     let virtual_drives = virtual_drive_roots();
@@ -160,15 +185,33 @@ pub(super) fn mirror_roots(d: &mut SyncRootDiscovery) {
                 continue;
             }
         };
-        for p in mirror_candidates(&cells) {
+        let candidates = mirror_candidates(&cells);
+        if candidates.is_empty() && unrecognized_local_paths(&cells, &dirs) {
+            warn(
+                d,
+                src,
+                format!(
+                    "{} mentions local folders but none was recognized as a sync folder; mirrored folders may be missed",
+                    db.display()
+                ),
+            );
+        }
+        for p in candidates {
             if dirs.iter().any(|dir| within(&p, dir)) {
                 continue;
             }
             let on_virtual = virtual_drives
                 .iter()
                 .any(|r| within(&p, Path::new(r.as_str())));
-            if on_virtual || !p.is_dir() {
+            if on_virtual {
                 continue;
+            }
+            match std::fs::metadata(&p) {
+                // A stale entry: the folder is gone.
+                Err(e) if super::is_not_found(&e) => continue,
+                Ok(m) if !m.is_dir() => continue,
+                // A folder, or unknown (`add_root` warns if it cannot be resolved).
+                _ => {}
             }
             let name = p.file_name().map_or_else(
                 || "Google Drive".to_owned(),
@@ -287,6 +330,25 @@ mod tests {
             mirror_candidates(&cells),
             [PathBuf::from(r"C:\A"), PathBuf::from(r"D:\B")]
         );
+    }
+
+    #[test]
+    fn local_paths_outside_path_columns_are_noticed() {
+        let data = vec![PathBuf::from(r"C:\Users\Me\AppData\Local\Google\DriveFS")];
+        let cache = vec![(
+            "value".to_owned(),
+            r"C:\Users\Me\AppData\Local\Google\DriveFS\cache".to_owned(),
+        )];
+        assert!(!unrecognized_local_paths(&cache, &data));
+        let mirror = vec![("root_location".to_owned(), r"D:\Photos".to_owned())];
+        assert!(unrecognized_local_paths(&mirror, &data));
+        assert!(mirror_candidates(&mirror).is_empty());
+        let recognized = vec![("root_path".to_owned(), r"D:\Photos".to_owned())];
+        assert!(!unrecognized_local_paths(&recognized, &data));
+        assert!(!unrecognized_local_paths(
+            &[("title".into(), "x".into())],
+            &data
+        ));
     }
 
     #[test]

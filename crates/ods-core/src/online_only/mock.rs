@@ -12,7 +12,8 @@ use std::sync::Mutex;
 
 use super::{
     DirEntry, OnlineOnlyError, OnlineOnlyOps, PinRecord, PinState, PlaceholderCheck,
-    PlaceholderInfo, PlaceholderStatus, UnpinMethod, UnpinPolicy, UnpinnedItem, repin_refusal,
+    PlaceholderInfo, PlaceholderStatus, UnpinExpect, UnpinMethod, UnpinPolicy, UnpinnedItem,
+    repin_refusal,
 };
 use crate::attrs::{FileAttrs, ReparseTag};
 use crate::model::FsId;
@@ -296,12 +297,16 @@ impl OnlineOnlyOps for MockOnlineOnly {
         &self,
         path: &Path,
         policy: UnpinPolicy,
+        expect: &UnpinExpect,
     ) -> Result<UnpinnedItem, OnlineOnlyError> {
         let mut s = self.lock();
         s.calls.push(MockCall::Unpin(path.to_path_buf()));
         let node = s.nodes.get_mut(path).ok_or_else(missing)?;
         let c = node.check.as_mut().map_err(|e| *e)?;
         // The platform's in-handle re-check.
+        if let Some(e) = expect.refusal(&c.observed) {
+            return Err(e);
+        }
         if c.observed.attrs.is_dir() {
             return Err(OnlineOnlyError::TypeChanged);
         }
@@ -317,6 +322,7 @@ impl OnlineOnlyOps for MockOnlineOnly {
             fs_id: c.observed.fs_id,
             volume_serial: c.observed.volume_serial,
             method: node.method,
+            unexpected_file: false,
         };
         set_pin_on(c, PinState::Unpinned);
         Ok(UnpinnedItem {

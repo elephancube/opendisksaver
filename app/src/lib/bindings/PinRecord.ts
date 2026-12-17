@@ -24,4 +24,10 @@ volumeSerial: number | null,
 /**
  * How the file was unpinned.
  */
-method: UnpinMethod, };
+method: UnpinMethod, 
+/**
+ * The file found at the path when unpinning was **not** the one re-validated (the path
+ * was swapped between the check and the action) and pinning it back right away failed:
+ * an unexpected file is left unpinned until undone. Written only when `true`.
+ */
+unexpectedFile?: boolean, };

@@ -65,6 +65,10 @@ pub struct FollowUpProgress {
     pub awaiting_provider: u32,
     /// Of the pending ones, files changed after unpinning (uploaded before being freed).
     pub not_in_sync: u32,
+    /// Of the pending ones, files that were already unpinned before this action (Dropbox's
+    /// default): it changed nothing for them, and the provider frees them on its own schedule.
+    /// They are checked once and not waited for.
+    pub provider_schedule: u32,
     /// Will not be freed.
     pub failed: FollowUpCount,
     /// Free bytes of the volume before the operation.
@@ -200,6 +204,7 @@ impl FollowUp {
             pending: FollowUpCount::default(),
             awaiting_provider: 0,
             not_in_sync: 0,
+            provider_schedule: 0,
             failed: FollowUpCount::default(),
             free_before: self.free_before,
             free_now: self.free_now,
@@ -215,6 +220,7 @@ impl FollowUp {
                     match r {
                         PendingReason::AwaitingProvider => p.awaiting_provider += 1,
                         PendingReason::NotInSync => p.not_in_sync += 1,
+                        PendingReason::ProviderSchedule => p.provider_schedule += 1,
                     }
                 }
                 DehydrationStatus::Failed(_) => p.failed.add(a),

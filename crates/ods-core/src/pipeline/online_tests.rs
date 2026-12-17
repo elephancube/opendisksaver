@@ -17,7 +17,8 @@ use crate::model::Times;
 use crate::online_only::mock::MockOnlineOnly;
 use crate::online_only::{
     DehydrationStatus, DirEntry, FailReason, OnlineOnlyError, OnlineOnlyOps, PendingReason,
-    PinRecord, PinState, PlaceholderCheck, PollConfig, Refusal, UnpinPolicy, UnpinnedItem,
+    PinRecord, PinState, PlaceholderCheck, PollConfig, Refusal, UnpinExpect, UnpinPolicy,
+    UnpinnedItem,
 };
 use crate::scan::CancelToken;
 use crate::scan::mock::{MockNode, dir, file, online_only};
@@ -445,31 +446,66 @@ fn missing_moved_and_replaced_files_are_skipped() {
 }
 
 /// Swaps the file between re-validation and `unpin_file`: another eligible placeholder gets
-/// the path just before it is unpinned.
-struct Swapping<'a>(&'a MockOnlineOnly);
+/// the path just before it is unpinned. With `ignore_expect` the platform does not check the
+/// expected identity on its handle (a broken platform), so the pipeline's after-check is what
+/// catches it.
+struct Swapping<'a> {
+    ops: &'a MockOnlineOnly,
+    ignore_expect: bool,
+}
 
 impl OnlineOnlyOps for Swapping<'_> {
     fn check(&self, path: &Path) -> Result<PlaceholderCheck, OnlineOnlyError> {
-        self.0.check(path)
+        self.ops.check(path)
     }
     fn unpin_file(
         &self,
         path: &Path,
         policy: UnpinPolicy,
+        expect: &UnpinExpect,
     ) -> Result<UnpinnedItem, OnlineOnlyError> {
-        self.0.edit(path, |n| {
+        self.ops.edit(path, |n| {
             if let Ok(c) = &mut n.check {
                 c.observed.fs_id = Some(crate::model::FsId(4242));
             }
         });
-        self.0.unpin_file(path, policy)
+        if self.ignore_expect {
+            self.ops.unpin_file(path, policy, &UnpinExpect::NONE)
+        } else {
+            self.ops.unpin_file(path, policy, expect)
+        }
     }
     fn repin(&self, path: &Path, record: &PinRecord) -> Result<(), OnlineOnlyError> {
-        self.0.repin(path, record)
+        self.ops.repin(path, record)
     }
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, OnlineOnlyError> {
-        self.0.list_dir(path)
+        self.ops.list_dir(path)
     }
+}
+
+#[test]
+fn a_file_swapped_right_before_unpinning_is_refused_on_the_handle() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive/a.doc"]));
+    let sw = Swapping {
+        ops: &ops,
+        ignore_expect: false,
+    };
+    let exec = run(&t, &p, &sw, false, &CancelToken::new()).exec.unwrap();
+    assert_eq!(
+        *outcome_of(&exec.report, &od("a.doc")),
+        skipped("identityChanged")
+    );
+    assert!(exec.follow_up.is_empty());
+    // Refused before anything changed: no pin change, no repin needed.
+    let back = ops.check(&od("a.doc")).unwrap();
+    assert_eq!(back.info().unwrap().pin, PinState::Unspecified);
+    assert!(
+        !ops.calls()
+            .iter()
+            .any(|c| matches!(c, crate::online_only::mock::MockCall::Repin(..)))
+    );
 }
 
 #[test]
@@ -477,7 +513,11 @@ fn a_file_swapped_right_before_unpinning_is_pinned_back() {
     let t = scan();
     let ops = online_ops_from_scan(&t.ctx());
     let p = pview(&t, &pick(&t, &["Users/Me/OneDrive/a.doc"]));
-    let r = run(&t, &p, &Swapping(&ops), false, &CancelToken::new());
+    let sw = Swapping {
+        ops: &ops,
+        ignore_expect: true,
+    };
+    let r = run(&t, &p, &sw, false, &CancelToken::new());
     let exec = r.exec.unwrap();
     assert_eq!(
         *outcome_of(&exec.report, &od("a.doc")),
@@ -486,6 +526,30 @@ fn a_file_swapped_right_before_unpinning_is_pinned_back() {
     assert!(exec.follow_up.is_empty());
     let back = ops.check(&od("a.doc")).unwrap();
     assert_eq!(back.info().unwrap().pin, PinState::Unspecified);
+}
+
+#[test]
+fn a_swapped_file_that_cannot_be_pinned_back_is_not_a_plain_success() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    ops.edit(&od("a.doc"), |n| {
+        n.repin_error = Some(OnlineOnlyError::Os {
+            op: crate::online_only::OsOp::SetPinState,
+            code: 5,
+        });
+    });
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive/a.doc"]));
+    let sw = Swapping {
+        ops: &ops,
+        ignore_expect: true,
+    };
+    let exec = run(&t, &p, &sw, false, &CancelToken::new()).exec.unwrap();
+    let rec = outcome_of(&exec.report, &od("a.doc"))
+        .pin_record()
+        .copied()
+        .expect("journaled with its record (undoable)");
+    assert!(rec.unexpected_file);
+    assert_eq!(rec.fs_id, Some(crate::model::FsId(4242)));
 }
 
 #[test]
@@ -715,6 +779,7 @@ fn a_stopped_follow_up_keeps_pending_items_pending() {
             fs_id: Some(crate::model::FsId(1)),
             volume_serial: Some(7),
             method: crate::online_only::UnpinMethod::PinState,
+            unexpected_file: false,
         },
         logical: 5,
         allocated: 8,
@@ -748,6 +813,7 @@ fn repinned_items_are_not_offered_again() {
         fs_id: Some(crate::model::FsId(5)),
         volume_serial: Some(7),
         method: crate::online_only::UnpinMethod::PinState,
+        unexpected_file: false,
     };
     let item = |path: &str| IntentItem {
         action: ActionKind::Unpin,
@@ -757,6 +823,7 @@ fn repinned_items_are_not_offered_again() {
         fs_id: rec.fs_id,
         volume_serial: rec.volume_serial,
         related: None,
+        unpin: None,
     };
     let mut op = j.begin_operation(ActionKind::Unpin, false).unwrap();
     let b = j
@@ -778,6 +845,7 @@ fn repinned_items_are_not_offered_again() {
     let repin = |idx: u32| IntentItem {
         action: ActionKind::Repin,
         related: Some(repin_ref(&unpin_op, idx)),
+        unpin: None,
         ..item("x")
     };
     let b = j
@@ -817,6 +885,7 @@ fn an_interrupted_unpin_batch_is_reported_at_startup() {
                     fs_id: None,
                     volume_serial: None,
                     related: None,
+                    unpin: None,
                 }],
             )
             .unwrap();
@@ -840,6 +909,7 @@ fn unpin_records_round_trip_and_old_lines_still_read() {
         fs_id: Some(crate::model::FsId(0x1234)),
         volume_serial: Some(0xABCD),
         method: crate::online_only::UnpinMethod::Attributes,
+        unexpected_file: false,
     };
     let s = serde_json::to_string(&Outcome::unpinned(rec)).unwrap();
     assert_eq!(
@@ -1019,4 +1089,115 @@ fn an_age_bucket_still_goes_through_the_other_gates_on_single_picks() {
         r("Users/Me/Legacy/d"),
         ExcludeReason::UnregisteredSyncFolder
     );
+}
+
+// --- review fixes (M4 data safety) -------------------------------------------------------------
+
+/// M1: every intent of a real run carries the pin state and identity seen at re-validation;
+/// undo falls back to it when the result line is missing (and never for dry runs).
+#[test]
+fn intents_carry_the_undo_record_and_history_falls_back_to_it() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive/a.doc"]));
+    let r = run(&t, &p, &ops, false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    let op = exec.report.summary.operation.clone().unwrap();
+    let index = JournalIndex::load(r.dir.path());
+    let entry = index.operation(&op).unwrap();
+    let it = &entry.items[0];
+    let rec = it.intent.unpin.expect("intent carries the undo record");
+    assert_eq!(rec.previous, PinState::Unspecified);
+    assert_eq!(rec.fs_id, Some(crate::model::FsId(1)));
+    assert_eq!(rec.volume_serial, Some(t.ctx().tree.volume().serial));
+    assert_eq!(
+        it.outcome.as_ref().unwrap().pin_record().unwrap().fs_id,
+        rec.fs_id
+    );
+
+    // A journal whose result line is missing: the intent's record is the candidate.
+    let jdir = tempfile::tempdir().unwrap();
+    let mut j = Journal::open(jdir.path()).unwrap();
+    for dry in [false, true] {
+        let mut h = j.begin_operation(ActionKind::Unpin, dry).unwrap();
+        let _b = j
+            .write_intents(
+                &mut h,
+                vec![IntentItem {
+                    unpin: Some(rec),
+                    ..it.intent.clone()
+                }],
+            )
+            .unwrap();
+        let id = h.id().clone();
+        drop(h);
+        let index = JournalIndex::load(jdir.path());
+        let c = index.repin_candidates(&id);
+        if dry {
+            assert!(c.is_empty(), "a dry run never unpinned anything");
+        } else {
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].record, rec);
+            assert_eq!(index.summary(&id).unwrap().repinnable, 1);
+        }
+    }
+}
+
+/// L7: files already unpinned (Dropbox's default) are counted apart, not as space this
+/// action frees, and the follow-up does not wait for them.
+#[test]
+fn already_unpinned_files_are_reported_apart() {
+    let t = TestScan::with(
+        dir(
+            "",
+            [dir(
+                "Users",
+                [dir(
+                    "Me",
+                    [dir(
+                        "OneDrive",
+                        [
+                            local("a.doc", 100, 1),
+                            local("u.doc", 70, 2).attrs(FileAttrs::UNPINNED),
+                        ],
+                    )],
+                )],
+            )],
+        ),
+        true,
+        vec![root("Users/Me/OneDrive", "Dropbox", true)],
+        super::mock::TEST_RULES,
+    );
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let s = &p.summary;
+    assert_eq!(s.files, 2);
+    assert_eq!(s.already_unpinned.files, 1);
+    assert_eq!(s.expected_freed, s.allocated - s.already_unpinned.allocated);
+    assert!(s.warnings.contains(&PreviewWarning::AlreadyUnpinned {
+        items: 1,
+        allocated: s.already_unpinned.allocated,
+    }));
+
+    let ops = online_ops_from_scan(&t.ctx());
+    let exec = run(&t, &p, &ops, false, &CancelToken::new()).exec.unwrap();
+    assert_eq!(exec.follow_up.len(), 2);
+    let mut fu = FollowUp::new(
+        exec.report.summary.operation.clone().unwrap(),
+        exec.follow_up,
+        PollConfig {
+            first_delay: Duration::ZERO,
+            interval: Duration::from_secs(1),
+            total: Duration::from_secs(600),
+        },
+        Duration::ZERO,
+        None,
+    );
+    // `a` is freed by the provider; `u` was unpinned before and is not waited for.
+    assert!(ops.provider_dehydrate(&od("a.doc")));
+    assert!(fu.poll_due(Duration::ZERO, &ops));
+    let pr = fu.progress();
+    assert!(pr.finished, "nothing left to wait for");
+    assert_eq!(pr.freed.items, 1);
+    assert_eq!(pr.provider_schedule, 1);
+    assert_eq!(pr.pending.items, 1);
 }

@@ -35,7 +35,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{FileAttrs, ReparseTag};
-use crate::canon::win32_alters_name;
+use crate::canon::{CanonicalPath, win32_alters_name};
 use crate::model::FsId;
 use crate::pipeline::{ObserveError, Observed};
 use crate::scan::CancelToken;
@@ -311,6 +311,67 @@ pub struct PinRecord {
     pub volume_serial: Option<u64>,
     /// How the file was unpinned.
     pub method: UnpinMethod,
+    /// The file found at the path when unpinning was **not** the one re-validated (the path
+    /// was swapped between the check and the action) and pinning it back right away failed:
+    /// an unexpected file is left unpinned until undone. Written only when `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unexpected_file: bool,
+}
+
+/// The file [`OnlineOnlyOps::unpin_file`] must find on its handle **before** it changes
+/// anything: the identity the caller re-validated. `None` fields are not checked (e.g. the
+/// folder walk of [`unpin`], which takes them from its own check).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnpinExpect {
+    /// File id.
+    pub fs_id: Option<FsId>,
+    /// Volume serial.
+    pub volume_serial: Option<u64>,
+    /// Canonical final path of the handle.
+    pub final_path: Option<CanonicalPath>,
+}
+
+impl UnpinExpect {
+    /// No expectation.
+    pub const NONE: Self = Self {
+        fs_id: None,
+        volume_serial: None,
+        final_path: None,
+    };
+
+    /// The identity shown by `observed`.
+    pub fn of(observed: &Observed) -> Self {
+        Self {
+            fs_id: observed.fs_id,
+            volume_serial: observed.volume_serial,
+            final_path: observed.final_path.clone(),
+        }
+    }
+
+    /// Why the item opened as `observed` is not the expected one, or `None` if it is.
+    pub fn refusal(&self, observed: &Observed) -> Option<OnlineOnlyError> {
+        if let Some(want) = self.volume_serial {
+            match observed.volume_serial {
+                None => return Some(OnlineOnlyError::IdentityUnknown),
+                Some(got) if got != want => return Some(OnlineOnlyError::IdentityChanged),
+                Some(_) => {}
+            }
+        }
+        if let Some(want) = self.fs_id {
+            match observed.fs_id {
+                None => return Some(OnlineOnlyError::IdentityUnknown),
+                Some(got) if got != want => return Some(OnlineOnlyError::IdentityChanged),
+                Some(_) => {}
+            }
+        }
+        if let Some(want) = &self.final_path {
+            match &observed.final_path {
+                Some(got) if got.folded() == want.folded() => {}
+                _ => return Some(OnlineOnlyError::PathChanged),
+            }
+        }
+        None
+    }
 }
 
 /// One unpinned file.
@@ -367,8 +428,10 @@ pub enum OnlineOnlyError {
     TypeChanged,
     /// The item is not eligible (re-checked on the handle that would be acted on).
     Refused(Refusal),
-    /// Undo: another file now has this path.
+    /// Another file now has this path.
     IdentityChanged,
+    /// The item's final path is not the expected one (or could not be read).
+    PathChanged,
     /// Undo: the file id or volume serial is unknown, so identity cannot be confirmed.
     IdentityUnknown,
     /// Undo: the pin state is no longer the one this app set (the user or provider changed it).
@@ -396,6 +459,7 @@ impl OnlineOnlyError {
             Self::TypeChanged => "typeChanged",
             Self::Refused(r) => r.code(),
             Self::IdentityChanged => "identityChanged",
+            Self::PathChanged => "pathChanged",
             Self::IdentityUnknown => "identityUnknown",
             Self::PinChanged(_) => "pinChanged",
             Self::CannotRestore(_) => "cannotRestore",
@@ -421,12 +485,17 @@ pub trait OnlineOnlyOps: Send + Sync {
     /// Re-validation right before acting. Errors mean "do not act".
     fn check(&self, path: &Path) -> Result<PlaceholderCheck, OnlineOnlyError>;
 
-    /// Unpins one **file**. Must open the file once, read its state on that handle, refuse it
-    /// with [`PlaceholderCheck::unpin_refusal`] (and refuse folders with
+    /// Unpins one **file**. Must open the file once, read its state on that handle, refuse
+    /// another file than `expect` ([`UnpinExpect::refusal`]), refuse it with
+    /// [`PlaceholderCheck::unpin_refusal`] (and refuse folders with
     /// [`OnlineOnlyError::TypeChanged`]), and set the pin state on that same handle. Callers
     /// use [`unpin`], which also checks first.
-    fn unpin_file(&self, path: &Path, policy: UnpinPolicy)
-    -> Result<UnpinnedItem, OnlineOnlyError>;
+    fn unpin_file(
+        &self,
+        path: &Path,
+        policy: UnpinPolicy,
+        expect: &UnpinExpect,
+    ) -> Result<UnpinnedItem, OnlineOnlyError>;
 
     /// Undo: restores `record.previous` on the same file (same id and volume), only while its
     /// pin state is still `UNPINNED`. Restoring [`PinState::Pinned`] makes the provider
@@ -481,7 +550,8 @@ pub fn unpin(
         if let Some(r) = c.unpin_refusal(policy) {
             return Err(OnlineOnlyError::Refused(r));
         }
-        report.unpinned.push(ops.unpin_file(path, policy)?);
+        let expect = UnpinExpect::of(&c.observed);
+        report.unpinned.push(ops.unpin_file(path, policy, &expect)?);
         return Ok(report);
     }
     if let Some(r) = c.folder_refusal(policy) {
@@ -578,7 +648,7 @@ fn unpin_one_file(
     if let Some(r) = c.unpin_refusal(policy) {
         return Err(OnlineOnlyError::Refused(r));
     }
-    ops.unpin_file(path, policy)
+    ops.unpin_file(path, policy, &UnpinExpect::of(&c.observed))
 }
 
 /// Checks done by platforms in [`OnlineOnlyOps::repin`] on the handle they then act on:
@@ -628,6 +698,10 @@ pub enum PendingReason {
     AwaitingProvider,
     /// The file changed after unpinning; the provider uploads it before freeing it.
     NotInSync,
+    /// The file was already unpinned before this action (Dropbox marks every file so by
+    /// default), so unpinning changed nothing: the provider frees it on its own schedule,
+    /// which may be much later. Not polled again (see [`DehydrationStatus::is_final`]).
+    ProviderSchedule,
 }
 
 /// Why a file will not be freed by this operation. Final.
@@ -663,9 +737,14 @@ pub enum DehydrationStatus {
 }
 
 impl DehydrationStatus {
-    /// `Freed` and `Failed` do not change any more during one follow-up.
+    /// `Freed` and `Failed` do not change any more during one follow-up. A file that was
+    /// already unpinned before ([`PendingReason::ProviderSchedule`]) is not waited for either:
+    /// this action did not change it, and the provider may keep it for a long time.
     pub fn is_final(self) -> bool {
-        !matches!(self, Self::Pending(_))
+        !matches!(
+            self,
+            Self::Pending(PendingReason::AwaitingProvider | PendingReason::NotInSync)
+        )
     }
 }
 
@@ -708,6 +787,9 @@ pub fn classify_dehydration(
     }
     if !info.in_sync {
         return DehydrationStatus::Pending(PendingReason::NotInSync);
+    }
+    if record.previous == PinState::Unpinned {
+        return DehydrationStatus::Pending(PendingReason::ProviderSchedule);
     }
     DehydrationStatus::Pending(PendingReason::AwaitingProvider)
 }

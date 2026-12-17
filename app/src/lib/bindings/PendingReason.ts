@@ -3,4 +3,4 @@
 /**
  * Why a file is not freed yet.
  */
-export type PendingReason = "awaitingProvider" | "notInSync";
+export type PendingReason = "awaitingProvider" | "notInSync" | "providerSchedule";

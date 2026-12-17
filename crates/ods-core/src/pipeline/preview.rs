@@ -144,6 +144,15 @@ pub enum PreviewWarning {
     /// while; files open in another program are freed after they are closed. Nothing is
     /// deleted: opening a file downloads it again.
     ProviderFreesLater,
+    /// Make online-only: files already unpinned before (Dropbox marks every file so by
+    /// default). Unpinning changes nothing for them; the cloud service frees them on its own
+    /// schedule, so they are not counted in the expected space.
+    AlreadyUnpinned {
+        /// Files.
+        items: u32,
+        /// Allocated bytes.
+        allocated: u64,
+    },
     /// Make online-only: pinned files ("always keep on this device") are included because
     /// the user opted in; they will no longer be kept on this device.
     PinnedIncluded {

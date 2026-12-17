@@ -2014,7 +2014,7 @@ mod online {
     use ods_core::online_only::mock::MockOnlineOnly;
     use ods_core::online_only::{
         DirEntry, OnlineOnlyError, OnlineOnlyOps, PinRecord, PinState, PlaceholderCheck,
-        PlaceholderStatus, UnpinPolicy, UnpinnedItem,
+        PlaceholderStatus, UnpinExpect, UnpinPolicy, UnpinnedItem,
     };
     use ods_core::pipeline::mock::online_ops_from_scan;
     use ods_core::pipeline::{
@@ -2394,8 +2394,11 @@ mod online {
             &self,
             path: &Path,
             policy: UnpinPolicy,
+            expect: &UnpinExpect,
         ) -> Result<UnpinnedItem, OnlineOnlyError> {
-            // A durable intent without a result must exist for this path right now.
+            // A durable intent without a result must exist for this path right now, carrying
+            // the undo record of the re-validated file (undo works even if no result line is
+            // ever written), and the platform must be asked for exactly that file.
             let idx = JournalIndex::load(self.journal_dir);
             let durable = idx.operations.iter().any(|o| {
                 o.kind == ActionKind::Unpin
@@ -2403,8 +2406,19 @@ mod online {
                         i.outcome.is_none()
                             && i.intent.action == ActionKind::Unpin
                             && Path::new(&i.intent.path) == path
+                            && i.intent.unpin.is_some_and(|r| {
+                                r.fs_id.is_some()
+                                    && r.fs_id == expect.fs_id
+                                    && r.volume_serial == expect.volume_serial
+                            })
                     })
             });
+            if expect.final_path.is_none() {
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("no expected final path for {}", path.display()));
+            }
             if !durable {
                 self.errors
                     .lock()
@@ -2419,7 +2433,7 @@ mod online {
                 self.cancel.cancel();
             }
             drop(u);
-            self.inner.unpin_file(path, policy)
+            self.inner.unpin_file(path, policy, expect)
         }
 
         fn repin(&self, path: &Path, record: &PinRecord) -> Result<(), OnlineOnlyError> {

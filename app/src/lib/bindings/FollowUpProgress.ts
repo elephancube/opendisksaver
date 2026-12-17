@@ -44,6 +44,12 @@ awaitingProvider: number,
  */
 notInSync: number, 
 /**
+ * Of the pending ones, files that were already unpinned before this action (Dropbox's
+ * default): it changed nothing for them, and the provider frees them on its own schedule.
+ * They are checked once and not waited for.
+ */
+providerSchedule: number, 
+/**
  * Will not be freed.
  */
 failed: FollowUpCount, 

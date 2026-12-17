@@ -54,7 +54,10 @@ export function freedSoFar(p: FollowUpProgress): number | null {
 export function followUpHeadline(p: FollowUpProgress): MessageKey {
   if (!p.finished) return 'online.followUp.running';
   if (p.stopped) return 'online.followUp.stopped';
-  return p.pending.items > 0 ? 'online.followUp.timeUp' : 'online.followUp.done';
+  if (p.pending.items === 0) return 'online.followUp.done';
+  // Only files left to the provider's own schedule (they are not waited for).
+  if (p.pending.items === p.providerSchedule) return 'online.followUp.doneProvider';
+  return 'online.followUp.timeUp';
 }
 
 /** "Pin again" is offered for real unpin operations with files still unpinned. */

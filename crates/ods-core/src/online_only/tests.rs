@@ -212,7 +212,7 @@ fn in_handle_recheck_refuses_a_state_change_after_the_check() {
     let m = MockOnlineOnly::new();
     m.add(p("a"), not_in_sync(10, 1));
     assert_eq!(
-        m.unpin_file(&p("a"), DEFAULT),
+        m.unpin_file(&p("a"), DEFAULT, &UnpinExpect::NONE),
         Err(OnlineOnlyError::Refused(Refusal::NotInSync))
     );
     assert_eq!(
@@ -467,6 +467,7 @@ fn record(id: u128) -> PinRecord {
         fs_id: Some(crate::model::FsId(id)),
         volume_serial: Some(7),
         method: UnpinMethod::PinState,
+        unexpected_file: false,
     }
 }
 
@@ -661,4 +662,106 @@ fn default_config_matches_spec() {
     let c = PollConfig::default();
     assert_eq!(c.total, S(300));
     assert!(c.first_delay >= S(2) && c.first_delay <= S(5));
+}
+
+// --- review fixes (M4 data safety) -------------------------------------------------------------
+
+#[test]
+fn unpin_expect_refuses_another_file() {
+    let c = local_in_sync(10, 1);
+    let o = &c.observed;
+    assert_eq!(UnpinExpect::NONE.refusal(o), None);
+    assert_eq!(UnpinExpect::of(o).refusal(o), None);
+    let other = local_in_sync(10, 2);
+    assert_eq!(
+        UnpinExpect::of(&other.observed).refusal(o),
+        Some(OnlineOnlyError::IdentityChanged)
+    );
+    let vol = UnpinExpect {
+        volume_serial: o.volume_serial.map(|v| v + 1),
+        ..UnpinExpect::of(o)
+    };
+    assert_eq!(vol.refusal(o), Some(OnlineOnlyError::IdentityChanged));
+    let path = UnpinExpect {
+        final_path: Some(crate::canon::CanonicalPath::new("{v}", "elsewhere")),
+        ..UnpinExpect::NONE
+    };
+    assert_eq!(path.refusal(o), Some(OnlineOnlyError::PathChanged));
+    // Unknown identity on the handle is never taken as a match.
+    let mut blind = o.clone();
+    blind.fs_id = None;
+    blind.final_path = None;
+    let want_id = UnpinExpect {
+        fs_id: o.fs_id,
+        ..UnpinExpect::NONE
+    };
+    assert_eq!(
+        want_id.refusal(&blind),
+        Some(OnlineOnlyError::IdentityUnknown)
+    );
+    let want_path = UnpinExpect {
+        final_path: Some(crate::canon::CanonicalPath::new("{v}", "x")),
+        ..UnpinExpect::NONE
+    };
+    assert_eq!(
+        want_path.refusal(&blind),
+        Some(OnlineOnlyError::PathChanged)
+    );
+}
+
+#[test]
+fn mock_unpin_file_refuses_another_file_before_changing_it() {
+    let m = MockOnlineOnly::new();
+    m.add(p("a"), local_in_sync(10, 1));
+    let other = local_in_sync(10, 2);
+    assert_eq!(
+        m.unpin_file(&p("a"), DEFAULT, &UnpinExpect::of(&other.observed)),
+        Err(OnlineOnlyError::IdentityChanged)
+    );
+    assert_eq!(
+        m.check(&p("a")).unwrap().info().unwrap().pin,
+        PinState::Unspecified
+    );
+}
+
+#[test]
+fn a_file_unpinned_before_is_left_to_the_provider() {
+    let mut rec = record(1);
+    rec.previous = PinState::Unpinned;
+    let mut c = local_in_sync(10, 1);
+    if let PlaceholderStatus::Placeholder(i) = &mut c.placeholder {
+        i.pin = PinState::Unpinned;
+    }
+    let st = classify_dehydration(&Ok(c.clone()), &rec);
+    assert_eq!(
+        st,
+        DehydrationStatus::Pending(PendingReason::ProviderSchedule)
+    );
+    assert!(st.is_final(), "not waited for");
+    // A file this action unpinned is waited for.
+    let st = classify_dehydration(&Ok(c), &record(1));
+    assert_eq!(
+        st,
+        DehydrationStatus::Pending(PendingReason::AwaitingProvider)
+    );
+    assert!(!st.is_final());
+    let s = serde_json::to_string(&DehydrationStatus::Pending(PendingReason::ProviderSchedule))
+        .unwrap();
+    assert_eq!(s, r#"{"status":"pending","reason":"providerSchedule"}"#);
+}
+
+#[test]
+fn pin_record_marks_an_unexpected_file_only_when_set() {
+    let rec = record(1);
+    let s = serde_json::to_string(&rec).unwrap();
+    assert!(!s.contains("unexpectedFile"));
+    let back: PinRecord = serde_json::from_str(&s).unwrap();
+    assert!(!back.unexpected_file);
+    let marked = PinRecord {
+        unexpected_file: true,
+        ..rec
+    };
+    let s = serde_json::to_string(&marked).unwrap();
+    assert!(s.contains(r#""unexpectedFile":true"#));
+    assert_eq!(serde_json::from_str::<PinRecord>(&s).unwrap(), marked);
 }

@@ -28,6 +28,18 @@
 //! record types, and corrupt lines or files (skipped and counted in
 //! [`JournalIndex::warnings`]; nothing panics). Paths appear only in the journal itself, never
 //! in warnings (privacy, §13).
+//!
+//! Compatibility: an operation or item kind written by a newer version reads as
+//! [`ActionKind::Unknown`] (listed, never undoable). Versions before that fallback existed
+//! (before M4) cannot read lines with a kind they do not know (`repin`) or a newer follow-up
+//! state: each such line is skipped as invalid and counted as a warning (an unknown `opStart`
+//! also turns that operation's later lines into orphans); every other line and operation
+//! still loads.
+//!
+//! `followUp` lines are written by the launch that ran the operation, after it, so they are in
+//! the same file as the operation and after its results. They are matched to items by
+//! operation id and item index across all files; for one item the last line read wins (file
+//! names sort by launch time, lines by write order).
 
 mod history;
 mod record;

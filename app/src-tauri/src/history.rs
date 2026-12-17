@@ -565,6 +565,7 @@ pub fn restore(
                     fs_id: None,
                     volume_serial: None,
                     related: Some(c.recycle_id.clone()),
+                    unpin: None,
                 })
                 .collect();
             let batch = match journal.with(|j| j.write_intents(&mut handle, intents)) {
@@ -707,6 +708,11 @@ fn repin_one(ops: &dyn OnlineOnlyOps, c: &RepinCandidate, path: &str) -> (Outcom
 /// (`selection`: item indices; `None`: every repinnable item). `ops` may be `None` only for a
 /// dry run.
 ///
+/// Restoring "always keep on this device" makes the provider download the file again, so if
+/// any selected item would be restored to `pinned`, `confirm_downloads` must be `true` (the
+/// UI sets it after the user confirmed that); otherwise nothing runs
+/// (`history.confirmDownloads`).
+///
 /// Write-ahead per batch: intents (flushed) → repin → results (flushed). The platform refuses
 /// an item whose file id / volume serial differ from the journaled record or whose pin state
 /// is no longer `UNPINNED`.
@@ -716,6 +722,7 @@ pub fn repin(
     op: &OperationId,
     selection: Option<&[u32]>,
     dry_run: bool,
+    confirm_downloads: bool,
 ) -> Result<RepinReport, ErrorPayload> {
     let index = load_index(journal)?;
     let entry = index
@@ -747,6 +754,9 @@ pub fn repin(
         items: Vec::new(),
         journal_error: false,
     };
+    if runnable.iter().any(|c| c.downloads()) && !confirm_downloads {
+        return Err(err("history.confirmDownloads"));
+    }
     if !runnable.is_empty() {
         if !dry_run && ops.is_none() {
             return Err(err("history.unsupported"));
@@ -776,6 +786,7 @@ pub fn repin(
                     fs_id: c.record.fs_id,
                     volume_serial: c.record.volume_serial,
                     related: Some(repin_ref(&c.op, c.index)),
+                    unpin: None,
                 })
                 .collect();
             let batch = match journal.with(|j| j.write_intents(&mut handle, intents)) {
@@ -938,13 +949,14 @@ pub async fn history_restore(
 }
 
 /// Undo of "make online-only": pins items of `op_id` again (`item_ids` `null`: all of them).
-/// Respects the effective dry-run setting. Restoring `pinned` downloads the file again; the
-/// UI asks before.
+/// Respects the effective dry-run setting. Restoring `pinned` downloads the file again: the UI
+/// asks before and passes `confirm_downloads`; without it such a request is refused.
 #[tauri::command]
 pub async fn history_repin(
     app: AppHandle,
     op_id: OperationId,
     item_ids: Option<Vec<u32>>,
+    confirm_downloads: bool,
 ) -> Result<RepinReport, ErrorPayload> {
     blocking(app, move |app| {
         let _permit = app
@@ -967,6 +979,7 @@ pub async fn history_repin(
             &op_id,
             item_ids.as_deref(),
             dry_run,
+            confirm_downloads,
         )
     })
     .await

@@ -117,6 +117,7 @@ function summaryOf(
     logical: all.logical,
     allocated: all.allocated,
     expectedFreed: all.allocated,
+    alreadyUnpinned: tally([]),
     pinnedIncluded: pinned,
     pinnedAvailable: tally(pinnedAvailable),
     roots:
@@ -164,6 +165,7 @@ function progressOf(p: MockPreview, finished: boolean): FollowUpProgress {
     pending: sum(of('pending')),
     awaitingProvider: of('pending').length,
     notInSync: 0,
+    providerSchedule: 0,
     failed: sum(of('failed')),
     freeBefore: 40 * GB,
     freeNow: 40 * GB + freed.allocated,

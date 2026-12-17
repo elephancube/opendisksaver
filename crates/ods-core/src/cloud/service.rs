@@ -73,12 +73,12 @@ impl CloudService {
 }
 
 impl SyncRoot {
-    /// The service of this sync folder.
+    /// The service of this sync folder, from [`SyncRoot::provider`] only (the sync root id
+    /// prefix, or the provider name reported by the Cloud Files API). Never from the display
+    /// name: any provider can choose a display name such as "OneDrive - Contoso", and the
+    /// service decides whether files may be made online-only.
     pub fn service(&self) -> CloudService {
-        match CloudService::from_provider(&self.provider) {
-            CloudService::Other => CloudService::from_provider(&self.display_name),
-            s => s,
-        }
+        CloudService::from_provider(&self.provider)
     }
 
     /// `true` if this folder's files may be proposed for "make online-only".
@@ -160,8 +160,10 @@ mod tests {
         assert!(!S::Dropbox.supports_online_only(false));
         assert!(!S::GoogleDrive.supports_online_only(true));
         assert!(!S::Other.supports_online_only(true));
-        // The display name is a fallback for odd ids.
-        assert_eq!(root("x", "OneDrive - Contoso", true).service(), S::OneDrive);
+        // The display name is never used: a provider may call its folder anything.
+        assert_eq!(root("x", "OneDrive - Contoso", true).service(), S::Other);
+        assert!(!root("Box", "OneDrive", true).supports_online_only());
+        assert!(root("OneDrive", "Anything", true).supports_online_only());
     }
 
     #[test]

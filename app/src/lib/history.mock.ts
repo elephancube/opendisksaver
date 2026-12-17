@@ -260,8 +260,14 @@ const findOp = (id: string) => {
 };
 
 /** Mock undo of "make online-only": every repinnable item is pinned again. */
-function repinMock(op: MockOp, itemIds: number[] | null): RepinReport {
+function repinMock(
+  op: MockOp,
+  itemIds: number[] | null,
+  confirmDownloads: boolean,
+): Promise<RepinReport> {
   const wanted = op.items.filter((it) => (itemIds ? itemIds.includes(it.index) : it.repinnable));
+  if (!confirmDownloads && wanted.some((it) => it.repinnable && it.previousPin === 'pinned'))
+    return Promise.reject({ code: 'history.confirmDownloads', params: {} });
   const items: RepinItemResult[] = wanted.map((it) => {
     const status: RepinItemResult['status'] = it.repinnable
       ? { kind: 'repinned' }
@@ -271,7 +277,7 @@ function repinMock(op: MockOp, itemIds: number[] | null): RepinReport {
     return { index: it.index, path: it.path, size: it.size, downloads, status };
   });
   const id = items.some((r) => r.status.kind === 'repinned') ? `mock-${nextOp++}` : null;
-  return { repinOperation: id, dryRun: false, items, journalError: false };
+  return Promise.resolve({ repinOperation: id, dryRun: false, items, journalError: false });
 }
 
 export const historyMock: HistoryApi = {
@@ -300,7 +306,8 @@ export const historyMock: HistoryApi = {
     Promise.resolve(
       `C:\\Users\\Me\\Downloads\\OpenDiskSaver-history-20261217T093000Z${opId ? '-1' : ''}.csv`,
     ),
-  historyRepin: (opId, itemIds) => findOp(opId).then((op) => repinMock(op, itemIds)),
+  historyRepin: (opId, itemIds, confirmDownloads) =>
+    findOp(opId).then((op) => repinMock(op, itemIds, confirmDownloads)),
   historyRestore: (opId, itemIds) =>
     findOp(opId).then((op): RestoreReport => {
       const wanted = op.items.filter((it) =>

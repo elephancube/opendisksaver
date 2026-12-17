@@ -15,7 +15,7 @@ use std::time::Duration;
 use ods_core::attrs::FileAttrs;
 use ods_core::online_only::{
     DehydrationStatus, DehydrationTracker, OnlineOnlyError, OnlineOnlyOps, PendingReason, PinState,
-    PlaceholderStatus, PollConfig, Refusal, UnpinMethod, UnpinPolicy, unpin,
+    PlaceholderStatus, PollConfig, Refusal, UnpinExpect, UnpinMethod, UnpinPolicy, unpin,
 };
 use ods_core::scan::CancelToken;
 use ods_win::cloudfiles::WinOnlineOnly;
@@ -129,7 +129,7 @@ fn ineligible_items_are_refused_and_left_unchanged() {
         assert_eq!(run(p, false), Err(OnlineOnlyError::Refused(*want)), "{p:?}");
         // ... and directly: the platform's in-handle re-check refuses on its own.
         assert_eq!(
-            ops.unpin_file(p, DEFAULT),
+            ops.unpin_file(p, DEFAULT, &UnpinExpect::NONE),
             Err(OnlineOnlyError::Refused(*want)),
             "{p:?}"
         );
@@ -137,11 +137,11 @@ fn ineligible_items_are_refused_and_left_unchanged() {
     // Excluded and unsynced also with the pinned opt-in.
     let opt_in = UnpinPolicy { allow_pinned: true };
     assert_eq!(
-        ops.unpin_file(&excluded, opt_in),
+        ops.unpin_file(&excluded, opt_in, &UnpinExpect::NONE),
         Err(OnlineOnlyError::Refused(Refusal::Excluded))
     );
     assert_eq!(
-        ops.unpin_file(&dirty, opt_in),
+        ops.unpin_file(&dirty, opt_in, &UnpinExpect::NONE),
         Err(OnlineOnlyError::Refused(Refusal::NotInSync))
     );
     let after: Vec<_> = cases.iter().map(|(p, _)| (attrs(p), pin_of(p))).collect();
@@ -255,7 +255,7 @@ fn attribute_fallback_unpins_and_repins() {
     // Refusals apply to the fallback too.
     let dirty = r.write_local("dirty.bin", 4096, false);
     assert_eq!(
-        ops.unpin_file(&dirty, DEFAULT),
+        ops.unpin_file(&dirty, DEFAULT, &UnpinExpect::NONE),
         Err(OnlineOnlyError::Refused(Refusal::NotInSync))
     );
     assert_eq!(r.own_fetches(), 0);
@@ -319,12 +319,13 @@ fn checks_and_polls_never_hydrate_online_only_files() {
         fs_id: None,
         volume_serial: None,
         method: UnpinMethod::PinState,
+        unexpected_file: false,
     };
     for _ in 0..20 {
         let c = ops.check(&f).unwrap();
         assert!(c.observed.attrs.contains(FileAttrs::RECALL_ON_DATA_ACCESS));
         let _ = ops.poll(&f, &rec);
-        let _ = ops.unpin_file(&f, DEFAULT);
+        let _ = ops.unpin_file(&f, DEFAULT, &UnpinExpect::NONE);
     }
     let _ = ops.list_dir(&r.root).unwrap();
     assert_eq!(on_disk(&f), Some(0));

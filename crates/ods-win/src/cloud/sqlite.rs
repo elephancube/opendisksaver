@@ -2,13 +2,17 @@
 //! (`winsqlite3.dll` in System32, Windows 10 and later), loaded on demand. Used only to read
 //! Google Drive's settings database (M4-05) without adding a dependency.
 //!
-//! Databases are opened with `SQLITE_OPEN_READONLY` and the URI parameter `immutable=1`: SQLite
-//! then takes no locks and writes nothing at all (not even the `-shm` file of a WAL database).
-//! The price is that changes still only in the write-ahead log are not seen, and a database
-//! being written at that moment may read as corrupt; callers treat failures as "unknown".
+//! The original database is never opened: the database file and its write-ahead log (`-wal`,
+//! if present) are copied into a fresh private temporary folder, and the copy is opened with
+//! `SQLITE_OPEN_READONLY` (normal locking, no `immutable`), so changes that are still only in
+//! the write-ahead log (e.g. a mirror folder added a moment ago) are seen. SQLite rebuilds the
+//! WAL index (`-shm`) of the copy from the copied log; the original `-shm` is not copied, as
+//! it may describe a different state of the log than the one copied. The temporary folder is
+//! deleted afterwards. A database being written while it is copied may read as corrupt;
+//! callers treat failures as "unknown".
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
@@ -118,7 +122,7 @@ impl Drop for ModuleGuard {
     }
 }
 
-/// `file:` URI of `path` with `immutable=1` (`%`, `?`, `#` and spaces escaped).
+/// `file:` URI of `path` (`%`, `?`, `#` and spaces escaped).
 fn uri(path: &Path) -> Result<std::ffi::CString, String> {
     let p = path
         .to_str()
@@ -137,17 +141,75 @@ fn uri(path: &Path) -> Result<std::ffi::CString, String> {
             c => out.push(c),
         }
     }
-    out.push_str("?immutable=1");
     std::ffi::CString::new(out).map_err(|_| "database path contains NUL".to_owned())
 }
 
 /// A text cell of a row: `(column name, value)`.
 pub(crate) type TextCell = (String, String);
 
+/// A private temporary folder, deleted (with its contents) on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new_in(parent: &Path) -> Result<Self, String> {
+        let mut rnd = [0u8; 12];
+        crate::rng::fill_random(&mut rnd).map_err(|e| e.to_string())?;
+        let dir = parent.join(format!("ods-settings-{}", crate::rng::hex(&rnd)));
+        // `create_dir` fails if the name exists: never reuse someone else's folder.
+        std::fs::create_dir(&dir).map_err(|e| format!("cannot create a temporary folder: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            tracing::debug!(error = %e, "temporary settings copy not removed");
+        }
+    }
+}
+
+/// `<path><suffix>` (e.g. `x.db-wal`).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Copies the database at `path` and its `-wal` (if any) into `dir`; returns the copy's path.
+/// Only reads the originals.
+fn copy_database(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let copy = dir.join("settings.db");
+    std::fs::copy(path, &copy).map_err(|e| format!("cannot copy the database: {e}"))?;
+    match std::fs::copy(with_suffix(path, "-wal"), with_suffix(&copy, "-wal")) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot copy the write-ahead log: {e}")),
+    }
+    Ok(copy)
+}
+
 /// Reads the text cells of every row of every table (at most `max_rows` rows per table) of
-/// the database at `path`, read-only and without locking (see the module docs).
+/// the database at `path`, from a private copy (see the module docs).
 pub(crate) fn read_text_cells(path: &Path, max_rows: usize) -> Result<Vec<TextCell>, String> {
+    read_text_cells_in(path, max_rows, &std::env::temp_dir())
+}
+
+/// [`read_text_cells`] with the temporary copy below `tmp_parent`.
+fn read_text_cells_in(
+    path: &Path,
+    max_rows: usize,
+    tmp_parent: &Path,
+) -> Result<Vec<TextCell>, String> {
     let api = Api::load()?;
+    let tmp = TempDir::new_in(tmp_parent)?;
+    let copy = copy_database(path, &tmp.0)?;
+    let cells = read_copy(&api, &copy, max_rows);
+    drop(tmp);
+    cells
+}
+
+fn read_copy(api: &Api, path: &Path, max_rows: usize) -> Result<Vec<TextCell>, String> {
     let uri = uri(path)?;
     let mut db: *mut Db = std::ptr::null_mut();
     // SAFETY: `uri` is NUL-terminated; `db` is a valid out pointer; no VFS name.
@@ -159,7 +221,7 @@ pub(crate) fn read_text_cells(path: &Path, max_rows: usize) -> Result<Vec<TextCe
             std::ptr::null(),
         )
     };
-    let conn = Conn { api: &api, db };
+    let conn = Conn { api, db };
     if rc != SQLITE_OK {
         return Err(format!("cannot open the database (SQLite error {rc})"));
     }
@@ -267,10 +329,7 @@ mod tests {
     #[test]
     fn uris() {
         let u = uri(Path::new(r"C:\Users\A B\x#1%?.db")).unwrap();
-        assert_eq!(
-            u.to_str().unwrap(),
-            "file:/C:/Users/A%20B/x%231%25%3f.db?immutable=1"
-        );
+        assert_eq!(u.to_str().unwrap(), "file:/C:/Users/A%20B/x%231%25%3f.db");
     }
 
     #[test]
@@ -289,11 +348,104 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.db");
         std::fs::write(&p, tiny_db("roots", "C:\\Sync\\Mirror")).unwrap();
+        let before = std::fs::read(&p).unwrap();
         let cells = read_text_cells(&p, 10).unwrap();
         assert!(
             cells.contains(&("root_path".to_owned(), "C:\\Sync\\Mirror".to_owned())),
             "{cells:?}"
         );
+        // The original is untouched and nothing was created next to it.
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["t.db"]);
+    }
+
+    /// A row still only in the write-ahead log (the writer has not checkpointed) is seen, the
+    /// original files are not changed, and the temporary copy is removed.
+    #[test]
+    fn sees_rows_still_in_the_write_ahead_log() {
+        let api = Api::load().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.db");
+        let writer = Writer::open(&api, &p);
+        writer.exec("PRAGMA journal_mode=WAL");
+        writer.exec("PRAGMA wal_autocheckpoint=0");
+        writer.exec("CREATE TABLE roots(id INTEGER, root_path TEXT)");
+        writer.exec("INSERT INTO roots VALUES (1, 'D:\\Old')");
+        writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        writer.exec("INSERT INTO roots VALUES (2, 'E:\\Added just now')");
+        let wal = with_suffix(&p, "-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "row not in the WAL"
+        );
+        let snapshot = |f: &Path| std::fs::read(f).unwrap();
+        let (db0, wal0) = (snapshot(&p), snapshot(&wal));
+        let tmp = tempfile::tempdir().unwrap();
+
+        let cells = read_text_cells_in(&p, 10, tmp.path()).unwrap();
+        assert!(
+            cells.contains(&("root_path".to_owned(), "E:\\Added just now".to_owned())),
+            "{cells:?}"
+        );
+        assert!(cells.contains(&("root_path".to_owned(), "D:\\Old".to_owned())));
+        assert_eq!(snapshot(&p), db0);
+        assert_eq!(snapshot(&wal), wal0);
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "temporary copy left behind"
+        );
+        // Also when reading fails.
+        assert!(read_text_cells_in(&dir.path().join("none.db"), 10, tmp.path()).is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        drop(writer);
+    }
+
+    /// A read-write connection for building test databases.
+    struct Writer<'a>(Conn<'a>);
+
+    impl<'a> Writer<'a> {
+        fn open(api: &'a Api, path: &Path) -> Self {
+            const SQLITE_OPEN_READWRITE: c_int = 0x2;
+            const SQLITE_OPEN_CREATE: c_int = 0x4;
+            let uri = uri(path).unwrap();
+            let mut db: *mut Db = std::ptr::null_mut();
+            // SAFETY: NUL-terminated URI, valid out pointer, no VFS name.
+            let rc = unsafe {
+                (api.open)(
+                    uri.as_ptr(),
+                    &mut db,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(rc, SQLITE_OK);
+            Self(Conn { api, db })
+        }
+
+        fn exec(&self, sql: &str) {
+            let a = self.0.api;
+            let sql = std::ffi::CString::new(sql).unwrap();
+            let mut stmt: *mut Stmt = std::ptr::null_mut();
+            // SAFETY: open connection; NUL-terminated SQL; valid out pointer.
+            let rc = unsafe {
+                (a.prepare)(self.0.db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+            };
+            assert_eq!(rc, SQLITE_OK, "{sql:?}");
+            let _fin = Finalizer { api: a, stmt };
+            loop {
+                // SAFETY: valid statement.
+                match unsafe { (a.step)(stmt) } {
+                    SQLITE_ROW => {}
+                    SQLITE_DONE => break,
+                    rc => panic!("{sql:?}: SQLite error {rc}"),
+                }
+            }
+        }
     }
 
     /// Builds a two-page SQLite database with `CREATE TABLE <table>(id INTEGER, root_path

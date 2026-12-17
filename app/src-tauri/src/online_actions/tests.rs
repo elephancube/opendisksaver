@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ods_core::journal::OperationId;
 use ods_core::online_only::mock::{MockOnlineOnly, checks};
-use ods_core::online_only::{DehydrationStatus, PinState, PollConfig, UnpinPolicy};
+use ods_core::online_only::{DehydrationStatus, PinState, PollConfig, UnpinExpect, UnpinPolicy};
 use ods_core::pipeline::{FollowUp, FollowUpItem, FreeSpace};
 
 use super::*;
@@ -28,7 +28,7 @@ fn setup(cfg: PollConfig, origin: Instant) -> (MockOnlineOnly, Mutex<FollowUp>) 
         let path = format!(r"C:\Sync\{name}");
         ops.add(path.as_str(), checks::local_in_sync(100, 10 + k as u128));
         let u = ops
-            .unpin_file(Path::new(&path), UnpinPolicy::default())
+            .unpin_file(Path::new(&path), UnpinPolicy::default(), &UnpinExpect::NONE)
             .unwrap();
         items.push(FollowUpItem {
             index: k as u32,
@@ -235,4 +235,43 @@ fn previews_execute_at_most_once() {
     );
     s.finish(a, None);
     s.start(b, CancelToken::new()).unwrap();
+}
+
+/// App exit cancels the running execution and waits for its thread (so the batch's results
+/// are journaled), but only for a bounded time.
+#[test]
+fn shutdown_cancels_and_joins_the_execution_thread() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let svc = OnlineActionService::default();
+    let cancel = CancelToken::new();
+    svc.lock().running = Some((7, cancel.clone()));
+    let journaled = Arc::new(AtomicBool::new(false));
+    let (c, j) = (cancel.clone(), journaled.clone());
+    svc.set_worker(std::thread::spawn(move || {
+        while !c.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Finishing the current file and writing the results.
+        std::thread::sleep(Duration::from_millis(150));
+        j.store(true, Ordering::SeqCst);
+    }));
+    svc.shutdown_with(Duration::from_secs(10), Duration::from_millis(10));
+    assert!(cancel.is_cancelled());
+    assert!(
+        journaled.load(Ordering::SeqCst),
+        "shutdown returned before the worker"
+    );
+    assert!(
+        svc.start(8, CancelToken::new()).is_err(),
+        "no new execution after exit"
+    );
+
+    // Bounded: a worker that does not end does not hold up the exit.
+    let svc = OnlineActionService::default();
+    svc.set_worker(std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(3))
+    }));
+    let t0 = Instant::now();
+    svc.shutdown_with(Duration::from_millis(100), Duration::from_millis(10));
+    assert!(t0.elapsed() < Duration::from_secs(2));
 }

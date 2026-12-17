@@ -17,6 +17,13 @@
 //!   `CfGetSyncRootInfoByPath` knows the folder, otherwise legacy sync = unregistered (§9.4).
 //! - **Google Drive** (DriveFS) mirroring folders ([`drivefs`]), always unregistered.
 //!
+//! A configured folder that does not exist (a stale `OneDrive*` variable, a leftover
+//! `info.json` path, a registration whose folder was deleted, a drive that is not present)
+//! holds nothing to protect: it is skipped and logged at debug level, without a
+//! [`DiscoveryWarning`]. Warnings (which block real actions) are kept for failures that may
+//! hide an existing sync folder: access denied, unreadable or unparsable settings, other
+//! errors.
+//!
 //! A folder found only through the environment, `info.json` or DriveFS is **unregistered**
 //! (§9.5) unless the same canonical path is also a registered sync root ([`SyncRoots::new`]
 //! merges them). Every path is canonicalized with [`canonicalize_target`] (final path), so a
@@ -85,7 +92,15 @@ pub(crate) fn warn(d: &mut SyncRootDiscovery, source: SyncRootSource, message: S
     d.warnings.push(DiscoveryWarning { source, message });
 }
 
-/// Adds the folder at `path` (and its junction path, if different) as a sync root.
+/// `true` if `e` says that a path (or its drive) does not exist: `ERROR_FILE_NOT_FOUND`,
+/// `ERROR_PATH_NOT_FOUND`, `ERROR_INVALID_DRIVE`.
+pub(crate) fn is_not_found(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(2 | 3 | 15))
+}
+
+/// Adds the folder at `path` (and its junction path, if different) as a sync root. A folder
+/// that does not exist is skipped without a warning (nothing to protect, see the
+/// [module docs](self)).
 pub(crate) fn add_root(
     d: &mut SyncRootDiscovery,
     path: &Path,
@@ -94,6 +109,17 @@ pub(crate) fn add_root(
     registered: bool,
     source: SyncRootSource,
 ) {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if is_not_found(&e) => {
+            tracing::debug!(
+                "sync folder discovery ({source:?}): configured folder does not exist; skipped"
+            );
+            return;
+        }
+        // Exists, or cannot be checked (e.g. access denied): resolved below, which warns on
+        // failure.
+        _ => {}
+    }
     let target = match canonicalize_target(path) {
         Ok(p) => p,
         Err(e) => {
@@ -512,6 +538,51 @@ mod tests {
         assert!(dropbox_paths("[1]").is_err());
         assert!(dropbox_paths("not json").is_err());
         assert!(dropbox_paths("{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_configured_folder_is_skipped_without_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = SyncRootDiscovery::default();
+        for p in [
+            dir.path().join("deleted OneDrive"),
+            dir.path().join("gone").join("Dropbox"),
+        ] {
+            add_root(
+                &mut d,
+                &p,
+                "OneDrive",
+                "N",
+                false,
+                SyncRootSource::OneDriveEnvironment,
+            );
+        }
+        // A drive letter that is not present (best effort: skip if every letter exists).
+        if let Some(letter) = ('D'..='Z')
+            .rev()
+            .find(|l| !Path::new(&format!("{l}:\\")).exists())
+        {
+            let p = PathBuf::from(format!("{letter}:\\Users\\Me\\Dropbox"));
+            add_root(
+                &mut d,
+                &p,
+                "Dropbox",
+                "N",
+                false,
+                SyncRootSource::DropboxInfo,
+            );
+        }
+        assert!(d.roots.is_empty());
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    }
+
+    #[test]
+    fn not_found_errors() {
+        let e = std::io::Error::from_raw_os_error(3);
+        assert!(is_not_found(&e));
+        assert!(is_not_found(&std::io::Error::from_raw_os_error(15)));
+        assert!(!is_not_found(&std::io::Error::from_raw_os_error(5)));
+        assert!(!is_not_found(&std::io::Error::from_raw_os_error(32)));
     }
 
     #[test]

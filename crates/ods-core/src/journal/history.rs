@@ -219,13 +219,23 @@ impl JournalIndex {
             .collect()
     }
 
+    /// Unpin items of `op` that may be pinned again, with the record to restore: the result's
+    /// record, or — for an item of a real (not dry) run whose result line is missing (the app
+    /// ended or the journal failed mid-batch) — the record written with its intent. Whether
+    /// such an item was really unpinned is unknown; the platform refuses it unless the file
+    /// is the same one and its pin state is `UNPINNED`.
     fn repinnable_in<'a>(
         op: &'a OperationEntry,
         done: &'a HashSet<&str>,
     ) -> impl Iterator<Item = (&'a ItemEntry, &'a PinRecord)> + 'a {
         op.items.iter().filter_map(move |i| {
-            let record = i.outcome.as_ref()?.pin_record()?;
-            (i.intent.action == ActionKind::Unpin
+            let record = match &i.outcome {
+                Some(o) => o.pin_record()?,
+                None if !op.dry_run => i.intent.unpin.as_ref()?,
+                None => return None,
+            };
+            (op.kind == ActionKind::Unpin
+                && i.intent.action == ActionKind::Unpin
                 && !done.contains(repin_ref(&op.id, i.index).as_str()))
             .then_some((i, record))
         })
@@ -397,7 +407,11 @@ impl JournalIndex {
                                 if *deleted_not_recycled {
                                     "deletedNotRecycled".to_owned()
                                 } else if let Some(r) = unpin {
-                                    format!("previousPin={}", enum_name(&r.previous))
+                                    let mut d = format!("previousPin={}", enum_name(&r.previous));
+                                    if r.unexpected_file {
+                                        d.push_str(";unexpectedFile");
+                                    }
+                                    d
                                 } else {
                                     String::new()
                                 },

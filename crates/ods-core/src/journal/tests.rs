@@ -14,6 +14,7 @@ fn item(path: &str, size: u64) -> IntentItem {
         fs_id: Some(FsId(u128::from(size) + 1000)),
         volume_serial: Some(0x1234),
         related: None,
+        unpin: None,
     }
 }
 

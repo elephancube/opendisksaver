@@ -43,12 +43,13 @@
   const repinnable = $derived(canRepin(op));
   const repinDone = $derived(repinReport ? repinTally(repinReport) : null);
 
-  async function repin(itemIds: number[] | null) {
+  /** Runs "pin again" after the confirmation, which covered downloads if `downloads`. */
+  async function repin(itemIds: number[] | null, downloads: boolean) {
     confirmRepin = null;
     busy = true;
     error = null;
     try {
-      repinReport = await api.historyRepin(op.id, itemIds);
+      repinReport = await api.historyRepin(op.id, itemIds, downloads);
       if (expanded) await loadItems(true);
       onchanged();
     } catch (e) {
@@ -185,7 +186,7 @@
           type="button"
           class="primary"
           disabled={busy}
-          onclick={() => void repin(confirmRepin?.ids ?? null)}
+          onclick={() => void repin(confirmRepin?.ids ?? null, confirmRepin?.downloads ?? false)}
         >
           {t('history.repin.go')}
         </button>

@@ -557,6 +557,7 @@ pub fn execute(
                         fs_id: it.expected.fs_id,
                         volume_serial: Some(serial),
                         related: None,
+                        unpin: None,
                     }
                 })
                 .collect()

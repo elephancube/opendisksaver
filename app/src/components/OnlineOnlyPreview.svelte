@@ -477,6 +477,13 @@
                   {t('online.followUp.notInSync', { count: fmt.number(follow.notInSync) })}
                 </p>
               {/if}
+              {#if follow.providerSchedule > 0}
+                <p class="muted">
+                  {t('online.followUp.providerSchedule', {
+                    count: fmt.number(follow.providerSchedule),
+                  })}
+                </p>
+              {/if}
               {#if freed !== null}
                 <p>
                   {t('online.followUp.space', {

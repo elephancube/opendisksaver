@@ -43,7 +43,10 @@
     const o = r.outcome;
     switch (o.status) {
       case 'succeeded':
-        if (r.action === 'unpin') return t('online.result.unpinnedItem');
+        if (r.action === 'unpin')
+          return o.unpin?.unexpectedFile
+            ? t('online.result.unpinnedUnexpectedItem')
+            : t('online.result.unpinnedItem');
         return o.deletedNotRecycled
           ? t('actions.result.deletedNotRecycledItem')
           : t('actions.result.succeededItem');

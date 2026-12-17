@@ -30,10 +30,15 @@ logical: number,
  */
 allocated: number, 
 /**
- * Bytes expected to be freed once the provider has dehydrated them (the allocated size
- * of local, in-sync files).
+ * Bytes expected to be freed once the provider has dehydrated them: the allocated size
+ * of the local, in-sync files this action unpins (not of [`Self::already_unpinned`]).
  */
 expectedFreed: number, 
+/**
+ * Of the files, those already unpinned before (Dropbox's default): this action does not
+ * change them, and the provider frees them on its own schedule (maybe much later).
+ */
+alreadyUnpinned: FileTally, 
 /**
  * Of the files, the pinned ones (included only with the opt-in).
  */

@@ -5,24 +5,32 @@
 //!   `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, through its `\\?\` form. No
 //!   data is read, so nothing is ever hydrated (M2-07: this access is enough for
 //!   `CfSetPinState`). Paths with a component Win32 would alter are refused.
-//! - Placeholders are exposed to the calling thread and the process
-//!   (`PHCM_EXPOSE_PLACEHOLDERS`); otherwise the reparse attribute and tag of in-sync
-//!   placeholders are hidden (M2-07 item 2).
+//! - Placeholders are exposed to the process and, for the duration of each call, to the
+//!   calling thread (`PHCM_EXPOSE_PLACEHOLDERS`; the thread's previous mode is restored
+//!   afterwards, [`ExposeGuard`], since callers may run on shared pool threads); otherwise the
+//!   reparse attribute and tag of in-sync placeholders are hidden (M2-07 item 2).
 //! - `check`: [`observe_handle`] (attributes, tag, size, mtime, file id, volume serial, final
 //!   path) + `CfGetPlaceholderInfo(STANDARD)` on the same handle + the parent folder's
 //!   attributes.
-//! - `unpin_file`: one handle; the state is read on it, the eligibility rules
-//!   ([`PlaceholderCheck::unpin_refusal`]) are applied, and `CfSetPinState(UNPINNED)` is called
+//! - `unpin_file`: one handle; the state is read on it, the identity the caller re-validated
+//!   ([`UnpinExpect`]: file id, volume serial, final path) and the eligibility rules
+//!   ([`PlaceholderCheck::unpin_refusal`]) are checked, and `CfSetPinState(UNPINNED)` is called
 //!   on that same handle. `CfSetPinState` also succeeds on non-placeholders and unsynced files
 //!   (M2-07), so this in-handle check is what keeps them safe.
-//! - **Attribute fallback**: only when `CfSetPinState` fails with "not supported"
-//!   ([`is_unsupported`]: `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`,
-//!   `ERROR_CALL_NOT_IMPLEMENTED`, `ERROR_PROC_NOT_FOUND`, `ERROR_CLOUD_FILE_NOT_SUPPORTED`),
-//!   the file attributes are set to `+UNPINNED −PINNED` (what Explorer's "Free up space" does).
-//!   That needs `FILE_WRITE_ATTRIBUTES`, so a second handle is opened; it must show the same
-//!   file id and volume serial as the first (still open) handle and pass the same checks
-//!   before `SetFileInformationByHandle(FileBasicInfo)` is called. Errors such as access denied
-//!   or "in use" never fall back.
+//! - **Attribute fallback**: only when the pin-state API itself is absent ([`is_unsupported`]:
+//!   `ERROR_CALL_NOT_IMPLEMENTED`, `ERROR_PROC_NOT_FOUND`), the file attributes are set to
+//!   `+UNPINNED −PINNED` (what Explorer's "Free up space" does). A refusal by the provider or
+//!   the file system (`ERROR_CLOUD_FILE_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`,
+//!   `ERROR_NOT_SUPPORTED`, access denied, in use, …) is an item failure and never falls back:
+//!   the provider said no, and the attributes would only bypass it. The fallback needs
+//!   `FILE_WRITE_ATTRIBUTES`, so a second handle is opened; it must show the same file id and
+//!   volume serial as the first (still open) handle and pass the same checks. The attributes
+//!   are then read once more on that handle right before
+//!   `SetFileInformationByHandle(FileBasicInfo)`, refused if the pin bits changed since the
+//!   checks, and only the pin bits are changed relative to that fresh value. Residual window:
+//!   `FileBasicInfo` writes the whole attribute set, so another program changing a different
+//!   attribute (read-only, hidden, …) in the microseconds between that read and the write
+//!   would have its change undone; no file data is affected.
 //! - `repin` (undo): same handle discipline; restores the recorded previous state only while the
 //!   file is the same one and still `UNPINNED`.
 //! - Folders are never unpinned with `CF_SET_PIN_FLAG_RECURSE` (it overwrites pinned and
@@ -38,7 +46,7 @@ use std::sync::OnceLock;
 use ods_core::attrs::{FileAttrs, ReparseTag};
 use ods_core::online_only::{
     DirEntry, OnlineOnlyError, OnlineOnlyOps, OsOp, PinRecord, PinState, PlaceholderCheck,
-    PlaceholderInfo, PlaceholderStatus, UnpinMethod, UnpinPolicy, UnpinnedItem,
+    PlaceholderInfo, PlaceholderStatus, UnpinExpect, UnpinMethod, UnpinPolicy, UnpinnedItem,
     path_has_unsupported_name, repin_refusal,
 };
 use windows::Win32::Foundation::HANDLE;
@@ -85,11 +93,12 @@ fn code_of(e: &windows::core::Error) -> u32 {
 }
 
 /// `true` for the error codes after which the attribute fallback is used: the pin-state API
-/// itself is not available, as opposed to a problem with this file.
+/// itself is not available (`ERROR_CALL_NOT_IMPLEMENTED`, `ERROR_PROC_NOT_FOUND`), as opposed
+/// to a refusal by the provider or the file system for this file
+/// (`ERROR_CLOUD_FILE_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, …),
+/// which is an item failure.
 pub fn is_unsupported(code: u32) -> bool {
-    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED,
-    // ERROR_PROC_NOT_FOUND, ERROR_CLOUD_FILE_NOT_SUPPORTED
-    matches!(code, 1 | 50 | 120 | 127 | 379)
+    matches!(code, 120 | 127)
 }
 
 /// `ERROR_NOT_A_CLOUD_FILE`.
@@ -129,16 +138,62 @@ fn thread_mode_fn() -> Option<SetModeFn> {
     })
 }
 
-/// Sets `PHCM_EXPOSE_PLACEHOLDERS` for the process (once) and the calling thread (a thread
-/// mode set elsewhere would override the process mode). Returns `false` if the thread mode
-/// could not be set.
-pub fn expose_placeholders_on_this_thread() -> bool {
-    crate::walk::expose_placeholders();
-    match thread_mode_fn() {
-        // SAFETY: the ntdll export with the signature above.
-        Some(f) => (unsafe { f(PHCM_EXPOSE_PLACEHOLDERS) }) >= 0,
-        None => false,
+/// Restores the calling thread's previous placeholder compatibility mode on drop.
+#[must_use = "the mode is restored when the guard is dropped"]
+pub struct ExposeGuard {
+    previous: Option<i8>,
+    // Thread-affine: must be dropped on the thread that created it.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ExposeGuard {
+    /// The thread mode was set (and will be restored).
+    pub fn is_set(&self) -> bool {
+        self.previous.is_some()
     }
+}
+
+impl Drop for ExposeGuard {
+    fn drop(&mut self) {
+        if let (Some(prev), Some(f)) = (self.previous, thread_mode_fn())
+            && prev != PHCM_EXPOSE_PLACEHOLDERS
+        {
+            // SAFETY: the ntdll export with the signature above; `prev` is a mode it returned.
+            unsafe { f(prev) };
+        }
+    }
+}
+
+/// Sets `PHCM_EXPOSE_PLACEHOLDERS` for the process (once) and the calling thread (a thread
+/// mode set elsewhere would override the process mode) until the returned guard is dropped,
+/// which restores the thread's previous mode: callers may run on shared threads (e.g. an async
+/// runtime's blocking pool) whose other users expect their own mode.
+pub fn expose_placeholders_on_this_thread() -> ExposeGuard {
+    crate::walk::expose_placeholders();
+    let previous = thread_mode_fn().and_then(|f| {
+        // SAFETY: the ntdll export with the signature above. It returns the previous mode, or
+        // a negative error value.
+        let prev = unsafe { f(PHCM_EXPOSE_PLACEHOLDERS) };
+        (prev >= 0).then_some(prev)
+    });
+    ExposeGuard {
+        previous,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// The calling thread's placeholder compatibility mode (test helper; sets it back at once).
+#[cfg(test)]
+fn current_thread_mode() -> Option<i8> {
+    let f = thread_mode_fn()?;
+    // SAFETY: as above; the mode read is set back immediately.
+    let prev = unsafe { f(PHCM_EXPOSE_PLACEHOLDERS) };
+    if prev < 0 {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { f(prev) };
+    Some(prev)
 }
 
 fn wide_nul(path: &Path) -> Vec<u16> {
@@ -236,6 +291,19 @@ fn check_handle(h: &OwnedHandle, path: &Path) -> Result<PlaceholderCheck, Online
     })
 }
 
+/// The pin state the attribute bits express (for error reports).
+fn pin_of_attrs(a: FileAttrs) -> PinState {
+    match (
+        a.contains(FileAttrs::PINNED),
+        a.contains(FileAttrs::UNPINNED),
+    ) {
+        (true, true) => PinState::Excluded,
+        (true, false) => PinState::Pinned,
+        (false, true) => PinState::Unpinned,
+        (false, false) => PinState::Unspecified,
+    }
+}
+
 fn set_pin_state(h: &OwnedHandle, state: PinState) -> Result<(), u32> {
     // SAFETY: valid handle; synchronous call (no OVERLAPPED).
     unsafe {
@@ -276,8 +344,19 @@ fn set_pin_attributes(
     if let Some(e) = validate(&second) {
         return Err(e);
     }
-    let cur = second.observed.attrs.0;
-    let mut new = (cur & SETTABLE & !(FileAttrs::PINNED.0 | FileAttrs::UNPINNED.0)) | bits;
+    // Re-read right before writing: `FileBasicInfo` replaces the whole attribute set, so the
+    // other bits are taken from this fresh value, and a pin change since the checks refuses.
+    let pin_bits = FileAttrs::PINNED.0 | FileAttrs::UNPINNED.0;
+    let cur = attrs_of(&h2)
+        .ok_or(OnlineOnlyError::Os {
+            op: OsOp::SetAttributes,
+            code: 0,
+        })?
+        .0;
+    if cur & pin_bits != second.observed.attrs.0 & pin_bits {
+        return Err(OnlineOnlyError::PinChanged(pin_of_attrs(FileAttrs(cur))));
+    }
+    let mut new = (cur & SETTABLE & !pin_bits) | bits;
     if new == 0 {
         new = ATTR_NORMAL;
     }
@@ -309,7 +388,7 @@ impl OnlineOnlyOps for WinOnlineOnly {
         if path_has_unsupported_name(path) {
             return Err(OnlineOnlyError::NameNotSupported);
         }
-        expose_placeholders_on_this_thread();
+        let _expose = expose_placeholders_on_this_thread();
         let h = open(path, FILE_READ_ATTRIBUTES)?;
         check_handle(&h, path)
     }
@@ -318,14 +397,19 @@ impl OnlineOnlyOps for WinOnlineOnly {
         &self,
         path: &Path,
         policy: UnpinPolicy,
+        expect: &UnpinExpect,
     ) -> Result<UnpinnedItem, OnlineOnlyError> {
         if path_has_unsupported_name(path) {
             return Err(OnlineOnlyError::NameNotSupported);
         }
-        expose_placeholders_on_this_thread();
+        let _expose = expose_placeholders_on_this_thread();
         let h = open(path, FILE_READ_ATTRIBUTES)?;
         let c = check_handle(&h, path)?;
         let refusal = |c: &PlaceholderCheck| {
+            // The re-validated file, on the handle that is acted on.
+            if let Some(e) = expect.refusal(&c.observed) {
+                return Some(e);
+            }
             if c.observed.attrs.is_dir() {
                 return Some(OnlineOnlyError::TypeChanged);
             }
@@ -365,6 +449,7 @@ impl OnlineOnlyOps for WinOnlineOnly {
                 fs_id: c.observed.fs_id,
                 volume_serial: c.observed.volume_serial,
                 method,
+                unexpected_file: false,
             },
         })
     }
@@ -373,7 +458,7 @@ impl OnlineOnlyOps for WinOnlineOnly {
         if path_has_unsupported_name(path) {
             return Err(OnlineOnlyError::NameNotSupported);
         }
-        expose_placeholders_on_this_thread();
+        let _expose = expose_placeholders_on_this_thread();
         let h = open(path, FILE_READ_ATTRIBUTES)?;
         let c = check_handle(&h, path)?;
         let validate = |c: &PlaceholderCheck| repin_refusal(c, record);
@@ -399,7 +484,7 @@ impl OnlineOnlyOps for WinOnlineOnly {
         if path_has_unsupported_name(path) {
             return Err(OnlineOnlyError::NameNotSupported);
         }
-        expose_placeholders_on_this_thread();
+        let _expose = expose_placeholders_on_this_thread();
         let os = |code| OnlineOnlyError::Os {
             op: OsOp::ListDir,
             code,
@@ -475,14 +560,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_only_for_unsupported_errors() {
-        for code in [1, 50, 120, 127, 379] {
+    fn fallback_only_when_the_api_is_absent() {
+        // ERROR_CALL_NOT_IMPLEMENTED, ERROR_PROC_NOT_FOUND.
+        for code in [120, 127] {
             assert!(is_unsupported(code), "{code}");
         }
-        // Access denied, sharing violation, not a cloud file, provider not running, in use.
-        for code in [5, 32, 376, 362, 391, 0] {
+        // Provider / file-system refusals: ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
+        // ERROR_CLOUD_FILE_NOT_SUPPORTED; access denied, sharing violation, not a cloud file,
+        // provider not running, in use.
+        for code in [1, 50, 379, 5, 32, 376, 362, 391, 0] {
             assert!(!is_unsupported(code), "{code}");
         }
+    }
+
+    #[test]
+    fn thread_mode_is_restored_after_each_call() {
+        let Some(before) = current_thread_mode() else {
+            return; // ntdll export not available
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.bin");
+        std::fs::write(&f, b"x").unwrap();
+        {
+            let g = expose_placeholders_on_this_thread();
+            assert!(g.is_set());
+            assert_eq!(current_thread_mode(), Some(PHCM_EXPOSE_PLACEHOLDERS));
+        }
+        assert_eq!(current_thread_mode(), Some(before));
+        let _ = WinOnlineOnly::new().check(&f).unwrap();
+        assert_eq!(current_thread_mode(), Some(before));
+    }
+
+    #[test]
+    fn pin_bits_of_attributes() {
+        assert_eq!(pin_of_attrs(FileAttrs::PINNED), PinState::Pinned);
+        assert_eq!(pin_of_attrs(FileAttrs::UNPINNED), PinState::Unpinned);
+        assert_eq!(
+            pin_of_attrs(FileAttrs::PINNED | FileAttrs::UNPINNED),
+            PinState::Excluded
+        );
+        assert_eq!(pin_of_attrs(FileAttrs::NONE), PinState::Unspecified);
     }
 
     #[test]
@@ -496,7 +613,7 @@ mod tests {
         assert!(c.observed.fs_id.is_some());
         assert!(c.parent_attrs.is_some());
         assert_eq!(
-            ops.unpin_file(&f, UnpinPolicy { allow_pinned: true }),
+            ops.unpin_file(&f, UnpinPolicy { allow_pinned: true }, &UnpinExpect::NONE),
             Err(OnlineOnlyError::Refused(
                 ods_core::online_only::Refusal::NotPlaceholder
             ))
@@ -506,6 +623,52 @@ mod tests {
         assert_eq!(
             a.file_attributes() & (FileAttrs::UNPINNED.0 | FileAttrs::PINNED.0),
             0
+        );
+    }
+
+    #[test]
+    fn unpin_file_refuses_another_file_on_its_handle_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("plain.bin");
+        let g = dir.path().join("other.bin");
+        std::fs::write(&f, b"data").unwrap();
+        std::fs::write(&g, b"data").unwrap();
+        let ops = WinOnlineOnly::new();
+        let cf = ops.check(&f).unwrap();
+        let cg = ops.check(&g).unwrap();
+        let policy = UnpinPolicy { allow_pinned: true };
+        // The identity is checked before the eligibility rules (which would say
+        // `NotPlaceholder` here) and before anything is changed.
+        let wrong_id = UnpinExpect {
+            fs_id: cg.observed.fs_id,
+            ..UnpinExpect::of(&cf.observed)
+        };
+        assert_eq!(
+            ops.unpin_file(&f, policy, &wrong_id),
+            Err(OnlineOnlyError::IdentityChanged)
+        );
+        let wrong_path = UnpinExpect {
+            final_path: cg.observed.final_path.clone(),
+            ..UnpinExpect::of(&cf.observed)
+        };
+        assert_eq!(
+            ops.unpin_file(&f, policy, &wrong_path),
+            Err(OnlineOnlyError::PathChanged)
+        );
+        let wrong_volume = UnpinExpect {
+            volume_serial: cf.observed.volume_serial.map(|v| v ^ 1),
+            ..UnpinExpect::of(&cf.observed)
+        };
+        assert_eq!(
+            ops.unpin_file(&f, policy, &wrong_volume),
+            Err(OnlineOnlyError::IdentityChanged)
+        );
+        // The right identity reaches the eligibility rules.
+        assert_eq!(
+            ops.unpin_file(&f, policy, &UnpinExpect::of(&cf.observed)),
+            Err(OnlineOnlyError::Refused(
+                ods_core::online_only::Refusal::NotPlaceholder
+            ))
         );
     }
 

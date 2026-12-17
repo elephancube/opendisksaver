@@ -17,6 +17,10 @@
 //!   It ends early on `unpin_follow_up_cancel` or app exit ([`OnlineActionService::shutdown`]);
 //!   the last seen states are then recorded in the journal (`followUp` lines), so history
 //!   shows them.
+//! - **App exit** cancels a running execution and waits (bounded, [`EXEC_EXIT_WAIT`]) for its
+//!   thread to finish the current file and write that batch's results, so an unpinned file is
+//!   journaled with its undo record. If the wait runs out (or the result write fails), the
+//!   batch's intents still carry each file's undo record, which history falls back to.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -53,6 +57,9 @@ const MAX_REPORTS: usize = 4;
 const SLICE: Duration = Duration::from_millis(200);
 /// How long app exit waits for follow-up threads to record their states.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
+/// How long app exit waits for a cancelled execution to finish its current file and journal
+/// the batch's results.
+const EXEC_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 fn err(code: &str) -> ErrorPayload {
     ErrorPayload::new(code, serde_json::json!({}))
@@ -119,6 +126,8 @@ struct State {
     next_id: u32,
     previews: VecDeque<StoredPreview>,
     running: Option<(u32, CancelToken)>,
+    /// The execution thread (joined on app exit).
+    worker: Option<std::thread::JoinHandle<()>>,
     done: VecDeque<Tracked>,
     threads: Vec<std::thread::JoinHandle<()>>,
     shut_down: bool,
@@ -184,6 +193,10 @@ impl OnlineActionService {
             s.running = None;
         }
         if let Some(t) = done {
+            if s.shut_down {
+                // The app is exiting: do not start following.
+                t.cancel.cancel();
+            }
             s.done.push_back(t);
             while s.done.len() > MAX_REPORTS {
                 if let Some(old) = s.done.pop_front() {
@@ -214,29 +227,66 @@ impl OnlineActionService {
         s.threads.push(h);
     }
 
-    /// App exit: stops every follow-up and the running execution, then waits briefly for
-    /// the follow-up threads to record their states in the journal.
+    /// Keeps the execution thread's handle for [`Self::shutdown`].
+    fn set_worker(&self, h: std::thread::JoinHandle<()>) {
+        let mut s = self.lock();
+        if let Some(old) = s.worker.take()
+            && !old.is_finished()
+        {
+            // Cannot happen (one execution at a time); keep waiting for the older one.
+            s.threads.push(old);
+        }
+        s.worker = Some(h);
+    }
+
+    /// App exit: cancels the running execution and waits (at most [`EXEC_EXIT_WAIT`]) for its
+    /// thread, so the current batch's results are journaled; then stops every follow-up
+    /// (including one the execution just started) and waits briefly ([`EXIT_WAIT`]) for the
+    /// follow-up threads to record their states in the journal.
     pub fn shutdown(&self) {
-        let threads = {
+        self.shutdown_with(EXEC_EXIT_WAIT, EXIT_WAIT);
+    }
+
+    fn shutdown_with(&self, exec_wait: Duration, follow_wait: Duration) {
+        let worker = {
             let mut s = self.lock();
             s.shut_down = true;
             if let Some((_, t)) = &s.running {
                 t.cancel();
             }
+            s.worker.take()
+        };
+        if let Some(w) = worker
+            && !join_until(w, Instant::now() + exec_wait)
+        {
+            tracing::warn!(
+                "the cancelled execution did not end in time; its intents hold the undo records"
+            );
+        }
+        let threads = {
+            let mut s = self.lock();
             for t in &s.done {
                 t.cancel.cancel();
             }
             std::mem::take(&mut s.threads)
         };
-        let deadline = Instant::now() + EXIT_WAIT;
+        let deadline = Instant::now() + follow_wait;
         for t in threads {
-            while !t.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if t.is_finished() {
-                let _ = t.join();
-            }
+            join_until(t, deadline);
         }
+    }
+}
+
+/// Joins `t` if it ends before `deadline`; returns whether it did.
+fn join_until(t: std::thread::JoinHandle<()>, deadline: Instant) -> bool {
+    while !t.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if t.is_finished() {
+        let _ = t.join();
+        true
+    } else {
+        false
     }
 }
 
@@ -445,9 +495,12 @@ pub async fn unpin_execute(
                     }
                 }
             });
-        if spawned.is_err() {
-            service.finish(preview_id, None);
-            return Err(err("actions.failed"));
+        match spawned {
+            Ok(h) => service.set_worker(h),
+            Err(_) => {
+                service.finish(preview_id, None);
+                return Err(err("actions.failed"));
+            }
         }
         Ok(())
     })
