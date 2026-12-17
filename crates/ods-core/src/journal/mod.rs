@@ -43,7 +43,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-pub use history::{HistoryItem, OperationSummary, OutcomeTally, RestoreCandidate};
+pub use history::{
+    HistoryItem, OperationSummary, OutcomeTally, RestoreCandidate, SKIP_NOT_IN_RECYCLE_BIN,
+};
 pub use record::{
     ActionKind, EndStatus, IntentItem, NotRunReason, OperationId, Outcome, SCHEMA_VERSION,
 };
@@ -420,6 +422,12 @@ impl JournalIndex {
             warning_count: u32::try_from(warning_count).unwrap_or(u32::MAX),
         }
     }
+}
+
+/// Compact sortable UTC stamp of a Unix-millisecond time for file names, e.g.
+/// `20261217T101500123Z`.
+pub fn utc_stamp(ms: i64) -> String {
+    time::file_stamp(ms)
 }
 
 pub(crate) fn is_journal_name(n: &str) -> bool {

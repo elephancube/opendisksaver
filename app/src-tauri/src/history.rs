@@ -1,0 +1,661 @@
+//! History screen and undo (spec 10.4, 12 item 6).
+//!
+//! - **Startup**: once per launch (background thread at startup, or the first UI request,
+//!   whichever comes first) old journal files are pruned by the retention setting and the
+//!   startup scan looks for operations interrupted by an abnormal termination. The report is
+//!   kept here until the UI acknowledges it ([`HistoryService::acknowledge`]), which writes ack
+//!   lines so the next launch does not report the same operations again.
+//! - **Queries**: operation list, item pages and CSV export read the journal directory
+//!   without holding the journal lock (the reader tolerates a torn last line).
+//! - **Undo**: [`restore`] puts recycled items back from the Recycle Bin with the same
+//!   write-ahead protocol as every other action: a `restore` operation, one intent per item
+//!   (`related` = Recycle Bin id) flushed before anything is moved, then the results. Dry runs
+//!   journal `simulated` and move nothing. Restoring hardlink replacements is M5.
+//!
+//! CSV export writes into the user's Downloads folder under a new, unique name and returns the
+//! path. This needs no save-dialog plugin (no new dependency, permission or capability), and
+//! the app never overwrites an existing file.
+
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ods_core::journal::{
+    ActionKind, EndStatus, HistoryItem, IntentItem, JournalIndex, OperationId, OperationSummary,
+    Outcome, RestoreCandidate, SKIP_NOT_IN_RECYCLE_BIN, StartupReport, utc_stamp,
+};
+use ods_core::query::{MAX_PAGE, Page};
+use ods_core::recycle::{RecycleBin, RestoreError};
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+use ts_rs::TS;
+
+use crate::journal_service::{JournalService, JournalServiceError};
+use crate::recycle_service::RecycleService;
+use crate::scan_service::ErrorPayload;
+use crate::settings::{SettingsStore, dry_run_forced};
+
+/// Items per journal batch when restoring.
+const RESTORE_BATCH: usize = 1000;
+
+/// Journal skip reasons of restore items (besides [`SKIP_NOT_IN_RECYCLE_BIN`]).
+const SKIP_CONFLICT: &str = "conflict";
+const SKIP_MISMATCH: &str = "mismatch";
+const SKIP_INVALID_ID: &str = "invalidId";
+const SKIP_VOLUME_UNAVAILABLE: &str = "volumeUnavailable";
+
+fn err(code: &str) -> ErrorPayload {
+    ErrorPayload::new(code, serde_json::json!({}))
+}
+
+impl From<JournalServiceError> for ErrorPayload {
+    fn from(e: JournalServiceError) -> Self {
+        match e {
+            JournalServiceError::Unavailable(_) => err("history.journalUnavailable"),
+            JournalServiceError::Journal(e) => {
+                tracing::warn!(error = %e, "journal write failed");
+                err("history.journalFailed")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Types sent to the UI
+// ---------------------------------------------------------------------------------------------
+
+/// One row of an operation's item list, with what undo can do for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HistoryItemRow {
+    /// Index within the operation.
+    pub index: u32,
+    /// Action.
+    pub action: ActionKind,
+    /// Display path.
+    pub path: String,
+    /// Size at scan time.
+    pub size: u64,
+    /// Result (`None`: intent without result, state unknown).
+    pub outcome: Option<Outcome>,
+    /// The item is in the Recycle Bin (unless the bin was emptied) and can be restored.
+    pub restorable: bool,
+    /// The item is in the Recycle Bin but undo for its action is not available yet
+    /// (hardlink replacement, M5).
+    pub undo_unsupported: bool,
+}
+
+/// Result of restoring one item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum RestoreStatus {
+    /// Put back at its original location.
+    Restored,
+    /// Dry run: would have been restored (nothing was moved).
+    Simulated,
+    /// Something exists at the original location; nothing was overwritten.
+    Conflict,
+    /// No longer in the Recycle Bin (emptied or purged).
+    NotInRecycleBin,
+    /// The Recycle Bin item now belongs to another original location.
+    Mismatch,
+    /// The recorded Recycle Bin id is not valid for this user.
+    InvalidId,
+    /// The original volume is not available.
+    VolumeUnavailable,
+    /// The OS call failed.
+    Failed {
+        /// `HRESULT` / Win32 error code.
+        code: u32,
+    },
+    /// Undo is not available for this action yet (hardlink replacement).
+    NotSupported,
+    /// The item is not in the Recycle Bin according to the journal (not recycled, failed,
+    /// already restored).
+    NotRestorable,
+    /// Not attempted: recording in the journal failed before it.
+    NotRun,
+}
+
+/// Per-item result of an undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RestoreItemResult {
+    /// Index of the item in the original operation.
+    pub index: u32,
+    /// Original path.
+    pub path: String,
+    /// Size at scan time.
+    pub size: u64,
+    /// What happened.
+    pub status: RestoreStatus,
+}
+
+/// Result of [`restore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RestoreReport {
+    /// The `restore` operation written to the journal (`None` if nothing was attempted).
+    pub restore_operation: Option<OperationId>,
+    /// Dry run: nothing was moved.
+    pub dry_run: bool,
+    /// One entry per requested item, in item order.
+    pub items: Vec<RestoreItemResult>,
+    /// Writing the journal failed part-way; later items were not attempted.
+    pub journal_error: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------------------------
+
+/// Tauri-managed state of the history screen.
+#[derive(Default)]
+pub struct HistoryService {
+    /// The startup report, computed once per launch; acknowledged operations are removed.
+    startup: OnceLock<Mutex<StartupReport>>,
+    /// Serializes undo runs.
+    restore_lock: Mutex<()>,
+}
+
+impl HistoryService {
+    /// Runs the startup work once (prune + startup scan) and returns the unacknowledged
+    /// report.
+    pub fn startup_report(&self, journal: &JournalService, retention_days: u32) -> StartupReport {
+        self.startup
+            .get_or_init(|| Mutex::new(run_startup(journal, retention_days)))
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    /// Records that the user has seen the interrupted operations `ids`. Only operations of the
+    /// startup report are acknowledged; unknown ids are ignored.
+    pub fn acknowledge(
+        &self,
+        journal: &JournalService,
+        ids: &[OperationId],
+    ) -> Result<(), ErrorPayload> {
+        let Some(report) = self.startup.get() else {
+            return Ok(());
+        };
+        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+        let known: Vec<OperationId> = report
+            .incomplete
+            .iter()
+            .filter(|o| ids.contains(&o.id))
+            .map(|o| o.id.clone())
+            .collect();
+        if known.is_empty() {
+            return Ok(());
+        }
+        journal.with(|j| j.acknowledge(&known))?;
+        report.incomplete.retain(|o| !known.contains(&o.id));
+        Ok(())
+    }
+}
+
+/// Prunes journal files older than the retention and scans for interrupted operations.
+fn run_startup(journal: &JournalService, retention_days: u32) -> StartupReport {
+    let retention = Duration::from_secs(u64::from(retention_days.max(1)) * 24 * 60 * 60);
+    match journal.with(|j| {
+        let pruned = j.prune(retention);
+        Ok((pruned, j.startup_scan()))
+    }) {
+        Ok((pruned, report)) => {
+            tracing::info!(
+                deleted = pruned.deleted,
+                kept_unacknowledged = pruned.kept_unacknowledged,
+                errors = pruned.errors,
+                incomplete = report.incomplete.len(),
+                warnings = report.warning_count,
+                "journal startup scan"
+            );
+            report
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "journal startup scan skipped");
+            StartupReport {
+                incomplete: Vec::new(),
+                warning_count: 0,
+            }
+        }
+    }
+}
+
+/// Startup hook: runs the startup work in the background so the first UI request finds it
+/// done.
+pub fn spawn_startup(app: &AppHandle) {
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ods-journal-startup".into())
+        .spawn(move || {
+            let days = app.state::<SettingsStore>().get().journal_retention_days;
+            app.state::<HistoryService>()
+                .startup_report(&app.state::<JournalService>(), days);
+        });
+    if let Err(e) = spawned {
+        // The first UI request runs the same work instead.
+        tracing::warn!(error = %e, "could not start the journal startup thread");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------
+
+fn load_index(journal: &JournalService) -> Result<JournalIndex, ErrorPayload> {
+    let dir = journal.with(|j| Ok(j.dir().to_path_buf()))?;
+    Ok(JournalIndex::load(&dir))
+}
+
+/// Operations, newest first.
+pub fn list(
+    journal: &JournalService,
+    offset: u32,
+    limit: u32,
+) -> Result<Page<OperationSummary>, ErrorPayload> {
+    Ok(load_index(journal)?.list_operations(offset, limit.min(MAX_PAGE)))
+}
+
+/// A page of one operation's items.
+pub fn items(
+    journal: &JournalService,
+    op: &OperationId,
+    offset: u32,
+    limit: u32,
+) -> Result<Page<HistoryItemRow>, ErrorPayload> {
+    let index = load_index(journal)?;
+    let page = index
+        .operation_items(op, offset, limit.min(MAX_PAGE))
+        .ok_or_else(|| err("history.unknownOperation"))?;
+    let candidates: Vec<RestoreCandidate> = index.restore_candidates(op);
+    let items = page
+        .items
+        .into_iter()
+        .map(|i: HistoryItem| {
+            let c = candidates.iter().find(|c| c.index == i.index);
+            let supported = c.is_some_and(|c| undo_supported(c.action));
+            HistoryItemRow {
+                index: i.index,
+                action: i.action,
+                path: i.path,
+                size: i.size,
+                outcome: i.outcome,
+                restorable: supported,
+                undo_unsupported: c.is_some() && !supported,
+            }
+        })
+        .collect();
+    Ok(Page {
+        items,
+        total: page.total,
+        offset: page.offset,
+    })
+}
+
+fn undo_supported(action: ActionKind) -> bool {
+    action == ActionKind::Recycle
+}
+
+/// Writes one operation (`Some`) or the whole history as CSV into `dir` under a new name
+/// and returns its path.
+pub fn export_csv(
+    journal: &JournalService,
+    op: Option<&OperationId>,
+    dir: &Path,
+) -> Result<PathBuf, ErrorPayload> {
+    let index = load_index(journal)?;
+    if let Some(id) = op
+        && index.operation(id).is_none()
+    {
+        return Err(err("history.unknownOperation"));
+    }
+    let failed = |e: std::io::Error| {
+        tracing::warn!(kind = ?e.kind(), "history CSV export failed");
+        err("history.exportFailed")
+    };
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    // Second resolution is enough for a name; drop the milliseconds.
+    let stamp = utc_stamp(now);
+    let stamp = format!("{}Z", &stamp[..stamp.len().saturating_sub(4)]);
+    let mut n = 0u32;
+    let (path, file) = loop {
+        let name = if n == 0 {
+            format!("OpenDiskSaver-history-{stamp}.csv")
+        } else {
+            format!("OpenDiskSaver-history-{stamp}-{n}.csv")
+        };
+        let path = dir.join(name);
+        // `create_new`: never overwrite an existing file.
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return Err(failed(e)),
+        }
+    };
+    let result = (|| {
+        let mut w = BufWriter::new(file);
+        index.write_csv(op, &mut w)?;
+        w.flush()?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(failed(e));
+    }
+    Ok(path)
+}
+
+/// The user's Downloads folder (CSV export target).
+fn downloads_dir() -> Result<PathBuf, ErrorPayload> {
+    #[cfg(windows)]
+    if let Some(p) = ods_win::canon::downloads_folder() {
+        return Ok(p);
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .ok_or_else(|| err("history.exportFailed"))?;
+    Ok(PathBuf::from(home).join("Downloads"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Undo
+// ---------------------------------------------------------------------------------------------
+
+/// What a restore of one item did: the journal outcome and the UI status.
+fn restore_one(bin: &dyn RecycleBin, item: &IntentItem) -> (Outcome, RestoreStatus) {
+    let skipped = |reason: &str, status| {
+        (
+            Outcome::Skipped {
+                reason: reason.into(),
+            },
+            status,
+        )
+    };
+    let Some(id) = item.related.as_deref() else {
+        return skipped(SKIP_INVALID_ID, RestoreStatus::InvalidId);
+    };
+    match bin.restore(id, Path::new(&item.path)) {
+        Ok(_) => (
+            Outcome::Succeeded { recycle_id: None },
+            RestoreStatus::Restored,
+        ),
+        Err(RestoreError::NotInRecycleBin) => {
+            skipped(SKIP_NOT_IN_RECYCLE_BIN, RestoreStatus::NotInRecycleBin)
+        }
+        Err(RestoreError::Conflict) => skipped(SKIP_CONFLICT, RestoreStatus::Conflict),
+        Err(RestoreError::Mismatch) => skipped(SKIP_MISMATCH, RestoreStatus::Mismatch),
+        Err(RestoreError::InvalidId) => skipped(SKIP_INVALID_ID, RestoreStatus::InvalidId),
+        Err(RestoreError::VolumeUnavailable) => {
+            skipped(SKIP_VOLUME_UNAVAILABLE, RestoreStatus::VolumeUnavailable)
+        }
+        Err(RestoreError::Os { code }) => (
+            Outcome::Failed {
+                code,
+                message: None,
+            },
+            RestoreStatus::Failed { code },
+        ),
+    }
+}
+
+/// Restores items of operation `op` from the Recycle Bin: `selection` lists item indices
+/// (`None`: every restorable item). `bin` may be `None` only for a dry run.
+///
+/// Write-ahead per batch: intents (flushed) → restore → results (flushed). Nothing is moved
+/// unless its intent is durable; in a dry run nothing is moved at all.
+pub fn restore(
+    journal: &JournalService,
+    bin: Option<&dyn RecycleBin>,
+    op: &OperationId,
+    selection: Option<&[u32]>,
+    dry_run: bool,
+) -> Result<RestoreReport, ErrorPayload> {
+    let index = load_index(journal)?;
+    let entry = index
+        .operation(op)
+        .ok_or_else(|| err("history.unknownOperation"))?;
+    let candidates = index.restore_candidates(op);
+
+    // Requested items in item order; unknown indices are ignored.
+    let wanted: BTreeSet<u32> = match selection {
+        Some(ids) => ids.iter().copied().collect(),
+        None => candidates.iter().map(|c| c.index).collect(),
+    };
+    let mut results: Vec<RestoreItemResult> = Vec::new();
+    let mut runnable: Vec<&RestoreCandidate> = Vec::new();
+    for idx in wanted {
+        match candidates.iter().find(|c| c.index == idx) {
+            Some(c) if undo_supported(c.action) => runnable.push(c),
+            Some(c) => results.push(RestoreItemResult {
+                index: c.index,
+                path: c.path.clone(),
+                size: c.size,
+                status: RestoreStatus::NotSupported,
+            }),
+            None => {
+                if let Some(i) = entry.items.iter().find(|i| i.index == idx) {
+                    results.push(RestoreItemResult {
+                        index: idx,
+                        path: i.intent.path.clone(),
+                        size: i.intent.size,
+                        status: RestoreStatus::NotRestorable,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut report = RestoreReport {
+        restore_operation: None,
+        dry_run,
+        items: Vec::new(),
+        journal_error: false,
+    };
+    if !runnable.is_empty() {
+        if !dry_run && bin.is_none() {
+            return Err(err("history.recycleUnavailable"));
+        }
+        let mut handle = journal.with(|j| j.begin_operation(ActionKind::Restore, dry_run))?;
+        report.restore_operation = Some(handle.id().clone());
+        let mut stopped = false;
+        for chunk in runnable.chunks(RESTORE_BATCH) {
+            let not_run = |c: &&RestoreCandidate| RestoreItemResult {
+                index: c.index,
+                path: c.path.clone(),
+                size: c.size,
+                status: RestoreStatus::NotRun,
+            };
+            if stopped {
+                results.extend(chunk.iter().map(not_run));
+                continue;
+            }
+            let intents: Vec<IntentItem> = chunk
+                .iter()
+                .map(|c| IntentItem {
+                    action: ActionKind::Restore,
+                    path: c.path.clone(),
+                    canonical: c.canonical.clone(),
+                    size: c.size,
+                    fs_id: None,
+                    volume_serial: None,
+                    related: Some(c.recycle_id.clone()),
+                })
+                .collect();
+            let batch = match journal.with(|j| j.write_intents(&mut handle, intents)) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(error = %e, "restore intent not recorded; stopping");
+                    stopped = true;
+                    report.journal_error = true;
+                    results.extend(chunk.iter().map(not_run));
+                    continue;
+                }
+            };
+            // Execute exactly the durable intents.
+            let (outcomes, statuses): (Vec<Outcome>, Vec<RestoreStatus>) = batch
+                .items()
+                .iter()
+                .map(|it| match (dry_run, bin) {
+                    (false, Some(bin)) => restore_one(bin, it),
+                    _ => (Outcome::Simulated, RestoreStatus::Simulated),
+                })
+                .unzip();
+            for (c, status) in chunk.iter().zip(statuses) {
+                results.push(RestoreItemResult {
+                    index: c.index,
+                    path: c.path.clone(),
+                    size: c.size,
+                    status,
+                });
+            }
+            if let Err(e) = journal.with(|j| j.write_results(&mut handle, batch, outcomes)) {
+                // The items ran; the next launch reports them as incomplete.
+                tracing::warn!(error = %e, "restore results not recorded; stopping");
+                stopped = true;
+                report.journal_error = true;
+            }
+        }
+        let status = if stopped {
+            EndStatus::Aborted
+        } else {
+            EndStatus::Completed
+        };
+        // Fails (writes nothing) if a batch still lacks results; the startup scan covers it.
+        if journal.with(|j| j.end_operation(handle, status)).is_err() {
+            report.journal_error = true;
+        }
+    }
+    results.sort_by_key(|r| r.index);
+    report.items = results;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `f` on a blocking thread (journal files and the Recycle Bin are disk I/O).
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&AppHandle) -> Result<T, ErrorPayload> + Send + 'static,
+) -> Result<T, ErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || f(&app))
+        .await
+        .map_err(|_| err("history.failed"))?
+}
+
+/// Unacknowledged operations interrupted by an abnormal termination of an earlier launch.
+#[tauri::command]
+pub async fn history_startup_report(app: AppHandle) -> Result<StartupReport, ErrorPayload> {
+    blocking(app, |app| {
+        let days = app.state::<SettingsStore>().get().journal_retention_days;
+        Ok(app
+            .state::<HistoryService>()
+            .startup_report(&app.state::<JournalService>(), days))
+    })
+    .await
+}
+
+/// The user has seen the interrupted operations `ids` (notice dismissed or history opened).
+#[tauri::command]
+pub async fn history_acknowledge(
+    app: AppHandle,
+    ids: Vec<OperationId>,
+) -> Result<(), ErrorPayload> {
+    blocking(app, move |app| {
+        app.state::<HistoryService>()
+            .acknowledge(&app.state::<JournalService>(), &ids)
+    })
+    .await
+}
+
+/// Operations, newest first.
+#[tauri::command]
+pub async fn history_list(
+    app: AppHandle,
+    offset: u32,
+    limit: u32,
+) -> Result<Page<OperationSummary>, ErrorPayload> {
+    blocking(app, move |app| {
+        list(&app.state::<JournalService>(), offset, limit)
+    })
+    .await
+}
+
+/// A page of an operation's items.
+#[tauri::command]
+pub async fn history_items(
+    app: AppHandle,
+    op_id: OperationId,
+    offset: u32,
+    limit: u32,
+) -> Result<Page<HistoryItemRow>, ErrorPayload> {
+    blocking(app, move |app| {
+        items(&app.state::<JournalService>(), &op_id, offset, limit)
+    })
+    .await
+}
+
+/// Exports one operation (or all with `null`) as CSV into the Downloads folder; returns the
+/// file path.
+#[tauri::command]
+pub async fn history_export_csv(
+    app: AppHandle,
+    op_id: Option<OperationId>,
+) -> Result<String, ErrorPayload> {
+    blocking(app, move |app| {
+        let dir = downloads_dir()?;
+        export_csv(&app.state::<JournalService>(), op_id.as_ref(), &dir)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+/// Undo: restores items of `op_id` from the Recycle Bin (`item_ids` `null`: all of them).
+/// Respects the effective dry-run setting.
+#[tauri::command]
+pub async fn history_restore(
+    app: AppHandle,
+    op_id: OperationId,
+    item_ids: Option<Vec<u32>>,
+) -> Result<RestoreReport, ErrorPayload> {
+    blocking(app, move |app| {
+        let history = app.state::<HistoryService>();
+        let _running = history
+            .restore_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dry_run = dry_run_forced() || app.state::<SettingsStore>().get().dry_run;
+        let bin = if dry_run {
+            None
+        } else {
+            Some(
+                app.state::<RecycleService>()
+                    .get()
+                    .map_err(|_| err("history.recycleUnavailable"))?,
+            )
+        };
+        restore(
+            &app.state::<JournalService>(),
+            bin.as_deref(),
+            &op_id,
+            item_ids.as_deref(),
+            dry_run,
+        )
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

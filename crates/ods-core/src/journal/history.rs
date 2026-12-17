@@ -105,15 +105,24 @@ pub struct RestoreCandidate {
     pub recycle_id: String,
 }
 
+/// Skip reason of a `restore` item whose Recycle Bin item no longer exists (the bin was
+/// emptied or the item purged). Such an item is not offered for undo again.
+pub const SKIP_NOT_IN_RECYCLE_BIN: &str = "notInRecycleBin";
+
 impl JournalIndex {
-    /// Recycle Bin identities already restored by a successful `restore` operation.
+    /// Recycle Bin identities that cannot be restored any more: restored by a successful
+    /// `restore` item, or found gone from the Recycle Bin by one.
     fn restored_ids(&self) -> HashSet<&str> {
         self.operations
             .iter()
             .flat_map(|o| o.items.iter())
             .filter(|i| {
                 i.intent.action == ActionKind::Restore
-                    && matches!(i.outcome, Some(Outcome::Succeeded { .. }))
+                    && match &i.outcome {
+                        Some(Outcome::Succeeded { .. }) => true,
+                        Some(Outcome::Skipped { reason }) => reason == SKIP_NOT_IN_RECYCLE_BIN,
+                        _ => false,
+                    }
             })
             .filter_map(|i| i.intent.related.as_deref())
             .collect()

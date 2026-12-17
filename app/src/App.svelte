@@ -1,23 +1,33 @@
 <script lang="ts">
   import Header from './components/Header.svelte';
+  import StartupNotice from './components/StartupNotice.svelte';
+  import HistoryView from './views/HistoryView.svelte';
   import ResultsView from './views/ResultsView.svelte';
   import ScanView from './views/ScanView.svelte';
   import SettingsView from './views/SettingsView.svelte';
   import { settings } from './lib/stores/settings.svelte';
+  import { startupNotice } from './lib/stores/startup.svelte';
   import { view } from './lib/stores/view.svelte';
   import './app.css';
 
   $effect(() => {
     void settings.load();
   });
+  $effect(() => {
+    // A failure only hides the notice; the history screen still shows interrupted items.
+    startupNotice.load().catch(() => {});
+  });
 </script>
 
 <Header />
 <main>
+  <StartupNotice />
   {#if view.value === 'scan'}
     <ScanView />
   {:else if view.value === 'settings'}
     <SettingsView />
+  {:else if view.value === 'history'}
+    <HistoryView />
   {:else}
     <ResultsView />
   {/if}

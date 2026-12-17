@@ -1,0 +1,251 @@
+import type {
+  Api,
+  HistoryItemRow,
+  OperationSummary,
+  Outcome,
+  RestoreItemResult,
+  RestoreReport,
+  StartupReport,
+} from './api';
+
+/** Sample journal for the browser mock: a real recycle, a dry run and an interrupted run. */
+type HistoryApi = Pick<
+  Api,
+  | 'historyStartupReport'
+  | 'historyAcknowledge'
+  | 'historyList'
+  | 'historyItems'
+  | 'historyExportCsv'
+  | 'historyRestore'
+>;
+
+const MB = 1024 ** 2;
+const DAY = 24 * 60 * 60 * 1000;
+const now = Date.UTC(2026, 11, 17, 9, 30);
+
+type MockItem = HistoryItemRow;
+
+interface MockOp {
+  summary: Omit<
+    OperationSummary,
+    'total' | 'succeeded' | 'simulated' | 'skipped' | 'failed' | 'notRun' | 'pending' | 'restorable'
+  >;
+  items: MockItem[];
+}
+
+const item = (
+  index: number,
+  path: string,
+  size: number,
+  outcome: Outcome | null,
+  action: HistoryItemRow['action'] = 'recycle',
+): MockItem => {
+  const recycled = outcome?.status === 'succeeded' && !!outcome.recycleId;
+  return {
+    index,
+    action,
+    path,
+    size,
+    outcome,
+    restorable: recycled && action === 'recycle',
+    undoUnsupported: recycled && action !== 'recycle',
+  };
+};
+
+let ops: MockOp[] = [];
+let startup: StartupReport = { incomplete: [], warningCount: 0 };
+let nextOp = 4;
+
+function reset() {
+  const ok = (n: number): Outcome => ({ status: 'succeeded', recycleId: `mock-bin:${n}` });
+  ops = [
+    {
+      summary: {
+        id: 'mock-3',
+        kind: 'recycle',
+        dryRun: false,
+        started: now - 2 * 60 * 60 * 1000,
+        ended: now - 2 * 60 * 60 * 1000 + 4000,
+        endStatus: 'completed',
+      },
+      items: [
+        item(0, 'C:\\Users\\Me\\AppData\\Local\\Temp\\setup-log.txt', 2 * MB, ok(1)),
+        item(1, 'C:\\Users\\Me\\Projects\\old-app\\node_modules', 340 * MB, ok(2)),
+        item(2, 'C:\\Users\\Me\\Downloads\\installer.exe', 85 * MB, ok(3)),
+        item(3, 'C:\\Users\\Me\\AppData\\Local\\Temp\\locked.tmp', 1 * MB, {
+          status: 'failed',
+          code: 0x80070020,
+        }),
+        item(4, 'C:\\Users\\Me\\Projects\\old-app\\dist', 12 * MB, {
+          status: 'skipped',
+          reason: 'changedSinceScan',
+        }),
+      ],
+    },
+    {
+      summary: {
+        id: 'mock-2',
+        kind: 'recycle',
+        dryRun: true,
+        started: now - DAY,
+        ended: now - DAY + 1500,
+        endStatus: 'completed',
+      },
+      items: [
+        item(0, 'C:\\Users\\Me\\AppData\\Local\\Microsoft\\Edge\\Cache', 420 * MB, {
+          status: 'simulated',
+        }),
+        item(1, 'C:\\Users\\Me\\AppData\\Local\\pip\\cache', 150 * MB, { status: 'simulated' }),
+      ],
+    },
+    {
+      summary: {
+        id: 'mock-1',
+        kind: 'recycle',
+        dryRun: false,
+        started: now - 3 * DAY,
+        ended: null,
+        endStatus: null,
+      },
+      items: [
+        item(0, 'D:\\Build\\obj', 64 * MB, ok(4)),
+        item(1, 'D:\\Build\\bin', 128 * MB, null),
+        item(2, 'D:\\Build\\packages', 256 * MB, null),
+      ],
+    },
+  ];
+  startup = {
+    incomplete: [
+      {
+        id: 'mock-1',
+        kind: 'recycle',
+        dryRun: false,
+        started: now - 3 * DAY,
+        totalItems: 3,
+        pendingItems: 2,
+        pendingBytes: 384 * MB,
+      },
+    ],
+    warningCount: 0,
+  };
+  nextOp = 4;
+}
+reset();
+
+/** Test hook: restores the sample journal. */
+export function resetMockHistory(): void {
+  reset();
+}
+
+function summarize(op: MockOp): OperationSummary {
+  const zero = () => ({ count: 0, bytes: 0 });
+  const s: OperationSummary = {
+    ...op.summary,
+    total: zero(),
+    succeeded: zero(),
+    simulated: zero(),
+    skipped: zero(),
+    failed: zero(),
+    notRun: zero(),
+    pending: zero(),
+    restorable: 0,
+  };
+  for (const it of op.items) {
+    const add = (t: { count: number; bytes: number }) => {
+      t.count++;
+      t.bytes += it.size;
+    };
+    add(s.total);
+    add(it.outcome ? s[it.outcome.status] : s.pending);
+    if (it.restorable) s.restorable++;
+  }
+  return s;
+}
+
+const page = <T>(all: T[], offset: number, limit: number) => ({
+  items: all.slice(offset, offset + limit),
+  total: all.length,
+  offset,
+});
+
+const findOp = (id: string) => {
+  const op = ops.find((o) => o.summary.id === id);
+  return op
+    ? Promise.resolve(op)
+    : Promise.reject({ code: 'history.unknownOperation', params: {} });
+};
+
+export const historyMock: HistoryApi = {
+  historyStartupReport: () => Promise.resolve(structuredClone(startup)),
+  historyAcknowledge(ids) {
+    startup = { ...startup, incomplete: startup.incomplete.filter((o) => !ids.includes(o.id)) };
+    return Promise.resolve();
+  },
+  historyList: (offset, limit) =>
+    Promise.resolve(
+      page(
+        ops.map((o) => summarize(o)),
+        offset,
+        limit,
+      ),
+    ),
+  historyItems: (opId, offset, limit) =>
+    findOp(opId).then((op) =>
+      page(
+        op.items.map((row) => structuredClone(row)),
+        offset,
+        limit,
+      ),
+    ),
+  historyExportCsv: (opId) =>
+    Promise.resolve(
+      `C:\\Users\\Me\\Downloads\\OpenDiskSaver-history-20261217T093000Z${opId ? '-1' : ''}.csv`,
+    ),
+  historyRestore: (opId, itemIds) =>
+    findOp(opId).then((op): RestoreReport => {
+      const wanted = op.items.filter((it) =>
+        itemIds ? itemIds.includes(it.index) : it.restorable,
+      );
+      const results: RestoreItemResult[] = wanted.map((it) => {
+        // The installer path shows the "already exists" case; everything else comes back.
+        const status: RestoreItemResult['status'] = !it.restorable
+          ? { kind: it.undoUnsupported ? 'notSupported' : 'notRestorable' }
+          : it.path.endsWith('installer.exe')
+            ? { kind: 'conflict' }
+            : { kind: 'restored' };
+        if (status.kind === 'restored') it.restorable = false;
+        return { index: it.index, path: it.path, size: it.size, status };
+      });
+      const attempted = results.some(
+        (r) => r.status.kind === 'restored' || r.status.kind === 'conflict',
+      );
+      if (!attempted) {
+        return { restoreOperation: null, dryRun: false, items: results, journalError: false };
+      }
+      const id = `mock-${nextOp++}`;
+      ops.unshift({
+        summary: {
+          id,
+          kind: 'restore',
+          dryRun: false,
+          started: Date.now(),
+          ended: Date.now(),
+          endStatus: 'completed',
+        },
+        items: results
+          .filter((r) => r.status.kind === 'restored' || r.status.kind === 'conflict')
+          .map((r, n) =>
+            item(
+              n,
+              r.path,
+              r.size,
+              r.status.kind === 'restored'
+                ? { status: 'succeeded' }
+                : { status: 'skipped', reason: 'conflict' },
+              'restore',
+            ),
+          ),
+      });
+      return { restoreOperation: id, dryRun: false, items: results, journalError: false };
+    }),
+};

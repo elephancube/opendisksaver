@@ -72,6 +72,8 @@ pub struct ScanResult {
     pub totals: ProgressSnapshot,
     /// Verdicts; `None` only if classification failed (logged).
     pub verdicts: Option<VerdictData>,
+    /// Nodes removed by actions since the scan (see `ods_core::pipeline::RemovedNodes`).
+    pub removed: ods_core::pipeline::RemovedNodes,
 }
 
 impl ScanResult {
@@ -544,6 +546,7 @@ fn worker(
                 duration_ms: clock.elapsed().as_millis() as u64,
                 totals: final_progress.snapshot(),
                 verdicts,
+                removed: ods_core::pipeline::RemovedNodes::new(),
             });
             let summary = result.summary();
             lock(&inner).latest = Some(result);

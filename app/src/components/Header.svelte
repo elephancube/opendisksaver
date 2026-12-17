@@ -60,6 +60,14 @@
     <button
       type="button"
       class="gear"
+      aria-current={view.value === 'history' ? 'page' : undefined}
+      onclick={() => view.show('history')}
+    >
+      {t('nav.history')}
+    </button>
+    <button
+      type="button"
+      class="gear"
       aria-current={view.value === 'settings' ? 'page' : undefined}
       onclick={() => view.show('settings')}
     >

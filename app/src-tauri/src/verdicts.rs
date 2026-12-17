@@ -102,6 +102,11 @@ pub struct VerdictData {
     pub classification: Classification,
     pub summary: VerdictSummary,
     pub groups: RuleGroups,
+    /// Inputs of the classification, kept for the action pipeline (selection gates and
+    /// re-validation use the same root, denylist and sync folders).
+    pub root: CanonicalPath,
+    pub denylist: Denylist,
+    pub sync_roots: SyncRoots,
 }
 
 /// Current time as FILETIME.
@@ -155,6 +160,9 @@ pub fn run(
         classification,
         summary,
         groups,
+        root: p.root,
+        denylist: p.denylist,
+        sync_roots: p.sync_roots,
     })
 }
 

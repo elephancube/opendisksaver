@@ -54,4 +54,9 @@ hasChildren: boolean,
  * Verdict, when the scan has been classified (filled by the caller from a
  * [`Classification`](crate::verdict::Classification)).
  */
-verdict: Verdict | null, };
+verdict: Verdict | null, 
+/**
+ * Removed by an action (itself or a folder above it); filled by the caller from the
+ * scan's [`RemovedNodes`](crate::pipeline::RemovedNodes).
+ */
+removed: boolean, };

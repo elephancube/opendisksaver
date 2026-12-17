@@ -12,6 +12,7 @@ pub mod mft_scanner;
 pub mod path_vars;
 pub mod pipe;
 pub mod recycle;
+pub mod revalidate;
 pub mod rng;
 pub mod single_instance;
 pub mod volume;

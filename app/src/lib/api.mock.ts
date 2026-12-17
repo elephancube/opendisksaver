@@ -8,6 +8,8 @@ import type {
   VerdictSummary,
   VolumeEntry,
 } from './api';
+import { actionsMock } from './actions.mock';
+import { historyMock } from './history.mock';
 
 const GB = 1024 ** 3;
 
@@ -58,6 +60,7 @@ const rows: NodeRow[] = [
   onlineOnly: false,
   hasChildren: false,
   verdict,
+  removed: false,
 }));
 
 const tally = (files: number, bytes: number) => ({ files, logical: bytes, allocated: bytes });
@@ -132,6 +135,8 @@ const settingsView = (settings: Settings): SettingsView => ({
 export const mockControl: { fallbackReason: string | null } = { fallbackReason: null };
 
 export const mockApi: Api = {
+  ...historyMock,
+  ...actionsMock,
   appInfo: () => Promise.resolve({ version: '0.0.0-mock', elevated: false, os: 'mock' }),
   listVolumes: () => Promise.resolve(structuredClone(volumes)),
   scanStart(_mountPath, fast, onProgress) {

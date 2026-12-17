@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ActionDialog from '../components/ActionDialog.svelte';
   import Breadcrumbs from '../components/Breadcrumbs.svelte';
   import FolderTree from '../components/FolderTree.svelte';
   import FallbackNotice from '../components/FallbackNotice.svelte';
@@ -9,9 +10,13 @@
   import { formatElapsed } from '../lib/scan';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
+  import { selection } from '../lib/stores/selection.svelte';
 
   let open = $state(false);
   let verdictsOpen = $state(true);
+  let actionOpen = $state(false);
+  const picked = $derived(results.scanId === null ? 0 : selection.toSelection(results.scanId));
+  const pickedCount = $derived(picked === 0 ? 0 : picked.nodes.length + picked.rules.length);
 </script>
 
 <section class="results">
@@ -69,6 +74,18 @@
         <div id="verdict-details" class="strip-body"><VerdictPanel /></div>
       {/if}
     </div>
+    <div class="action-bar" role="toolbar" aria-label={t('actions.barLabel')}>
+      <span>{t('actions.selected', { count: fmt.number(pickedCount) })}</span>
+      <button type="button" disabled={pickedCount === 0} onclick={() => (actionOpen = true)}>
+        {t('actions.open')}
+      </button>
+      <button type="button" disabled={pickedCount === 0} onclick={() => selection.clear()}>
+        {t('actions.clearSelection')}
+      </button>
+    </div>
+    {#if actionOpen}
+      <ActionDialog onclose={() => (actionOpen = false)} />
+    {/if}
     <div class="panes">
       <div class="tree-pane"><FolderTree /></div>
       <div class="map-pane" aria-label={t('results.treemapLabel')}>
@@ -125,6 +142,11 @@
     max-height: 40vh;
     overflow: auto;
     margin-top: 0.25rem;
+  }
+  .action-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
   }
   .panes {
     display: grid;

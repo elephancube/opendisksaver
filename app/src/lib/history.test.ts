@@ -1,0 +1,162 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { OperationSummary, RestoreReport } from './api';
+import { mockApi } from './api.mock';
+import {
+  canUndo,
+  endKey,
+  hexCode,
+  interruptedTotals,
+  outcomeCounts,
+  outcomeKey,
+  reasonMessage,
+  restoreStatusMessage,
+  restoreTally,
+} from './history';
+import { resetMockHistory } from './history.mock';
+import { translate } from './i18n/core';
+import { startupNotice } from './stores/startup.svelte';
+
+const zero = { count: 0, bytes: 0 };
+const op = (over: Partial<OperationSummary> = {}): OperationSummary => ({
+  id: 'op',
+  kind: 'recycle',
+  dryRun: false,
+  started: 0,
+  ended: 1,
+  endStatus: 'completed',
+  total: { count: 3, bytes: 30 },
+  succeeded: { count: 2, bytes: 20 },
+  simulated: zero,
+  skipped: zero,
+  failed: { count: 1, bytes: 10 },
+  notRun: zero,
+  pending: zero,
+  restorable: 2,
+  ...over,
+});
+
+describe('history formatting', () => {
+  it('offers undo only for real operations with items in the Recycle Bin', () => {
+    expect(canUndo(op())).toBe(true);
+    expect(canUndo(op({ dryRun: true }))).toBe(false);
+    expect(canUndo(op({ restorable: 0 }))).toBe(false);
+    expect(canUndo(op({ kind: 'restore' }))).toBe(false);
+  });
+
+  it('names how an operation ended', () => {
+    expect(endKey(op())).toBe('history.end.completed');
+    expect(endKey(op({ endStatus: null, ended: null }))).toBe('history.end.unfinished');
+  });
+
+  it('lists non-zero outcome counts in order', () => {
+    expect(outcomeCounts(op()).map((c) => c.kind)).toEqual(['succeeded', 'failed']);
+  });
+
+  it('maps outcomes and reasons to messages', () => {
+    expect(outcomeKey(null)).toBe('history.outcome.pending');
+    expect(outcomeKey({ status: 'simulated' })).toBe('history.outcome.simulated');
+    expect(reasonMessage({ status: 'skipped', reason: 'conflict' })).toEqual({
+      key: 'history.reason.conflict',
+    });
+    expect(reasonMessage({ status: 'skipped', reason: 'somethingNew' })).toEqual({
+      key: 'history.reason.other',
+      params: { code: 'somethingNew' },
+    });
+    expect(reasonMessage({ status: 'failed', code: 0x80070020 })).toEqual({
+      key: 'history.reason.failed',
+      params: { code: '0x80070020' },
+    });
+    expect(reasonMessage({ status: 'notRun', reason: 'aborted' })?.key).toBe(
+      'history.reason.notRun.aborted',
+    );
+    expect(reasonMessage({ status: 'succeeded' })).toBeNull();
+    expect(hexCode(5)).toBe('0x00000005');
+  });
+
+  it('summarizes an undo', () => {
+    const report: RestoreReport = {
+      restoreOperation: 'r',
+      dryRun: false,
+      journalError: false,
+      items: [
+        { index: 0, path: 'a', size: 1, status: { kind: 'restored' } },
+        { index: 1, path: 'b', size: 1, status: { kind: 'conflict' } },
+        { index: 2, path: 'c', size: 1, status: { kind: 'failed', code: 5 } },
+      ],
+    };
+    expect(restoreTally(report)).toEqual({ total: 3, restored: 1, simulated: 0, problems: 2 });
+    const m = restoreStatusMessage({ kind: 'failed', code: 5 });
+    expect(translate('en', m.key, m.params)).toBe('Failed (error 0x00000005)');
+    expect(restoreStatusMessage({ kind: 'notInRecycleBin' }).key).toBe(
+      'history.restore.status.notInRecycleBin',
+    );
+  });
+
+  it('totals the startup notice', () => {
+    expect(interruptedTotals(null)).toEqual({ operations: 0, items: 0, bytes: 0 });
+    const t = interruptedTotals({
+      warningCount: 0,
+      incomplete: [
+        {
+          id: 'a',
+          kind: 'recycle',
+          dryRun: false,
+          started: 0,
+          totalItems: 5,
+          pendingItems: 2,
+          pendingBytes: 20,
+        },
+        {
+          id: 'b',
+          kind: 'unpin',
+          dryRun: true,
+          started: 0,
+          totalItems: 1,
+          pendingItems: 1,
+          pendingBytes: 5,
+        },
+      ],
+    });
+    expect(t).toEqual({ operations: 2, items: 3, bytes: 25 });
+    expect(translate('en', 'startup.incomplete', { count: 3 })).toContain('3 items');
+    expect(translate('ja', 'startup.incomplete', { count: 1 })).toContain('1件');
+  });
+});
+
+describe('mock history', () => {
+  beforeEach(() => resetMockHistory());
+
+  it('undo restores items and records a restore operation', async () => {
+    const before = await mockApi.historyList(0, 50);
+    const recycle = before.items.find((o) => canUndo(o))!;
+    const report = await mockApi.historyRestore(recycle.id, null);
+    expect(report.items.map((i) => i.status.kind)).toEqual(['restored', 'restored', 'conflict']);
+    const after = await mockApi.historyList(0, 50);
+    expect(after.total).toBe(before.total + 1);
+    expect(after.items[0]!.kind).toBe('restore');
+    expect(after.items.find((o) => o.id === recycle.id)!.restorable).toBe(1);
+  });
+
+  it('dry-run operations offer no undo', async () => {
+    const list = await mockApi.historyList(0, 50);
+    const dry = list.items.find((o) => o.dryRun)!;
+    expect(canUndo(dry)).toBe(false);
+    const items = await mockApi.historyItems(dry.id, 0, 10);
+    expect(items.items.every((i) => !i.restorable)).toBe(true);
+  });
+
+  it('the startup notice hides once acknowledged', async () => {
+    await startupNotice.load();
+    expect(startupNotice.visible).toBe(true);
+    await startupNotice.acknowledge();
+    expect(startupNotice.visible).toBe(false);
+    await startupNotice.load();
+    expect(startupNotice.visible).toBe(false);
+  });
+
+  it('unknown operations reject with a backend error', async () => {
+    await expect(mockApi.historyItems('nope', 0, 10)).rejects.toMatchObject({
+      code: 'history.unknownOperation',
+    });
+  });
+});

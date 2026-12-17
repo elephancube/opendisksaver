@@ -104,6 +104,9 @@ pub struct NodeRow {
     /// Verdict, when the scan has been classified (filled by the caller from a
     /// [`Classification`](crate::verdict::Classification)).
     pub verdict: Option<crate::verdict::Verdict>,
+    /// Removed by an action (itself or a folder above it); filled by the caller from the
+    /// scan's [`RemovedNodes`](crate::pipeline::RemovedNodes).
+    pub removed: bool,
 }
 
 /// A page of rows.
@@ -212,6 +215,7 @@ fn row(tree: &AggregatedTree, id: NodeId) -> NodeRow {
         online_only: f.contains(NodeFlags::ONLINE_ONLY),
         has_children: tree.child_count(id) > 0,
         verdict: None,
+        removed: false,
     }
 }
 

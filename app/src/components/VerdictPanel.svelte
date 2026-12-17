@@ -4,6 +4,7 @@
   import type { KeepBreakdown } from '../lib/bindings/KeepBreakdown';
   import { fmt, locale, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
+  import { selection } from '../lib/stores/selection.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
 
   /** Folders loaded per click in a rule group. */
@@ -164,6 +165,16 @@
           {@const loaded = folders.get(g.ruleId)}
           <li>
             <div class="rule">
+              {#if g.verdict === 'safeToDelete' && results.scanId !== null}
+                {@const scanId = results.scanId}
+                <input
+                  type="checkbox"
+                  aria-label={t('actions.pickRule', { rule: description(g) })}
+                  title={t('actions.pickRule', { rule: description(g) })}
+                  checked={selection.hasRule(g.ruleId, scanId)}
+                  onchange={() => selection.toggleRule(g.ruleId, scanId)}
+                />
+              {/if}
               <span class="badge v-{g.verdict}">{t(`verdict.${g.verdict}` as MessageKey)}</span>
               <span class="strong desc" title={g.ruleId}>{description(g)}</span>
               <span class="muted">{t(`verdicts.risk.${g.risk}` as MessageKey)}</span>
@@ -184,6 +195,15 @@
               <ul class="folders">
                 {#each loaded.items as f (f.node)}
                   <li>
+                    {#if results.scanId !== null}
+                      {@const scanId = results.scanId}
+                      <input
+                        type="checkbox"
+                        aria-label={t('actions.pick', { name: f.path })}
+                        checked={selection.hasNode(f.node, scanId)}
+                        onchange={() => selection.toggleNode(f.node, scanId)}
+                      />
+                    {/if}
                     <button
                       type="button"
                       class="link path"

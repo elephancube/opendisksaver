@@ -1,0 +1,338 @@
+<script lang="ts">
+  import { api, type HistoryItemRow, type OperationSummary, type RestoreReport } from '../lib/api';
+  import ErrorBanner from './ErrorBanner.svelte';
+  import {
+    ITEM_PAGE,
+    actionKey,
+    canUndo,
+    endKey,
+    outcomeCounts,
+    outcomeKey,
+    reasonMessage,
+    restoreStatusMessage,
+    restoreTally,
+  } from '../lib/history';
+  import { fmt, t } from '../lib/i18n/index.svelte';
+
+  let { op, onchanged }: { op: OperationSummary; onchanged: () => void } = $props();
+
+  let expanded = $state(false);
+  let rows = $state<HistoryItemRow[]>([]);
+  let rowsTotal = $state(0);
+  let loading = $state(false);
+  let busy = $state(false);
+  let error = $state<unknown>(null);
+  let report = $state<RestoreReport | null>(null);
+  let exported = $state<string | null>(null);
+
+  const undoable = $derived(canUndo(op));
+  const counts = $derived(outcomeCounts(op));
+  const tally = $derived(report ? restoreTally(report) : null);
+
+  async function loadItems(reset: boolean) {
+    loading = true;
+    error = null;
+    try {
+      const offset = reset ? 0 : rows.length;
+      const limit = reset ? Math.max(ITEM_PAGE, rows.length) : ITEM_PAGE;
+      const page = await api.historyItems(op.id, offset, limit);
+      rows = reset ? page.items : [...rows, ...page.items];
+      rowsTotal = page.total;
+    } catch (e) {
+      error = e;
+    } finally {
+      loading = false;
+    }
+  }
+
+  function toggle() {
+    expanded = !expanded;
+    if (expanded) void loadItems(true);
+  }
+
+  async function undo(itemIds: number[] | null) {
+    busy = true;
+    error = null;
+    try {
+      report = await api.historyRestore(op.id, itemIds);
+      if (expanded) await loadItems(true);
+      onchanged();
+    } catch (e) {
+      error = e;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function exportCsv() {
+    error = null;
+    exported = null;
+    try {
+      exported = await api.historyExportCsv(op.id);
+    } catch (e) {
+      error = e;
+    }
+  }
+</script>
+
+<li class="op" class:dry={op.dryRun}>
+  <div class="head">
+    <div class="title">
+      <strong>{t(actionKey(op.kind))}</strong>
+      {#if op.dryRun}
+        <span class="badge dry-badge">{t('history.dryRun')}</span>
+      {/if}
+      <span class="badge" class:warn={op.endStatus !== 'completed'}>{t(endKey(op))}</span>
+      <time datetime={new Date(op.started).toISOString()}>{fmt.date(op.started)}</time>
+    </div>
+    <div class="actions">
+      {#if undoable}
+        <button type="button" class="primary" disabled={busy} onclick={() => void undo(null)}>
+          {busy ? t('history.undoing') : t('history.undoAll', { count: op.restorable })}
+        </button>
+      {/if}
+      <button type="button" onclick={toggle} aria-expanded={expanded}>
+        {t(expanded ? 'history.hideItems' : 'history.showItems')}
+      </button>
+      <button type="button" onclick={() => void exportCsv()}>{t('history.export')}</button>
+    </div>
+  </div>
+
+  <p class="counts">
+    <span>{t('history.items', { count: op.total.count })} · {fmt.bytes(op.total.bytes)}</span>
+    {#each counts as c (c.kind)}
+      <span class="count {c.kind}">
+        {t(`history.count.${c.kind}`, { count: c.count, size: fmt.bytes(c.bytes) })}
+      </span>
+    {/each}
+    {#if op.restorable > 0 && !op.dryRun}
+      <span class="count">{t('history.count.restorable', { count: op.restorable })}</span>
+    {/if}
+  </p>
+  {#if op.dryRun}
+    <p class="dry-note">{t('history.dryRunNote')}</p>
+  {/if}
+
+  {#if error}
+    <ErrorBanner {error} ondismiss={() => (error = null)} />
+  {/if}
+  {#if exported}
+    <p class="status" role="status">{t('history.exported', { path: exported })}</p>
+  {/if}
+
+  {#if report && tally}
+    <section class="report" aria-label={t('history.restore.heading')}>
+      <div class="report-head">
+        <strong>{t('history.restore.heading')}</strong>
+        <button type="button" onclick={() => (report = null)}>{t('history.restore.close')}</button>
+      </div>
+      {#if report.dryRun}
+        <p class="dry-note">{t('history.restore.dryRun')}</p>
+      {:else}
+        <p>{t('history.restore.summary', { restored: tally.restored, total: tally.total })}</p>
+      {/if}
+      {#if report.journalError}
+        <p class="problem" role="alert">{t('history.restore.journalError')}</p>
+      {/if}
+      <ul class="results">
+        {#each report.items as r (r.index)}
+          {@const m = restoreStatusMessage(r.status)}
+          <li class:problem={r.status.kind !== 'restored' && r.status.kind !== 'simulated'}>
+            <span class="path">{r.path}</span>
+            <span>{t(m.key, m.params)}</span>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+
+  {#if expanded}
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">{t('history.col.path')}</th>
+          <th scope="col" class="num">{t('history.col.size')}</th>
+          <th scope="col">{t('history.col.result')}</th>
+          <th scope="col"><span class="visually-hidden">{t('history.undoItem')}</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each rows as row (row.index)}
+          {@const reason = reasonMessage(row.outcome)}
+          <tr>
+            <td class="path">
+              {#if row.action !== op.kind}
+                <span class="badge">{t(actionKey(row.action))}</span>
+              {/if}
+              {row.path}
+            </td>
+            <td class="num">{fmt.bytes(row.size)}</td>
+            <td>
+              {t(outcomeKey(row.outcome))}
+              {#if reason}
+                <br /><small>{t(reason.key, reason.params)}</small>
+              {/if}
+            </td>
+            <td>
+              {#if row.restorable && !op.dryRun}
+                <button type="button" disabled={busy} onclick={() => void undo([row.index])}>
+                  {t('history.undoItem')}
+                </button>
+              {:else if row.undoUnsupported}
+                <small>{t('history.undoUnsupported')}</small>
+              {/if}
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+    {#if loading}
+      <p>{t('tree.loading')}</p>
+    {:else if rows.length < rowsTotal}
+      <button type="button" onclick={() => void loadItems(false)}>
+        {t('history.showMore', { count: rowsTotal - rows.length })}
+      </button>
+    {/if}
+  {/if}
+</li>
+
+<style>
+  .op {
+    list-style: none;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    padding: 0.75rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .op.dry {
+    border-style: dashed;
+  }
+  .head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  time {
+    opacity: 0.8;
+  }
+  .actions {
+    display: flex;
+    gap: 0.4rem;
+  }
+  .badge {
+    font-size: 0.75rem;
+    padding: 0.05rem 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg);
+  }
+  .badge.warn {
+    border-color: var(--danger-fg, #c0392b);
+  }
+  .dry-badge {
+    border-color: var(--accent);
+  }
+  .counts {
+    margin: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+    font-size: 0.9rem;
+  }
+  .count.failed,
+  .count.pending {
+    color: var(--danger-fg, #c0392b);
+  }
+  .dry-note {
+    margin: 0;
+    padding: 0.3rem 0.6rem;
+    border-left: 4px solid var(--accent);
+    font-size: 0.9rem;
+  }
+  .status {
+    margin: 0;
+    font-size: 0.9rem;
+    word-break: break-all;
+  }
+  .report {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+    padding: 0.5rem 0.75rem;
+  }
+  .report p {
+    margin: 0.3rem 0;
+  }
+  .report-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .results {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 16rem;
+    overflow: auto;
+    font-size: 0.9rem;
+  }
+  .results li {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.15rem 0;
+  }
+  .problem {
+    color: var(--danger-fg, #c0392b);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+  }
+  th,
+  td {
+    text-align: left;
+    padding: 0.25rem 0.4rem;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .num {
+    text-align: right;
+    white-space: nowrap;
+  }
+  .path {
+    word-break: break-all;
+  }
+  small {
+    opacity: 0.8;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 0.2rem 0.7rem;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+</style>

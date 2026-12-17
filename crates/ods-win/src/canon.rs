@@ -371,7 +371,10 @@ fn final_path(
 }
 
 /// Canonical form of an open handle's path.
-fn canonical_of_handle(h: &OwnedHandle) -> Result<CanonicalPath, CanonError> {
+/// Canonical path of an open handle (`GetFinalPathNameByHandleW` with `VOLUME_NAME_GUID`,
+/// falling back to the DOS name for network files). Junctions and links on the way are
+/// resolved; the handle's own last component is whatever was opened.
+pub fn canonical_of_handle(h: &OwnedHandle) -> Result<CanonicalPath, CanonError> {
     match final_path(h, VOLUME_NAME_GUID) {
         Ok(s) => {
             let (key, rel) = split_guid_path(&s).ok_or_else(|| CanonError::NoVolume(s.clone()))?;
@@ -612,6 +615,11 @@ pub fn known_folder(id: &GUID) -> Option<PathBuf> {
     // SAFETY: freed once with the matching allocator; not used afterwards.
     unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
     Some(path)
+}
+
+/// The current user's Downloads folder (follows a relocated folder).
+pub fn downloads_folder() -> Option<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
 }
 
 fn known(id: &GUID, what: &str) -> Option<CanonicalPath> {

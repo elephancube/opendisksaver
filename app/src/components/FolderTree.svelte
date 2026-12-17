@@ -5,6 +5,7 @@
   import { isBackendError } from '../lib/errors';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
+  import { selection } from '../lib/stores/selection.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
   import {
     flattenTree,
@@ -173,6 +174,7 @@
   $effect(() => {
     const scanId = results.scanId;
     const mode = results.sizeMode;
+    void selection.version; // an action ran: re-query rows (removed flags)
     untrack(() => void refresh(scanId, mode));
   });
 
@@ -234,6 +236,11 @@
 
   function rowId(r: FlatRow<NodeRow>): string {
     return `tree-row-${r.key}`;
+  }
+
+  /** Rows that can be picked for an action (the backend applies the real gates). */
+  function pickable(row: NodeRow): boolean {
+    return row.id !== ROOT && !row.removed && (row.kind === 'dir' || row.kind === 'file');
   }
 
   function kindLabel(row: NodeRow): string | null {
@@ -313,6 +320,7 @@
                 class="row"
                 class:cursor={cursorKey === r.key}
                 class:selected={results.selectedNode === row.id}
+                class:removed={row.removed}
                 role="treeitem"
                 aria-selected={results.selectedNode === row.id}
                 aria-level={r.depth + 1}
@@ -342,6 +350,20 @@
                 {:else}
                   <span class="expander"></span>
                 {/if}
+                {#if pickable(row) && results.scanId !== null}
+                  {@const scanId = results.scanId}
+                  <input
+                    type="checkbox"
+                    class="pick"
+                    tabindex="-1"
+                    aria-label={t('actions.pick', { name: row.name })}
+                    checked={selection.hasNode(row.id, scanId)}
+                    onclick={(e) => e.stopPropagation()}
+                    onchange={() => selection.toggleNode(row.id, scanId)}
+                  />
+                {:else}
+                  <span class="pick"></span>
+                {/if}
                 <span class="icon" aria-hidden="true">
                   {row.kind === 'dir'
                     ? '📁'
@@ -356,6 +378,9 @@
                   <span class="tag" title={t('tree.onlineOnly')}>☁ {t('tree.onlineOnly')}</span>
                 {:else if row.cloud}
                   <span class="tag" title={t('tree.cloud')}>☁</span>
+                {/if}
+                {#if row.removed}
+                  <span class="tag kind">{t('actions.removedTag')}</span>
                 {/if}
                 {#if label}
                   <span class="tag kind">{label}</span>
@@ -414,6 +439,15 @@
   }
   .row:hover {
     background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+  .row.removed .name {
+    text-decoration: line-through;
+    opacity: 0.6;
+  }
+  .pick {
+    flex: none;
+    width: 1rem;
+    margin: 0;
   }
   .row.selected {
     background: color-mix(in srgb, var(--accent) 22%, transparent);

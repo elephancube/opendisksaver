@@ -1,9 +1,13 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod commands;
+mod history;
+mod journal_service;
 mod logging;
 mod platform;
+mod recycle_service;
 mod scan_service;
 mod settings;
 mod verdicts;
@@ -41,9 +45,19 @@ fn main() {
         .manage(scan_service::ScanService::new(std::sync::Arc::new(
             verdicts::PlatformEnv,
         )))
+        .manage(journal_service::JournalService::open(
+            &journal_service::default_journal_dir(),
+        ))
         .manage(settings::SettingsStore::load(
             &settings::default_settings_dir(),
         ))
+        .manage(recycle_service::RecycleService::new())
+        .manage(history::HistoryService::default())
+        .manage(actions::ActionService::default())
+        .setup(|app| {
+            history::spawn_startup(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::list_volumes,
@@ -59,6 +73,18 @@ fn main() {
             settings::get_settings,
             settings::get_default_settings,
             settings::update_settings,
+            history::history_startup_report,
+            history::history_acknowledge,
+            history::history_list,
+            history::history_items,
+            history::history_export_csv,
+            history::history_restore,
+            actions::action_preview,
+            actions::action_preview_items,
+            actions::action_preview_excluded,
+            actions::action_execute,
+            actions::action_cancel,
+            actions::action_result_items,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDiskSaver");

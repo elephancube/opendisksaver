@@ -198,6 +198,9 @@ pub async fn get_children(
             row.verdict = v.classification.get(NodeId(row.id));
         }
     }
+    for row in &mut page.items {
+        row.removed = r.removed.is_removed(r.tree.table(), NodeId(row.id));
+    }
     Ok(page)
 }
 
@@ -228,6 +231,7 @@ pub async fn get_node(
 ) -> Result<NodeDetails, ErrorPayload> {
     let r = result_for(&service, scan_id)?;
     let mut details = query::node_details(&r.tree, NodeId(node))?;
+    details.row.removed = r.removed.is_removed(r.tree.table(), NodeId(node));
     details.row.verdict = r
         .verdicts
         .as_ref()

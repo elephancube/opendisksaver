@@ -1,4 +1,4 @@
-export type ViewName = 'scan' | 'results' | 'settings';
+export type ViewName = 'scan' | 'results' | 'settings' | 'history';
 
 let current = $state<ViewName>('scan');
 
