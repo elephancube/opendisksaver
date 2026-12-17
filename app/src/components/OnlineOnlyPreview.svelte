@@ -80,7 +80,8 @@
     files = [];
     showFiles = false;
     showExcluded = false;
-    api.unpinPreview(scanId, { nodes, rules: [] }, pinned, minAgeDays).then(
+    // Only the scan and the pinned opt-in recompute the preview; the picks are read untracked.
+    untrack(() => api.unpinPreview(scanId, { nodes, rules: [] }, pinned, minAgeDays)).then(
       (h) => {
         if (stale) return;
         handle = h;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     api,
     type ActionEvent,
@@ -69,7 +70,9 @@
     const scanId = results.scanId;
     if (scanId === null) return;
     let stale = false;
-    api.duplicatesHardlinkPreview(scanId, picks).then(
+    // Only a new scan recomputes the preview; the picks are read untracked so a replan after
+    // an execution cannot replace the result with a new preview.
+    untrack(() => api.duplicatesHardlinkPreview(scanId, picks)).then(
       (h) => {
         if (stale) return;
         handle = h;

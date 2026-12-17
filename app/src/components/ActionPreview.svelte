@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     api,
     type ExecProgress,
@@ -69,7 +70,11 @@
     const scanId = results.scanId;
     if (scanId === null) return;
     let stale = false;
-    (load ? load(scanId) : api.actionPreview(scanId, selection.toSelection(scanId))).then(
+    // Only a new scan recomputes the preview. The selection (cleared once an action ran) and
+    // the caller's picks are read untracked, or the result would be replaced by a new preview.
+    untrack(() =>
+      load ? load(scanId) : api.actionPreview(scanId, selection.toSelection(scanId)),
+    ).then(
       (h) => {
         if (stale) return;
         handle = h;
