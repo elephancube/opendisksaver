@@ -11,6 +11,7 @@ const base: Settings = {
   dry_run: false,
   ai_templates: [{ name: 'X', url: 'https://x.test/?q={query}' }],
   journal_retention_days: 90,
+  online_only_follow_up_minutes: 5,
 };
 
 describe('settings form', () => {
@@ -43,12 +44,14 @@ describe('settings form', () => {
       bulkCount: 1.5,
       journalRetentionDays: 0,
       bulkSizeGiB: -1,
+      followUpMinutes: 121,
     };
     expect(validate(f)).toEqual({
       reviewAgeDays: 'required',
       bulkCount: 'integer',
       journalRetentionDays: 'range',
       bulkSizeGiB: 'range',
+      followUpMinutes: 'range',
     });
   });
 

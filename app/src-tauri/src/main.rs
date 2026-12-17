@@ -7,6 +7,7 @@ mod execution;
 mod history;
 mod journal_service;
 mod logging;
+mod online_actions;
 mod platform;
 mod recycle_service;
 mod scan_service;
@@ -55,6 +56,7 @@ fn main() {
         .manage(recycle_service::RecycleService::new())
         .manage(history::HistoryService::default())
         .manage(actions::ActionService::default())
+        .manage(online_actions::OnlineActionService::default())
         .manage(execution::ExecutionGate::default())
         .setup(|app| {
             history::spawn_startup(app.handle());
@@ -82,13 +84,30 @@ fn main() {
             history::history_items,
             history::history_export_csv,
             history::history_restore,
+            history::history_repin,
             actions::action_preview,
             actions::action_preview_items,
             actions::action_preview_excluded,
             actions::action_execute,
             actions::action_cancel,
             actions::action_result_items,
+            online_actions::unpin_preview,
+            online_actions::unpin_preview_items,
+            online_actions::unpin_preview_excluded,
+            online_actions::unpin_execute,
+            online_actions::unpin_cancel,
+            online_actions::unpin_result_items,
+            online_actions::unpin_follow_up_items,
+            online_actions::unpin_follow_up_cancel,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OpenDiskSaver");
+        .build(tauri::generate_context!())
+        .expect("error while building OpenDiskSaver")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Stop follow-ups and record their states before the process ends.
+                use tauri::Manager;
+                app.state::<online_actions::OnlineActionService>()
+                    .shutdown();
+            }
+        });
 }

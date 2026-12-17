@@ -130,6 +130,9 @@ pub struct Settings {
     pub ai_templates: Vec<AiTemplate>,
     /// Journal entries older than this many days may be deleted (spec 10.4).
     pub journal_retention_days: u32,
+    /// After "make online-only", how long (minutes) the app follows whether the cloud
+    /// service has freed the files (spec 9.3, default 5).
+    pub online_only_follow_up_minutes: u32,
 }
 
 impl Default for Settings {
@@ -143,6 +146,7 @@ impl Default for Settings {
             dry_run: false,
             ai_templates: default_ai_templates(),
             journal_retention_days: 90,
+            online_only_follow_up_minutes: 5,
         }
     }
 }
@@ -156,6 +160,17 @@ pub enum SettingsError {
 }
 
 impl Settings {
+    /// Timing of the "make online-only" follow-up (spec 9.3): the configured total, with the
+    /// default first delay and interval.
+    pub fn follow_up_config(&self) -> crate::online_only::PollConfig {
+        crate::online_only::PollConfig {
+            total: std::time::Duration::from_secs(
+                u64::from(self.online_only_follow_up_minutes.clamp(1, 120)) * 60,
+            ),
+            ..Default::default()
+        }
+    }
+
     /// Parses, migrates and sanitizes settings text.
     pub fn from_json_str(text: &str) -> Result<Self, SettingsError> {
         let value: Value =
@@ -189,6 +204,7 @@ impl Settings {
         self.bulk.bytes = self.bulk.bytes.clamp(MIB, 100 * TIB);
         self.duplicate_min_size_bytes = self.duplicate_min_size_bytes.clamp(1, TIB);
         self.journal_retention_days = self.journal_retention_days.clamp(1, 3650);
+        self.online_only_follow_up_minutes = self.online_only_follow_up_minutes.clamp(1, 120);
 
         let mut kept = Vec::new();
         for mut tpl in std::mem::take(&mut self.ai_templates) {
@@ -280,6 +296,11 @@ mod tests {
         assert_eq!(s.duplicate_min_size_bytes, 1 << 20);
         assert!(!s.dry_run);
         assert_eq!(s.journal_retention_days, 90);
+        assert_eq!(s.online_only_follow_up_minutes, 5);
+        assert_eq!(
+            s.follow_up_config().total,
+            std::time::Duration::from_secs(300)
+        );
         assert_eq!(s.ai_templates.len(), 3);
         assert!(
             s.ai_templates
@@ -350,9 +371,10 @@ mod tests {
         let s = Settings::from_json_str(
             r#"{"review":{"min_age_days":4000000000,"min_size_bytes":18446744073709551615},
                 "bulk":{"count":0,"bytes":0},"duplicate_min_size_bytes":0,
-                "journal_retention_days":0}"#,
+                "journal_retention_days":0,"online_only_follow_up_minutes":0}"#,
         )
         .unwrap();
+        assert_eq!(s.online_only_follow_up_minutes, 1);
         assert_eq!(s.review.min_age_days, 36_500);
         assert_eq!(s.review.min_size_bytes, 1 << 40);
         assert_eq!(s.bulk.count, 1);
@@ -361,10 +383,12 @@ mod tests {
         assert_eq!(s.journal_retention_days, 1);
         let mut big = Settings {
             journal_retention_days: u32::MAX,
+            online_only_follow_up_minutes: u32::MAX,
             ..Settings::default()
         };
         big.sanitize();
         assert_eq!(big.journal_retention_days, 3650);
+        assert_eq!(big.online_only_follow_up_minutes, 120);
     }
 
     #[test]

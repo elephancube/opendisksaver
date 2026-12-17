@@ -240,7 +240,7 @@ fn platform_fs() -> Result<PlatformFs, ErrorPayload> {
 }
 
 /// The pipeline's view of a stored scan, or `actions.unavailable` without verdicts.
-fn context(r: &ScanResult) -> Result<ScanContext<'_>, ErrorPayload> {
+pub(crate) fn context(r: &ScanResult) -> Result<ScanContext<'_>, ErrorPayload> {
     let v = r
         .verdicts
         .as_ref()
@@ -255,7 +255,7 @@ fn context(r: &ScanResult) -> Result<ScanContext<'_>, ErrorPayload> {
     })
 }
 
-fn scan_result(app: &AppHandle, scan_id: u64) -> Result<Arc<ScanResult>, ErrorPayload> {
+pub(crate) fn scan_result(app: &AppHandle, scan_id: u64) -> Result<Arc<ScanResult>, ErrorPayload> {
     app.state::<ScanService>()
         .result(ScanId(scan_id))
         .ok_or_else(|| err("actions.stale"))

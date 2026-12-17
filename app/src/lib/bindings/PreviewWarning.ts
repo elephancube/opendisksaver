@@ -36,4 +36,12 @@ items: number, } | { "kind": "nothingToAct" } | { "kind": "syncDiscoveryIncomple
 /**
  * The sources that could not be read.
  */
-sources: Array<SyncRootSource>, };
+sources: Array<SyncRootSource>, } | { "kind": "nothingToMakeOnlineOnly" } | { "kind": "providerFreesLater" } | { "kind": "pinnedIncluded", 
+/**
+ * Files.
+ */
+items: number, 
+/**
+ * Allocated bytes.
+ */
+allocated: number, };

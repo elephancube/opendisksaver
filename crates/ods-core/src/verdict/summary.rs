@@ -176,6 +176,8 @@ pub struct SyncRootSummary {
     pub advice: SyncAdvice,
     /// The folder lies in the scanned tree (otherwise the tally is zero).
     pub found_in_scan: bool,
+    /// Its node in the scan, when found (e.g. to make the whole folder online-only).
+    pub node: Option<u32>,
     /// Files and bytes below it (from the folder totals).
     pub tally: SizeTally,
     /// Its files by cloud state (registered roots).
@@ -303,6 +305,7 @@ pub fn summarize(tree: &AggregatedTree, c: &Classification) -> VerdictSummary {
                 online_only_supported: r.supports_online_only(),
                 advice: SyncAdvice::for_root(r),
                 found_in_scan: node.is_some(),
+                node: node.map(|n| n.0),
                 tally,
                 cloud: cloud[i],
             }

@@ -48,6 +48,8 @@ export function warningMessage(
       return { key, params: { count: fmt.number(w.items) } };
     case 'syncDiscoveryIncomplete':
       return { key, params: { sources: w.sources.map(syncSourceLabel).join(', ') } };
+    case 'pinnedIncluded':
+      return { key, params: { count: fmt.number(w.items), size: fmt.bytes(w.allocated) } };
     default:
       return { key };
   }

@@ -58,6 +58,35 @@ pub struct FsId(pub u128);
 impl FsId {
     /// Sentinel for "unknown" (all ones, like `FILE_INVALID_FILE_ID`).
     pub const UNKNOWN: Self = Self(u128::MAX);
+
+    /// 32 lowercase hex digits: the journal's text form (the same as the `fsId` field of
+    /// intent lines).
+    pub fn to_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+
+    /// Parses [`Self::to_hex`] (1 to 32 hex digits, either case).
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.is_empty() || s.len() > 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u128::from_str_radix(s, 16).ok().map(Self)
+    }
+}
+
+/// Serialized as [`FsId::to_hex`] (a string: JSON numbers cannot hold 128 bits, and the
+/// journal already writes file ids this way).
+impl Serialize for FsId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for FsId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = std::borrow::Cow::<'de, str>::deserialize(d)?;
+        Self::from_hex(&s).ok_or_else(|| serde::de::Error::custom("invalid file id"))
+    }
 }
 
 /// Per-node flags derived during scanning and aggregation.

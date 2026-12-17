@@ -1,5 +1,7 @@
 //! Action pipeline (§10.1) for Recycle Bin and permanent-delete actions: select → preview →
-//! re-validate → batched execute → journal → re-measure.
+//! re-validate → batched execute → journal → re-measure. "Make online-only" goes through the
+//! same steps in [`online`] (selection of cloud files, placeholder re-validation, unpinning)
+//! followed by the dehydration [`follow_up`].
 //!
 //! Everything here is OS-independent. The platform supplies three hooks: the
 //! [`RecycleBin`](crate::recycle::RecycleBin) executor, a [`Revalidator`] (attribute-only looks
@@ -121,7 +123,11 @@
 //! the scan; rescanning refreshes them). This costs one hash lookup per ancestor per row.
 
 mod execute;
+pub mod follow_up;
 pub mod mock;
+pub mod online;
+#[cfg(test)]
+mod online_tests;
 mod preview;
 mod removed;
 mod revalidate;
@@ -146,6 +152,13 @@ pub use execute::{
     ExecProgress, ExecStatus, ExecuteError, ExecuteOptions, ExecutionReport, ExecutionSummary,
     ItemResult, Platform, ResultFilter, SkipCount, SpaceChange, StopCause, Tally, check_execute,
     execute,
+};
+pub use follow_up::{FollowUp, FollowUpCount, FollowUpFilter, FollowUpProgress, FollowUpRow};
+pub use online::{
+    FileTally, FollowUpItem, OnlineOnlyExecution, OnlineOnlyItem, OnlineOnlyOptions,
+    OnlineOnlyPreview, OnlineOnlyRoot, OnlineOnlyRow, OnlineOnlySelection, OnlineOnlySummary,
+    OnlinePlatform, OnlineRevalidation, check_cloud_identity, check_execute_online,
+    execute_online_only, preview_online_only, revalidate_online_item, select_online_only,
 };
 pub use preview::{
     BulkConfirmation, ExcludeCount, NotRecyclableCount, PlannedItem, Preview, PreviewFilter,

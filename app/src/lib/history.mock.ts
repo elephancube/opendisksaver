@@ -3,6 +3,8 @@ import type {
   HistoryItemRow,
   OperationSummary,
   Outcome,
+  RepinItemResult,
+  RepinReport,
   RestoreItemResult,
   RestoreReport,
   StartupReport,
@@ -17,6 +19,7 @@ type HistoryApi = Pick<
   | 'historyItems'
   | 'historyExportCsv'
   | 'historyRestore'
+  | 'historyRepin'
 >;
 
 const MB = 1024 ** 2;
@@ -38,6 +41,9 @@ interface MockOp {
     | 'restorable'
     | 'deletedPermanently'
     | 'deletedNotRecycled'
+    | 'repinnable'
+    | 'repinDownloads'
+    | 'followUp'
   >;
   items: MockItem[];
 }
@@ -58,12 +64,25 @@ const item = (
     outcome,
     restorable: recycled && action === 'recycle',
     undoUnsupported: recycled && action !== 'recycle',
+    repinnable: outcome?.status === 'succeeded' && !!outcome.unpin,
+    previousPin: outcome?.status === 'succeeded' ? (outcome.unpin?.previous ?? null) : null,
+    followUp: null,
   };
 };
 
 let ops: MockOp[] = [];
 let startup: StartupReport = { incomplete: [], warningCount: 0 };
 let nextOp = 4;
+
+const unpinned = (previous: 'unspecified' | 'pinned'): Outcome => ({
+  status: 'succeeded',
+  unpin: {
+    previous,
+    fsId: '0000000000000000000000000000abcd',
+    volumeSerial: 1,
+    method: 'pinState',
+  },
+});
 
 function reset() {
   const ok = (n: number): Outcome => ({ status: 'succeeded', recycleId: `mock-bin:${n}` });
@@ -128,6 +147,38 @@ function reset() {
         item(2, 'D:\\Build\\packages', 256 * MB, null),
       ],
     },
+    {
+      summary: {
+        id: 'mock-0',
+        kind: 'unpin',
+        dryRun: false,
+        started: now - 5 * DAY,
+        ended: now - 5 * DAY + 2000,
+        endStatus: 'completed',
+      },
+      items: [
+        {
+          ...item(
+            0,
+            'C:\\Users\\Me\\OneDrive\\Videos\\trip.mp4',
+            900 * MB,
+            unpinned('unspecified'),
+            'unpin',
+          ),
+          followUp: { status: 'freed' },
+        },
+        {
+          ...item(
+            1,
+            'C:\\Users\\Me\\OneDrive\\Photos\\2019.zip',
+            300 * MB,
+            unpinned('pinned'),
+            'unpin',
+          ),
+          followUp: { status: 'pending', reason: 'awaitingProvider' },
+        },
+      ],
+    },
   ];
   startup = {
     incomplete: [
@@ -166,6 +217,9 @@ function summarize(op: MockOp): OperationSummary {
     restorable: 0,
     deletedPermanently: zero(),
     deletedNotRecycled: zero(),
+    repinnable: 0,
+    repinDownloads: zero(),
+    followUp: null,
   };
   for (const it of op.items) {
     const add = (t: { count: number; bytes: number }) => {
@@ -175,6 +229,14 @@ function summarize(op: MockOp): OperationSummary {
     add(s.total);
     add(it.outcome ? s[it.outcome.status] : s.pending);
     if (it.restorable) s.restorable++;
+    if (it.repinnable) {
+      s.repinnable++;
+      if (it.previousPin === 'pinned') add(s.repinDownloads);
+    }
+    if (it.followUp) {
+      s.followUp ??= { freed: zero(), pending: zero(), failed: zero() };
+      add(s.followUp[it.followUp.status]);
+    }
     if (it.outcome?.status === 'succeeded') {
       const dnr = it.outcome.deletedNotRecycled === true;
       if (dnr) add(s.deletedNotRecycled);
@@ -196,6 +258,21 @@ const findOp = (id: string) => {
     ? Promise.resolve(op)
     : Promise.reject({ code: 'history.unknownOperation', params: {} });
 };
+
+/** Mock undo of "make online-only": every repinnable item is pinned again. */
+function repinMock(op: MockOp, itemIds: number[] | null): RepinReport {
+  const wanted = op.items.filter((it) => (itemIds ? itemIds.includes(it.index) : it.repinnable));
+  const items: RepinItemResult[] = wanted.map((it) => {
+    const status: RepinItemResult['status'] = it.repinnable
+      ? { kind: 'repinned' }
+      : { kind: 'notRepinnable' };
+    const downloads = it.repinnable && it.previousPin === 'pinned';
+    it.repinnable = false;
+    return { index: it.index, path: it.path, size: it.size, downloads, status };
+  });
+  const id = items.some((r) => r.status.kind === 'repinned') ? `mock-${nextOp++}` : null;
+  return { repinOperation: id, dryRun: false, items, journalError: false };
+}
 
 export const historyMock: HistoryApi = {
   historyStartupReport: () => Promise.resolve(structuredClone(startup)),
@@ -223,6 +300,7 @@ export const historyMock: HistoryApi = {
     Promise.resolve(
       `C:\\Users\\Me\\Downloads\\OpenDiskSaver-history-20261217T093000Z${opId ? '-1' : ''}.csv`,
     ),
+  historyRepin: (opId, itemIds) => findOp(opId).then((op) => repinMock(op, itemIds)),
   historyRestore: (opId, itemIds) =>
     findOp(opId).then((op): RestoreReport => {
       const wanted = op.items.filter((it) =>

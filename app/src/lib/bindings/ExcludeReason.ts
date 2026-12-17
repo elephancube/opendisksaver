@@ -3,4 +3,4 @@
 /**
  * Why a selected node is not acted on.
  */
-export type ExcludeReason = "invalidNode" | "scanRoot" | "alreadyRemoved" | "keep" | "denied" | "syncFolder" | "cloudPlaceholder" | "notIndividuallyScanned" | "link" | "onlineOnlyCandidate" | "needsManualSelection" | "unrepresentablePath" | "unsupportedName" | "folderNotActionable";
+export type ExcludeReason = "invalidNode" | "scanRoot" | "alreadyRemoved" | "keep" | "denied" | "syncFolder" | "cloudPlaceholder" | "notIndividuallyScanned" | "link" | "onlineOnlyCandidate" | "needsManualSelection" | "unrepresentablePath" | "unsupportedName" | "folderNotActionable" | "notInSupportedSyncRoot" | "unregisteredSyncFolder" | "pinned" | "cloudExcluded" | "cloudNotInSync" | "cloudStateUnknown" | "alreadyOnlineOnly" | "providerNotSupported" | "hardlinked" | "noCandidates";

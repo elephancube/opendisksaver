@@ -267,6 +267,10 @@ export const actionsMock: ActionsApi = {
     });
     const skipped = sel('skipped');
     const summary: ExecutionSummary = {
+      action:
+        permanent && results.every((r) => r.action === 'permanentDelete')
+          ? 'permanentDelete'
+          : 'recycle',
       operation: dryRun ? null : 'mock-op-1',
       dryRun,
       status: results.length > 0 ? 'completed' : 'nothingToDo',

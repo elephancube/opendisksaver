@@ -43,8 +43,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::online_only::DehydrationStatus;
+
 pub use history::{
-    HistoryItem, OperationSummary, OutcomeTally, RestoreCandidate, SKIP_NOT_IN_RECYCLE_BIN,
+    FollowUpTally, HistoryItem, OperationSummary, OutcomeTally, RepinCandidate, RestoreCandidate,
+    SKIP_NOT_IN_RECYCLE_BIN, SKIP_REPIN_FINAL, repin_ref,
 };
 pub use record::{
     ActionKind, EndStatus, IntentItem, NotRunReason, OperationId, Outcome, SCHEMA_VERSION,
@@ -134,6 +137,8 @@ pub struct ItemEntry {
     pub intent: IntentItem,
     /// The result; `None` if the intent was written but no result (abnormal termination).
     pub outcome: Option<Outcome>,
+    /// `unpin` items: the state found by the dehydration follow-up (§9.3), if recorded.
+    pub follow_up: Option<DehydrationStatus>,
 }
 
 /// One operation as read back.
@@ -218,6 +223,7 @@ struct OpBuild {
     entry: Option<OperationEntry>,
     items: BTreeMap<u32, ItemEntry>,
     results: Vec<(u64, String, u32, Outcome)>,
+    follow_ups: Vec<(u32, DehydrationStatus)>,
 }
 
 impl JournalIndex {
@@ -280,6 +286,12 @@ impl JournalIndex {
                     Some(it) if it.outcome.is_none() => it.outcome = Some(outcome),
                     Some(_) => index.warn(&file, Some(line), WarningKind::Duplicate),
                     None => index.warn(&file, Some(line), WarningKind::Orphan),
+                }
+            }
+            // Unknown items are ignored; the last line per item wins.
+            for (item, status) in b.follow_ups {
+                if let Some(it) = b.items.get_mut(&item) {
+                    it.follow_up = Some(status);
                 }
             }
             entry.items = b.items.into_values().collect();
@@ -360,6 +372,7 @@ impl JournalIndex {
                                 batch: l.batch,
                                 intent: l.to_item(),
                                 outcome: None,
+                                follow_up: None,
                             });
                         }
                     },
@@ -380,6 +393,10 @@ impl JournalIndex {
                 Record::Ack(a) => {
                     acked.insert(a.op);
                 }
+                Record::FollowUp(f) => match ops.get_mut(&f.op) {
+                    Some(b) if b.entry.is_some() => b.follow_ups.push((f.item, f.status)),
+                    _ => self.warn(name, Some(line_no), WarningKind::Orphan),
+                },
                 Record::Unknown => {}
             }
         }

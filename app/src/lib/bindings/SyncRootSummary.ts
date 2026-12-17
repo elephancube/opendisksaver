@@ -46,6 +46,10 @@ advice: SyncAdvice,
  */
 foundInScan: boolean, 
 /**
+ * Its node in the scan, when found (e.g. to make the whole folder online-only).
+ */
+node: number | null, 
+/**
  * Files and bytes below it (from the folder totals).
  */
 tally: SizeTally, 

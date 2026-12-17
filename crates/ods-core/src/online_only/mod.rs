@@ -41,6 +41,8 @@ use crate::pipeline::{ObserveError, Observed};
 use crate::scan::CancelToken;
 
 /// Pin state of a cloud placeholder (`CF_PIN_STATE`).
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PinState {
@@ -279,6 +281,8 @@ impl PlaceholderCheck {
 }
 
 /// Which mechanism unpinned a file.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UnpinMethod {
@@ -289,13 +293,19 @@ pub enum UnpinMethod {
     Attributes,
 }
 
-/// What undo needs to restore a file's pin state exactly (§10.4: "pin again").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What undo needs to restore a file's pin state exactly (§10.4: "pin again"). Journaled in
+/// the result of every unpinned item (`outcome.unpin`), e.g.
+/// `{"previous":"unspecified","fsId":"0000…1234","volumeSerial":2882343476,"method":"pinState"}`.
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PinRecord {
     /// Pin state before unpinning ([`PinState::Unspecified`], or [`PinState::Pinned`] when the
     /// user opted in to unpinning pinned files; [`PinState::Unpinned`] if it already was).
     pub previous: PinState,
-    /// File id at unpin time; undo refuses another file.
+    /// File id at unpin time (32 hex digits); undo refuses another file.
+    #[ts(type = "string | null")]
     pub fs_id: Option<FsId>,
     /// Volume serial at unpin time.
     pub volume_serial: Option<u64>,
@@ -607,6 +617,8 @@ pub fn repin_refusal(check: &PlaceholderCheck, record: &PinRecord) -> Option<Onl
 // ---------------------------------------------------------------------------------------------
 
 /// Why a file is not freed yet.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PendingReason {
@@ -619,6 +631,8 @@ pub enum PendingReason {
 }
 
 /// Why a file will not be freed by this operation. Final.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FailReason {
@@ -635,6 +649,8 @@ pub enum FailReason {
 }
 
 /// Result of polling one unpinned file (§9.3: "freed / pending / failed").
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "status", content = "reason")]
 pub enum DehydrationStatus {

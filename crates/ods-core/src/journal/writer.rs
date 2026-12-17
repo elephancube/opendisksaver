@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::record::{
-    AckLine, ActionKind, EndStatus, IntentItem, IntentLine, Line, OpEndLine, OpStartLine,
-    OperationId, Outcome, Record, ResultLine,
+    AckLine, ActionKind, EndStatus, FollowUpLine, IntentItem, IntentLine, Line, OpEndLine,
+    OpStartLine, OperationId, Outcome, Record, ResultLine,
 };
 use super::time::{file_stamp, unix_millis};
 use super::{FILE_PREFIX, FILE_SUFFIX, JournalError, JournalIndex, PruneReport, StartupReport};
+use crate::online_only::DehydrationStatus;
 
 /// The journal of this app launch: one JSON Lines file in the journal directory.
 ///
@@ -86,6 +87,12 @@ impl PendingBatch {
     /// Batch number within the operation (0-based).
     pub fn index(&self) -> u32 {
         self.batch
+    }
+
+    /// Item index (within the operation) of the first item of this batch; item `k` of
+    /// [`Self::items`] has index `first_item() + k`.
+    pub fn first_item(&self) -> u32 {
+        self.first_item
     }
 
     /// Operation this batch belongs to.
@@ -297,6 +304,32 @@ impl Journal {
         let records: Vec<Record> = ops
             .iter()
             .map(|op| Record::Ack(AckLine { op: op.clone(), ts }))
+            .collect();
+        self.append(records)
+    }
+
+    /// Records the final dehydration state of unpinned items of operation `op` after the
+    /// follow-up (§9.3): one line per `(item index, status)`, flushed. The operation may have
+    /// ended already; a later line for the same item replaces an earlier one when read.
+    pub fn record_follow_up(
+        &mut self,
+        op: &OperationId,
+        statuses: &[(u32, DehydrationStatus)],
+    ) -> Result<(), JournalError> {
+        if statuses.is_empty() {
+            return Ok(());
+        }
+        let ts = now_ms();
+        let records: Vec<Record> = statuses
+            .iter()
+            .map(|&(item, status)| {
+                Record::FollowUp(FollowUpLine {
+                    op: op.clone(),
+                    item,
+                    ts,
+                    status,
+                })
+            })
             .collect();
         self.append(records)
     }

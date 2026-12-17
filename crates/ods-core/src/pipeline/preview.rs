@@ -138,6 +138,20 @@ pub enum PreviewWarning {
         /// The sources that could not be read.
         sources: Vec<SyncRootSource>,
     },
+    /// Make online-only: nothing of the selection can be made online-only.
+    NothingToMakeOnlineOnly,
+    /// Make online-only: the cloud service frees the space after unpinning, which can take a
+    /// while; files open in another program are freed after they are closed. Nothing is
+    /// deleted: opening a file downloads it again.
+    ProviderFreesLater,
+    /// Make online-only: pinned files ("always keep on this device") are included because
+    /// the user opted in; they will no longer be kept on this device.
+    PinnedIncluded {
+        /// Files.
+        items: u32,
+        /// Allocated bytes.
+        allocated: u64,
+    },
 }
 
 /// Aggregates of a preview for the UI.
@@ -251,7 +265,7 @@ pub struct Preview {
     pub summary: PreviewSummary,
 }
 
-fn page<T: Clone>(all: impl Iterator<Item = T>, offset: u32, limit: u32) -> Page<T> {
+pub(super) fn page<T: Clone>(all: impl Iterator<Item = T>, offset: u32, limit: u32) -> Page<T> {
     let all: Vec<T> = all.collect();
     let total = all.len();
     let start = (offset as usize).min(total);

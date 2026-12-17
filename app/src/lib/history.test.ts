@@ -36,6 +36,9 @@ const op = (over: Partial<OperationSummary> = {}): OperationSummary => ({
   restorable: 2,
   deletedPermanently: zero,
   deletedNotRecycled: zero,
+  repinnable: 0,
+  repinDownloads: zero,
+  followUp: null,
   ...over,
 });
 

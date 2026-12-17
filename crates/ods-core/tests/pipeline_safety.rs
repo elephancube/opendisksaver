@@ -2003,3 +2003,664 @@ fn executor_stop_ends_the_operation() {
         assert_eq!(stats.permanent_paths, u64::from(!stops), "{action:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Make online-only (§9, §10.3: pinned, excluded, unsynced, unknown, unregistered and denied
+// items are never processed)
+// ---------------------------------------------------------------------------------------------
+
+mod online {
+    use super::*;
+    use ods_core::online_only::mock::MockOnlineOnly;
+    use ods_core::online_only::{
+        DirEntry, OnlineOnlyError, OnlineOnlyOps, PinRecord, PinState, PlaceholderCheck,
+        PlaceholderStatus, UnpinPolicy, UnpinnedItem,
+    };
+    use ods_core::pipeline::mock::online_ops_from_scan;
+    use ods_core::pipeline::{
+        OnlineOnlyOptions, OnlinePlatform, execute_online_only, preview_online_only,
+    };
+
+    /// Fixed folders (parents before children): a supported registered root, an unregistered
+    /// root, a registered root of an unsupported service, a plain folder and a denied one.
+    const FIXED: &[&str] = &[
+        "Users",
+        "Users/Me",
+        "Users/Me/Sync",
+        "Users/Me/Dropbox",
+        "Users/Me/Box",
+        "Users/Me/plain",
+        "Windows",
+    ];
+    /// Index of `Users/Me/Sync` in the model (0 is the volume root).
+    const SYNC: usize = 3;
+    /// Index of `Windows` (denied; holds the other names of hardlinked files).
+    const WINDOWS: usize = 7;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ODir {
+        Plain,
+        Cloud,
+        Denied,
+        Junction,
+        Unexpanded,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OFile {
+        Local,
+        LocalUnpinned,
+        Pinned,
+        Excluded,
+        NotInSync,
+        Plain,
+        OnlineOnly,
+        Hardlinked,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OMut {
+        None,
+        Pin,
+        Exclude,
+        NotInSync,
+        NotPlaceholder,
+        Size,
+        Missing,
+        Moved,
+        ParentPinned,
+        Unpinned,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OFault {
+        None,
+        Intents,
+        CancelAfter(usize),
+        GoneAfterChecks(usize),
+    }
+
+    #[derive(Debug, Clone)]
+    struct OCase {
+        /// (parent selector, kind): parents are chosen among earlier folders.
+        dirs: Vec<(usize, ODir)>,
+        files: Vec<(usize, OFile, u64, OMut)>,
+        picks: Vec<usize>,
+        pick_root: bool,
+        allow_pinned: bool,
+        preview_dry: bool,
+        exec_dry: bool,
+        fault: OFault,
+    }
+
+    fn case() -> impl Strategy<Value = OCase> {
+        let dir = prop_oneof![
+            4 => Just(ODir::Plain),
+            4 => Just(ODir::Cloud),
+            1 => Just(ODir::Denied),
+            1 => Just(ODir::Junction),
+            1 => Just(ODir::Unexpanded),
+        ];
+        let file = prop_oneof![
+            6 => Just(OFile::Local),
+            1 => Just(OFile::LocalUnpinned),
+            2 => Just(OFile::Pinned),
+            1 => Just(OFile::Excluded),
+            1 => Just(OFile::NotInSync),
+            1 => Just(OFile::Plain),
+            1 => Just(OFile::OnlineOnly),
+            1 => Just(OFile::Hardlinked),
+        ];
+        let mutation = prop_oneof![
+            20 => Just(OMut::None),
+            1 => Just(OMut::Pin),
+            1 => Just(OMut::Exclude),
+            1 => Just(OMut::NotInSync),
+            1 => Just(OMut::NotPlaceholder),
+            1 => Just(OMut::Size),
+            1 => Just(OMut::Missing),
+            1 => Just(OMut::Moved),
+            1 => Just(OMut::ParentPinned),
+            1 => Just(OMut::Unpinned),
+        ];
+        let fault = prop_oneof![
+            10 => Just(OFault::None),
+            1 => Just(OFault::Intents),
+            1 => (0usize..4).prop_map(OFault::CancelAfter),
+            1 => (0usize..8).prop_map(OFault::GoneAfterChecks),
+        ];
+        (
+            prop::collection::vec((any::<usize>(), dir), 0..6),
+            prop::collection::vec((any::<usize>(), file, 1u64..5000, mutation), 1..24),
+            prop::collection::vec(any::<usize>(), 1..4),
+            prop::bool::weighted(0.5),
+            any::<bool>(),
+            prop::bool::weighted(0.1),
+            prop::bool::weighted(0.1),
+            fault,
+        )
+            .prop_map(
+                |(dirs, files, picks, pick_root, allow_pinned, preview_dry, exec_dry, fault)| {
+                    OCase {
+                        dirs,
+                        files,
+                        picks,
+                        pick_root,
+                        allow_pinned,
+                        preview_dry,
+                        exec_dry,
+                        fault,
+                    }
+                },
+            )
+    }
+
+    #[derive(Debug, Clone)]
+    enum Kind {
+        Dir(ODir),
+        File(OFile, u64, OMut),
+    }
+
+    #[derive(Debug, Clone)]
+    struct Node {
+        parent: usize,
+        name: String,
+        kind: Kind,
+        children: Vec<usize>,
+    }
+
+    struct OModel {
+        nodes: Vec<Node>,
+    }
+
+    impl OModel {
+        fn build(c: &OCase) -> Self {
+            let mut m = OModel {
+                nodes: vec![Node {
+                    parent: usize::MAX,
+                    name: String::new(),
+                    kind: Kind::Dir(ODir::Plain),
+                    children: vec![],
+                }],
+            };
+            for f in FIXED {
+                let (parent, name) = match f.rsplit_once('/') {
+                    Some((p, n)) => (1 + FIXED.iter().position(|x| x == &p).unwrap(), n),
+                    None => (0, *f),
+                };
+                m.add(parent, name.to_owned(), Kind::Dir(ODir::Plain));
+            }
+            // Generated folders and files land below the supported root most of the time.
+            let mut dirs: Vec<usize> = vec![SYNC, SYNC, SYNC, 4, 5, 6, 7];
+            for (i, &(sel, kind)) in c.dirs.iter().enumerate() {
+                let parent = dirs[sel % dirs.len()];
+                let name = match kind {
+                    ODir::Denied => "$RECYCLE.BIN".to_owned(),
+                    _ => format!("d{i}"),
+                };
+                if m.nodes[parent]
+                    .children
+                    .iter()
+                    .any(|&x| m.nodes[x].name == name)
+                {
+                    continue;
+                }
+                let id = m.add(parent, name, Kind::Dir(kind));
+                if matches!(kind, ODir::Plain | ODir::Cloud | ODir::Denied) {
+                    dirs.push(id);
+                }
+            }
+            for (i, &(sel, kind, size, mutation)) in c.files.iter().enumerate() {
+                let parent = dirs[sel % dirs.len()];
+                m.add(
+                    parent,
+                    format!("f{i}.doc"),
+                    Kind::File(kind, size, mutation),
+                );
+            }
+            m
+        }
+
+        fn add(&mut self, parent: usize, name: String, kind: Kind) -> usize {
+            let id = self.nodes.len();
+            self.nodes.push(Node {
+                parent,
+                name,
+                kind,
+                children: vec![],
+            });
+            self.nodes[parent].children.push(id);
+            id
+        }
+
+        fn mock(&self, i: usize) -> MockNode {
+            let n = &self.nodes[i];
+            let cloud = ReparseTag::cloud(6);
+            match n.kind {
+                Kind::Dir(k) => {
+                    let mut kids: Vec<MockNode> =
+                        n.children.iter().map(|&c| self.mock(c)).collect();
+                    if i == WINDOWS {
+                        // The other name of every `Hardlinked` file, in a denied folder.
+                        for (j, f) in self.nodes.iter().enumerate() {
+                            if let Kind::File(OFile::Hardlinked, size, _) = f.kind {
+                                kids.push(hardlink(
+                                    format!("twin{j}").as_str(),
+                                    20_000 + j as u128,
+                                    size,
+                                ));
+                            }
+                        }
+                    }
+                    match k {
+                        ODir::Plain | ODir::Denied => dir(n.name.as_str(), kids),
+                        ODir::Cloud => dir(n.name.as_str(), kids).reparse(cloud),
+                        ODir::Junction => junction(n.name.as_str()),
+                        ODir::Unexpanded => unexpanded(n.name.as_str()),
+                    }
+                }
+                Kind::File(k, size, _) => {
+                    let id = 10_000 + i as u128;
+                    let f = file(n.name.as_str(), size).fs_id(id);
+                    match k {
+                        OFile::Local => f.reparse(cloud),
+                        OFile::LocalUnpinned => f.reparse(cloud).attrs(FileAttrs::UNPINNED),
+                        OFile::Pinned => f.reparse(cloud).attrs(FileAttrs::PINNED),
+                        OFile::Excluded => f
+                            .reparse(cloud)
+                            .attrs(FileAttrs::PINNED | FileAttrs::UNPINNED),
+                        OFile::NotInSync => f.reparse(ReparseTag::cloud(2)),
+                        OFile::Plain => f,
+                        OFile::OnlineOnly => online_only(n.name.as_str(), size).fs_id(id),
+                        // Shares its id with a twin in `Windows`.
+                        OFile::Hardlinked => {
+                            hardlink(n.name.as_str(), 20_000 + i as u128, size).reparse(cloud)
+                        }
+                    }
+                }
+            }
+        }
+
+        fn tree(&self) -> MockNode {
+            self.mock(0)
+        }
+
+        /// The node was scanned (no link or online folder above it).
+        fn scanned(&self, i: usize) -> bool {
+            let mut p = self.nodes[i].parent;
+            while p != usize::MAX {
+                if let Kind::Dir(ODir::Junction | ODir::Unexpanded) = self.nodes[p].kind {
+                    return false;
+                }
+                p = self.nodes[p].parent;
+            }
+            true
+        }
+
+        fn path(&self, mut i: usize) -> String {
+            let mut parts = Vec::new();
+            while i != 0 {
+                parts.push(self.nodes[i].name.clone());
+                i = self.nodes[i].parent;
+            }
+            parts.reverse();
+            parts.join("\\")
+        }
+
+        /// The oracle: may file `i` be unpinned (the model only)?
+        fn may_unpin(&self, i: usize, c: &OCase, picked: &HashSet<usize>) -> bool {
+            let Kind::File(kind, _, mutation) = self.nodes[i].kind else {
+                return false;
+            };
+            let state_ok = match kind {
+                OFile::Local | OFile::LocalUnpinned => true,
+                OFile::Pinned => c.allow_pinned,
+                _ => false,
+            };
+            let unchanged = match mutation {
+                OMut::None | OMut::Unpinned => true,
+                // A pinned state (of the file or its folder) is accepted only together with
+                // the opt-in for a file that was itself pinned at scan time.
+                OMut::Pin | OMut::ParentPinned => kind == OFile::Pinned && c.allow_pinned,
+                _ => false,
+            };
+            if !state_ok || !unchanged {
+                return false;
+            }
+            let mut in_sync_root = false;
+            let mut covered = picked.contains(&i);
+            let mut p = self.nodes[i].parent;
+            while p != usize::MAX {
+                covered |= picked.contains(&p);
+                if p == SYNC {
+                    in_sync_root = true;
+                }
+                if let Kind::Dir(ODir::Denied | ODir::Junction | ODir::Unexpanded) =
+                    self.nodes[p].kind
+                {
+                    return false;
+                }
+                p = self.nodes[p].parent;
+            }
+            in_sync_root && covered
+        }
+    }
+
+    fn sync_roots() -> Vec<SyncRoot> {
+        let r = |rel: &str, provider: &str, registered: bool| SyncRoot {
+            path: TestScan::path(rel),
+            display_path: format!("C:\\{rel}"),
+            provider: provider.into(),
+            display_name: provider.into(),
+            registered,
+            source: if registered {
+                SyncRootSource::CloudFiles
+            } else {
+                SyncRootSource::DropboxInfo
+            },
+        };
+        vec![
+            r("Users/Me/Sync", "OneDrive", true),
+            r("Users/Me/Dropbox", "Dropbox", false),
+            r("Users/Me/Box", "Box", true),
+        ]
+    }
+
+    /// Records every call; checks durable intents before each `unpin_file`; injects faults.
+    struct Recorder<'a> {
+        inner: &'a MockOnlineOnly,
+        journal_dir: &'a Path,
+        cancel: &'a CancelToken,
+        fault: OFault,
+        checks: Mutex<usize>,
+        unpinned: Mutex<Vec<PathBuf>>,
+        errors: Mutex<Vec<String>>,
+    }
+
+    impl OnlineOnlyOps for Recorder<'_> {
+        fn check(&self, path: &Path) -> Result<PlaceholderCheck, OnlineOnlyError> {
+            let mut n = self.checks.lock().unwrap();
+            *n += 1;
+            if let OFault::GoneAfterChecks(k) = self.fault
+                && *n > k
+            {
+                return Err(OnlineOnlyError::Observe(ObserveError::VolumeGone));
+            }
+            drop(n);
+            self.inner.check(path)
+        }
+
+        fn unpin_file(
+            &self,
+            path: &Path,
+            policy: UnpinPolicy,
+        ) -> Result<UnpinnedItem, OnlineOnlyError> {
+            // A durable intent without a result must exist for this path right now.
+            let idx = JournalIndex::load(self.journal_dir);
+            let durable = idx.operations.iter().any(|o| {
+                o.kind == ActionKind::Unpin
+                    && o.items.iter().any(|i| {
+                        i.outcome.is_none()
+                            && i.intent.action == ActionKind::Unpin
+                            && Path::new(&i.intent.path) == path
+                    })
+            });
+            if !durable {
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("no durable intent for {}", path.display()));
+            }
+            let mut u = self.unpinned.lock().unwrap();
+            u.push(path.to_path_buf());
+            if let OFault::CancelAfter(k) = self.fault
+                && u.len() > k
+            {
+                self.cancel.cancel();
+            }
+            drop(u);
+            self.inner.unpin_file(path, policy)
+        }
+
+        fn repin(&self, path: &Path, record: &PinRecord) -> Result<(), OnlineOnlyError> {
+            self.errors
+                .lock()
+                .unwrap()
+                .push(format!("unexpected repin of {}", path.display()));
+            self.inner.repin(path, record)
+        }
+
+        fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, OnlineOnlyError> {
+            self.inner.list_dir(path)
+        }
+    }
+
+    fn apply(ops: &MockOnlineOnly, path: &Path, m: OMut) {
+        match m {
+            OMut::None => {}
+            OMut::Pin => ops.set_pin(path, PinState::Pinned),
+            OMut::Exclude => ops.set_pin(path, PinState::Excluded),
+            OMut::Unpinned => ops.set_pin(path, PinState::Unpinned),
+            _ => ops.edit(path, |n| {
+                if m == OMut::Missing {
+                    n.check = Err(OnlineOnlyError::Observe(ObserveError::NotFound));
+                    return;
+                }
+                let Ok(c) = &mut n.check else { return };
+                match m {
+                    OMut::NotInSync => {
+                        if let PlaceholderStatus::Placeholder(i) = &mut c.placeholder {
+                            i.in_sync = false;
+                        }
+                    }
+                    OMut::NotPlaceholder => c.placeholder = PlaceholderStatus::NotPlaceholder,
+                    OMut::Size => c.observed.size += 1,
+                    OMut::Moved => {
+                        c.observed.final_path = Some(TestScan::path("Users/Me/Dropbox/moved"));
+                    }
+                    OMut::ParentPinned => {
+                        c.parent_attrs = Some(FileAttrs::DIRECTORY | FileAttrs::PINNED);
+                    }
+                    _ => {}
+                }
+            }),
+        }
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    struct OStats {
+        cases: u64,
+        unpinning: u64,
+        unpinned: u64,
+        refused_stale: u64,
+    }
+
+    fn run(c: &OCase) -> Result<OStats, TestCaseError> {
+        let m = OModel::build(c);
+        let scan = TestScan::with(m.tree(), true, sync_roots(), TEST_RULES);
+        let ctx = scan.ctx();
+        // Picks: model nodes by index (folders and files), mapped to scan nodes.
+        let mut picked: HashSet<usize> = c.picks.iter().map(|p| p % m.nodes.len()).collect();
+        if c.pick_root {
+            picked.insert(SYNC);
+        }
+        let nodes: Vec<u32> = picked
+            .iter()
+            .filter(|&&i| m.scanned(i))
+            .map(|&i| scan.find(&m.path(i).replace('\\', "/")).0)
+            .collect();
+        let sel = Selection {
+            nodes,
+            rules: vec![],
+        };
+        let bulk = BulkThresholds {
+            count: u64::MAX,
+            bytes: u64::MAX,
+        };
+        let p = preview_online_only(
+            &ctx,
+            &sel,
+            OnlineOnlyOptions {
+                allow_pinned: c.allow_pinned,
+            },
+            &bulk,
+            c.preview_dry,
+        );
+        // 2. The preview never accepts what the scan already forbade.
+        for it in &p.items {
+            let i = (0..m.nodes.len())
+                .find(|&i| m.path(i) == it.path)
+                .ok_or_else(|| TestCaseError::fail(format!("unknown item {}", it.path)))?;
+            let mut scan_ok = c.clone();
+            // The scan-time view: ignore post-scan changes.
+            if let Kind::File(..) = m.nodes[i].kind {
+                scan_ok.files.iter_mut().for_each(|f| f.3 = OMut::None);
+            }
+            let ms = OModel::build(&scan_ok);
+            prop_assert!(
+                ms.may_unpin(i, &scan_ok, &picked),
+                "preview accepted a forbidden file {}",
+                it.path
+            );
+        }
+
+        let ops = online_ops_from_scan(&ctx);
+        for (i, n) in m.nodes.iter().enumerate() {
+            if let Kind::File(_, _, mu) = n.kind {
+                apply(&ops, Path::new(&m.path(i)), mu);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let journal = FaultyJournal::new(Journal::open(dir.path()).unwrap());
+        if c.fault == OFault::Intents {
+            journal.fail_at(JournalFault::Intents(0));
+        }
+        let cancel = CancelToken::new();
+        let rec = Recorder {
+            inner: &ops,
+            journal_dir: dir.path(),
+            cancel: &cancel,
+            fault: c.fault,
+            checks: Mutex::new(0),
+            unpinned: Mutex::new(Vec::new()),
+            errors: Mutex::new(Vec::new()),
+        };
+        let fs = MockFs::new();
+        let result = execute_online_only(
+            &ctx,
+            &p,
+            &ExecuteOptions {
+                dry_run: c.exec_dry,
+                ..Default::default()
+            },
+            OnlinePlatform {
+                ops: &rec,
+                space: &fs,
+            },
+            &journal,
+            &cancel,
+            &mut |_| {},
+        );
+        let errors = rec.errors.lock().unwrap().clone();
+        prop_assert!(errors.is_empty(), "{errors:?}");
+        let calls = rec.unpinned.lock().unwrap().clone();
+        let mut stats = OStats {
+            cases: 1,
+            ..OStats::default()
+        };
+        // 4. Dry runs never unpin.
+        if c.preview_dry || c.exec_dry {
+            prop_assert!(calls.is_empty(), "dry run unpinned {calls:?}");
+        }
+        // 6. Faults.
+        match c.fault {
+            OFault::Intents => prop_assert!(calls.is_empty(), "unpinned after a journal fault"),
+            OFault::CancelAfter(k) => prop_assert!(calls.len() <= k + 1, "{calls:?}"),
+            OFault::GoneAfterChecks(k) if k < p.items.len() => {
+                prop_assert!(calls.is_empty(), "unpinned after the volume vanished");
+            }
+            _ => {}
+        }
+        // 1. Only allowed files, each once.
+        let mut seen = HashSet::new();
+        for path in &calls {
+            prop_assert!(
+                seen.insert(path.clone()),
+                "unpinned twice: {}",
+                path.display()
+            );
+            let i = (0..m.nodes.len())
+                .find(|&i| Path::new(&m.path(i)) == path)
+                .ok_or_else(|| TestCaseError::fail("unknown path"))?;
+            prop_assert!(
+                m.may_unpin(i, c, &picked),
+                "forbidden file unpinned: {} ({:?})",
+                path.display(),
+                m.nodes[i].kind
+            );
+        }
+        // Stale items that the preview accepted were refused at execution.
+        let picked_stale = p.items.iter().any(|it| {
+            (0..m.nodes.len())
+                .find(|&i| m.path(i) == it.path)
+                .is_some_and(|i| !m.may_unpin(i, c, &picked))
+        });
+        if picked_stale && result.is_ok() {
+            stats.refused_stale = 1;
+        }
+        // Every unpinned file is journaled with its undo record.
+        if let Ok(exec) = &result
+            && !calls.is_empty()
+        {
+            let idx = JournalIndex::load(dir.path());
+            let op = idx
+                .operation(exec.report.summary.operation.as_ref().unwrap())
+                .unwrap();
+            for path in &calls {
+                let item = op
+                    .items
+                    .iter()
+                    .find(|i| Path::new(&i.intent.path) == path)
+                    .unwrap();
+                prop_assert!(
+                    matches!(
+                        item.outcome.as_ref().and_then(Outcome::pin_record),
+                        Some(r) if r.fs_id.is_some()
+                    ),
+                    "{}: {:?}",
+                    path.display(),
+                    item.outcome
+                );
+            }
+        }
+        stats.unpinning = u64::from(!calls.is_empty());
+        stats.unpinned = calls.len() as u64;
+        Ok(stats)
+    }
+
+    #[test]
+    fn online_only_never_unpins_forbidden_files() {
+        let config = Config {
+            source_file: Some(file!()),
+            ..Config::default()
+        };
+        let mut runner = TestRunner::new(config);
+        let total = RefCell::new(OStats::default());
+        let result = runner.run(&case(), |c| {
+            let s = run(&c)?;
+            let mut t = total.borrow_mut();
+            t.cases += s.cases;
+            t.unpinning += s.unpinning;
+            t.unpinned += s.unpinned;
+            t.refused_stale += s.refused_stale;
+            Ok(())
+        });
+        if let Err(e) = result {
+            panic!("{e}\n{runner}");
+        }
+        let t = total.into_inner();
+        eprintln!("online_only safety: {t:?}");
+        assert!(t.unpinning * 5 >= t.cases, "too few cases unpin: {t:?}");
+        assert!(t.refused_stale > 0, "no stale items generated: {t:?}");
+    }
+}

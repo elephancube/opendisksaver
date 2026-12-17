@@ -274,6 +274,7 @@ describe('bins and volumes', () => {
 describe('resultRows', () => {
   const t = (items: number) => ({ items, logical: items * 10, freed: 0 });
   const base: ExecutionSummary = {
+    action: 'recycle',
     operation: null,
     dryRun: false,
     status: 'completed',

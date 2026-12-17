@@ -85,10 +85,13 @@ impl ExecuteError {
     }
 }
 
-/// Checks the confirmations without doing anything (also enforced by [`execute`]).
-pub fn check_execute(preview: &Preview, opts: &ExecuteOptions) -> Result<(), ExecuteError> {
-    if let Some(bulk) = &preview.summary.bulk {
-        let Some(typed) = opts.typed_confirmation.as_deref() else {
+/// The typed bulk confirmation, if one is required.
+pub(super) fn check_bulk(
+    bulk: Option<&super::preview::BulkConfirmation>,
+    typed: Option<&str>,
+) -> Result<(), ExecuteError> {
+    if let Some(bulk) = bulk {
+        let Some(typed) = typed else {
             return Err(ExecuteError::ConfirmationRequired);
         };
         let typed = normalize_confirmation(typed);
@@ -99,6 +102,15 @@ pub fn check_execute(preview: &Preview, opts: &ExecuteOptions) -> Result<(), Exe
             return Err(ExecuteError::ConfirmationMismatch);
         }
     }
+    Ok(())
+}
+
+/// Checks the confirmations without doing anything (also enforced by [`execute`]).
+pub fn check_execute(preview: &Preview, opts: &ExecuteOptions) -> Result<(), ExecuteError> {
+    check_bulk(
+        preview.summary.bulk.as_ref(),
+        opts.typed_confirmation.as_deref(),
+    )?;
     if opts.permanent_delete.is_some() && !preview.summary.permanent_delete_offered {
         return Err(ExecuteError::PermanentDeleteNotOffered);
     }
@@ -170,14 +182,14 @@ pub enum StopCause {
 }
 
 impl StopCause {
-    fn not_run(self) -> NotRunReason {
+    pub(super) fn not_run(self) -> NotRunReason {
         match self {
             Self::Cancelled => NotRunReason::Cancelled,
             _ => NotRunReason::Aborted,
         }
     }
 
-    fn end_status(self) -> EndStatus {
+    pub(super) fn end_status(self) -> EndStatus {
         match self {
             Self::Cancelled => EndStatus::Cancelled,
             _ => EndStatus::Aborted,
@@ -243,6 +255,9 @@ pub struct SpaceChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionSummary {
+    /// The operation's kind: `recycle` (possibly with permanent deletes), `permanentDelete`
+    /// or `unpin` (make online-only).
+    pub action: ActionKind,
     /// Journal operation id (none when nothing was executed).
     pub operation: Option<OperationId>,
     /// Dry run.
@@ -501,6 +516,7 @@ pub fn execute(
     if plan.is_empty() {
         return Ok(finish(
             run,
+            ActionKind::Recycle,
             None,
             dry_run,
             None,
@@ -733,6 +749,7 @@ pub fn execute(
     }];
     Ok(finish(
         run,
+        kind,
         Some(id),
         dry_run,
         stop,
@@ -761,7 +778,7 @@ pub(crate) fn candidate(it: &super::select::ActionItem) -> RecycleCandidate {
 }
 
 /// Adds a short, path-free reason key ([`failure_key`]) to a failure without a message.
-fn with_failure_message(o: Outcome) -> Outcome {
+pub(super) fn with_failure_message(o: Outcome) -> Outcome {
     match o {
         Outcome::Failed {
             code,
@@ -774,8 +791,37 @@ fn with_failure_message(o: Outcome) -> Outcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     run: Run<'_>,
+    action: ActionKind,
+    operation: Option<OperationId>,
+    dry_run: bool,
+    stop: Option<StopCause>,
+    journal_complete: bool,
+    status: ExecStatus,
+    space: Vec<SpaceChange>,
+) -> ExecutionReport {
+    // Every index gets a result by construction (planned, skipped or not run).
+    let items: Vec<ItemResult> = run.results.into_iter().flatten().collect();
+    finish_items(
+        items,
+        action,
+        operation,
+        dry_run,
+        stop,
+        journal_complete,
+        status,
+        space,
+    )
+}
+
+/// Builds the report from the item results. Only recycled / deleted items are reported as
+/// removed nodes (an unpinned file stays where it is).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_items(
+    items: Vec<ItemResult>,
+    action: ActionKind,
     operation: Option<OperationId>,
     dry_run: bool,
     stop: Option<StopCause>,
@@ -784,6 +830,7 @@ fn finish(
     space: Vec<SpaceChange>,
 ) -> ExecutionReport {
     let mut s = ExecutionSummary {
+        action,
         operation,
         dry_run,
         status,
@@ -802,12 +849,13 @@ fn finish(
     };
     let mut by_reason: BTreeMap<String, (u32, u64)> = BTreeMap::new();
     let mut removed = Vec::new();
-    // Every index gets a result by construction (planned, skipped or not run).
-    let items: Vec<ItemResult> = run.results.into_iter().flatten().collect();
     for r in &items {
         match &r.outcome {
             Outcome::Succeeded { .. } => {
                 s.succeeded.add(r);
+                if r.action == ActionKind::Unpin {
+                    continue;
+                }
                 if r.outcome.is_deleted_not_recycled() {
                     s.deleted_permanently.add(r);
                     s.deleted_not_recycled.add(r);

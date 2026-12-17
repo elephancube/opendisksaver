@@ -607,3 +607,215 @@ fn real_recycle_bin_round_trip() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "payload");
     assert_eq!(summary(&js, &op).restorable, 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Undo of "make online-only" (pin again)
+// ---------------------------------------------------------------------------------------------
+
+mod repin_tests {
+    use ods_core::online_only::mock::{MockOnlineOnly, checks};
+    use ods_core::online_only::{
+        DirEntry, PinRecord, PlaceholderCheck, PlaceholderStatus, UnpinPolicy, UnpinnedItem,
+    };
+
+    use super::*;
+
+    /// Journals a completed unpin operation of `files` (`(path, pinned before)`) executed by
+    /// `ops`.
+    fn unpin_op(js: &JournalService, ops: &MockOnlineOnly, files: &[(&str, bool)]) -> OperationId {
+        for (k, (p, pinned)) in files.iter().enumerate() {
+            let id = 100 + k as u128;
+            ops.add(
+                *p,
+                if *pinned {
+                    checks::pinned(10, id)
+                } else {
+                    checks::local_in_sync(10, id)
+                },
+            );
+        }
+        js.with(|j| {
+            let mut op = j.begin_operation(ActionKind::Unpin, false)?;
+            let items = files
+                .iter()
+                .map(|(p, _)| intent(ActionKind::Unpin, p))
+                .collect();
+            let batch = j.write_intents(&mut op, items)?;
+            let outcomes = batch
+                .items()
+                .iter()
+                .zip(files)
+                .map(|(i, (_, pinned))| {
+                    let u = ops
+                        .unpin_file(
+                            Path::new(&i.path),
+                            UnpinPolicy {
+                                allow_pinned: *pinned,
+                            },
+                        )
+                        .unwrap();
+                    Outcome::unpinned(u.record)
+                })
+                .collect();
+            j.write_results(&mut op, batch, outcomes)?;
+            let id = op.id().clone();
+            j.end_operation(op, EndStatus::Completed)?;
+            Ok(id)
+        })
+        .unwrap()
+    }
+
+    fn pin_of(ops: &MockOnlineOnly, p: &str) -> PinState {
+        match ops.check(Path::new(p)).unwrap().placeholder {
+            PlaceholderStatus::Placeholder(i) => i.pin,
+            other => panic!("not a placeholder: {other:?}"),
+        }
+    }
+
+    fn st(r: &RepinReport) -> Vec<(u32, RepinStatus)> {
+        r.items
+            .iter()
+            .map(|i| (i.index, i.status.clone()))
+            .collect()
+    }
+
+    /// Delegates to a mock and checks, at every repin, that the journal already holds a
+    /// `repin` intent for that path without a result.
+    struct Checking<'a> {
+        inner: &'a MockOnlineOnly,
+        dir: PathBuf,
+    }
+
+    impl OnlineOnlyOps for Checking<'_> {
+        fn check(&self, path: &Path) -> Result<PlaceholderCheck, OnlineOnlyError> {
+            self.inner.check(path)
+        }
+        fn unpin_file(&self, _: &Path, _: UnpinPolicy) -> Result<UnpinnedItem, OnlineOnlyError> {
+            panic!("undo never unpins")
+        }
+        fn repin(&self, path: &Path, record: &PinRecord) -> Result<(), OnlineOnlyError> {
+            let index = JournalIndex::load(&self.dir);
+            let pending = index
+                .operations
+                .iter()
+                .filter(|o| o.kind == ActionKind::Repin)
+                .flat_map(|o| o.items.iter())
+                .any(|i| {
+                    Path::new(&i.intent.path) == path
+                        && i.outcome.is_none()
+                        && i.intent.related.is_some()
+                        && i.intent.fs_id == record.fs_id
+                });
+            assert!(pending, "repin without a durable intent: {path:?}");
+            self.inner.repin(path, record)
+        }
+        fn list_dir(&self, _: &Path) -> Result<Vec<DirEntry>, OnlineOnlyError> {
+            panic!("undo never lists folders")
+        }
+    }
+
+    #[test]
+    fn repin_restores_the_previous_state_write_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = JournalService::open(dir.path());
+        let ops = MockOnlineOnly::new();
+        let op = unpin_op(&js, &ops, &[("C:/s/a", false), ("C:/s/b", true)]);
+        assert_eq!(pin_of(&ops, "C:/s/a"), PinState::Unpinned);
+        let s = summary(&js, &op);
+        assert_eq!(s.repinnable, 2);
+        assert_eq!(s.repin_downloads.count, 1);
+
+        let rows = items(&js, &op, 0, 10).unwrap().items;
+        assert!(rows.iter().all(|r| r.repinnable && !r.restorable));
+        assert_eq!(rows[0].previous_pin, Some(PinState::Unspecified));
+        assert_eq!(rows[1].previous_pin, Some(PinState::Pinned));
+
+        let checking = Checking {
+            inner: &ops,
+            dir: dir.path().to_path_buf(),
+        };
+        let r = repin(&js, Some(&checking), &op, None, false).unwrap();
+        assert_eq!(
+            st(&r),
+            vec![(0, RepinStatus::Repinned), (1, RepinStatus::Repinned)]
+        );
+        assert!(!r.items[0].downloads && r.items[1].downloads);
+        assert_eq!(pin_of(&ops, "C:/s/a"), PinState::Unspecified);
+        assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Pinned);
+
+        let index = load_index(&js).unwrap();
+        let rop = index
+            .operation(r.repin_operation.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(rop.kind, ActionKind::Repin);
+        assert_eq!(
+            rop.items[1].intent.related.as_deref(),
+            Some(repin_ref(&op, 1).as_str())
+        );
+        // Not offered again.
+        assert_eq!(index.summary(&op).unwrap().repinnable, 0);
+        let again = repin(&js, Some(&ops), &op, Some(&[0]), false).unwrap();
+        assert_eq!(st(&again), vec![(0, RepinStatus::NotRepinnable)]);
+        assert!(again.repin_operation.is_none());
+    }
+
+    #[test]
+    fn repin_refuses_changed_files_and_dry_runs_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = JournalService::open(dir.path());
+        let ops = MockOnlineOnly::new();
+        let op = unpin_op(
+            &js,
+            &ops,
+            &[("C:/s/a", false), ("C:/s/b", false), ("C:/s/c", false)],
+        );
+
+        // Dry run: simulated, nothing changes, still offered.
+        let r = repin(&js, None, &op, None, true).unwrap();
+        assert!(r.dry_run);
+        assert!(r.items.iter().all(|i| i.status == RepinStatus::Simulated));
+        assert_eq!(pin_of(&ops, "C:/s/a"), PinState::Unpinned);
+        assert_eq!(summary(&js, &op).repinnable, 3);
+        assert_eq!(
+            repin(&js, None, &op, None, false).unwrap_err().code,
+            "history.unsupported"
+        );
+
+        // a: replaced by another file; b: the user pinned it since; c: gone.
+        ops.add("C:/s/a", checks::local_in_sync(10, 999));
+        ops.set_pin(Path::new("C:/s/b"), PinState::Pinned);
+        ops.edit(Path::new("C:/s/c"), |n| {
+            n.check = Err(OnlineOnlyError::Observe(
+                ods_core::pipeline::ObserveError::NotFound,
+            ))
+        });
+        let r = repin(&js, Some(&ops), &op, None, false).unwrap();
+        assert_eq!(
+            st(&r),
+            vec![
+                (
+                    0,
+                    RepinStatus::Refused {
+                        reason: "identityChanged".into()
+                    }
+                ),
+                (
+                    1,
+                    RepinStatus::Refused {
+                        reason: "pinChanged".into()
+                    }
+                ),
+                (
+                    2,
+                    RepinStatus::Refused {
+                        reason: "missing".into()
+                    }
+                ),
+            ]
+        );
+        assert_eq!(pin_of(&ops, "C:/s/a"), PinState::Unspecified);
+        assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Pinned);
+        // Final refusals are not offered again.
+        assert_eq!(summary(&js, &op).repinnable, 0);
+    }
+}

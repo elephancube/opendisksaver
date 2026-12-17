@@ -5,8 +5,8 @@
   import { codeMessage, PAGE_SIZE } from '../lib/preview';
   import ErrorBanner from './ErrorBanner.svelte';
 
-  /** Paged, filterable item results of a finished execution. */
-  let { previewId }: { previewId: number } = $props();
+  /** Paged, filterable item results of a finished execution (Recycle Bin or online-only). */
+  let { previewId, kind = 'recycle' }: { previewId: number; kind?: 'recycle' | 'unpin' } = $props();
 
   const FILTERS: ResultFilter[] = ['all', 'skipped', 'failed', 'notRun'];
 
@@ -21,12 +21,8 @@
     const gen = reset ? ++generation : generation;
     loading = true;
     try {
-      const page = await api.actionResultItems(
-        previewId,
-        filter,
-        reset ? 0 : rows.length,
-        PAGE_SIZE,
-      );
+      const fetch = kind === 'unpin' ? api.unpinResultItems : api.actionResultItems;
+      const page = await fetch(previewId, filter, reset ? 0 : rows.length, PAGE_SIZE);
       if (gen !== generation) return;
       rows = reset ? page.items : [...rows, ...page.items];
       total = page.total;
@@ -47,6 +43,7 @@
     const o = r.outcome;
     switch (o.status) {
       case 'succeeded':
+        if (r.action === 'unpin') return t('online.result.unpinnedItem');
         return o.deletedNotRecycled
           ? t('actions.result.deletedNotRecycledItem')
           : t('actions.result.succeededItem');

@@ -70,6 +70,29 @@ pub enum ExcludeReason {
     UnsupportedName,
     /// A folder with something below it that must not be acted on; see [`Excluded::blocker`].
     FolderNotActionable,
+    /// Make online-only: not inside a sync folder registered with the Cloud Files API whose
+    /// service supports it (§9.4).
+    NotInSupportedSyncRoot,
+    /// Make online-only: inside a sync folder that is not registered with the Cloud Files API
+    /// (§9.5: never touched).
+    UnregisteredSyncFolder,
+    /// Make online-only: pinned ("always keep on this device") and the user did not opt in
+    /// (§9.2).
+    Pinned,
+    /// Make online-only: excluded from sync.
+    CloudExcluded,
+    /// Make online-only: local changes not uploaded yet.
+    CloudNotInSync,
+    /// Make online-only: the sync state is unknown (treated as not in sync).
+    CloudStateUnknown,
+    /// Make online-only: already online-only (nothing to free).
+    AlreadyOnlineOnly,
+    /// Make online-only: the service of this sync folder is not supported yet.
+    ProviderNotSupported,
+    /// Make online-only: a file with several names (hardlinks).
+    Hardlinked,
+    /// Make online-only: a folder with no file that can be made online-only.
+    NoCandidates,
 }
 
 /// The first node below a rejected folder that blocked it.
@@ -266,7 +289,7 @@ pub fn select(ctx: &ScanContext<'_>, sel: &Selection) -> SelectionOutcome {
     out
 }
 
-fn depth(table: &NodeTable, mut id: NodeId) -> usize {
+pub(super) fn depth(table: &NodeTable, mut id: NodeId) -> usize {
     let mut d = 0;
     while table.parent(id).is_some() {
         d += 1;
@@ -275,7 +298,7 @@ fn depth(table: &NodeTable, mut id: NodeId) -> usize {
     d
 }
 
-fn has_ancestor_in(table: &NodeTable, id: NodeId, set: &HashSet<NodeId>) -> bool {
+pub(super) fn has_ancestor_in(table: &NodeTable, id: NodeId, set: &HashSet<NodeId>) -> bool {
     if set.is_empty() {
         return false;
     }
@@ -290,7 +313,7 @@ fn has_ancestor_in(table: &NodeTable, id: NodeId, set: &HashSet<NodeId>) -> bool
 }
 
 /// `true` if every name from the root down to `id` is valid UTF-8.
-fn representable(table: &NodeTable, mut id: NodeId) -> bool {
+pub(super) fn representable(table: &NodeTable, mut id: NodeId) -> bool {
     loop {
         if std::str::from_utf8(table.name_bytes(id)).is_err() {
             return false;
@@ -304,7 +327,7 @@ fn representable(table: &NodeTable, mut id: NodeId) -> bool {
 
 /// `true` if a name from the scan root (exclusive: its name is the mount path) down to `id`
 /// would be altered by Win32 path normalization or the shell.
-fn has_unsupported_name(table: &NodeTable, mut id: NodeId) -> bool {
+pub(super) fn has_unsupported_name(table: &NodeTable, mut id: NodeId) -> bool {
     while table.parent(id).is_some() {
         if win32_alters_name(&table.display_name(id)) {
             return true;
@@ -314,7 +337,7 @@ fn has_unsupported_name(table: &NodeTable, mut id: NodeId) -> bool {
     false
 }
 
-fn display(ctx: &ScanContext<'_>, id: NodeId) -> String {
+pub(super) fn display(ctx: &ScanContext<'_>, id: NodeId) -> String {
     path_of(ctx.tree, id).unwrap_or_default()
 }
 
@@ -376,7 +399,7 @@ fn excluded(ctx: &ScanContext<'_>, id: NodeId, (reason, deny): Block) -> Exclude
     }
 }
 
-fn is_multi_name(table: &NodeTable, id: NodeId) -> bool {
+pub(super) fn is_multi_name(table: &NodeTable, id: NodeId) -> bool {
     let f = table.flags(id);
     f.contains(NodeFlags::LINK_EXTRA)
         || f.contains(NodeFlags::HAS_EXTRA_NAMES)

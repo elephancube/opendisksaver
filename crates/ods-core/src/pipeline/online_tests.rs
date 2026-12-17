@@ -1,0 +1,892 @@
+//! Tests of "make online-only" through the pipeline ([`super::online`]) and its follow-up
+//! ([`super::follow_up`]) with the mocks.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::mock::{FaultyJournal, JournalFault, MockFs, TestScan, online_ops_from_scan};
+use super::*;
+use crate::attrs::{FileAttrs, ReparseTag};
+use crate::cloud::{DiscoveryWarning, SyncRoot, SyncRootSource};
+use crate::journal::{
+    ActionKind, EndStatus, IntentItem, Journal, JournalIndex, Outcome, repin_ref,
+};
+use crate::online_only::mock::MockOnlineOnly;
+use crate::online_only::{
+    DehydrationStatus, DirEntry, FailReason, OnlineOnlyError, OnlineOnlyOps, PendingReason,
+    PinRecord, PinState, PlaceholderCheck, PollConfig, Refusal, UnpinPolicy, UnpinnedItem,
+};
+use crate::scan::CancelToken;
+use crate::scan::mock::{MockNode, dir, file, online_only};
+use crate::settings::BulkThresholds;
+
+const OD: &str = r"Users\Me\OneDrive";
+
+fn local(name: &str, size: u64, id: u128) -> MockNode {
+    file(name, size).reparse(ReparseTag::cloud(6)).fs_id(id)
+}
+
+fn root(rel: &str, provider: &str, registered: bool) -> SyncRoot {
+    SyncRoot {
+        path: TestScan::path(rel),
+        display_path: format!("C:\\{}", rel.replace('/', "\\")),
+        provider: provider.into(),
+        display_name: provider.into(),
+        registered,
+        source: if registered {
+            SyncRootSource::CloudFiles
+        } else {
+            SyncRootSource::DropboxInfo
+        },
+    }
+}
+
+fn tree() -> MockNode {
+    let both = FileAttrs::PINNED | FileAttrs::UNPINNED;
+    dir(
+        "",
+        [dir(
+            "Users",
+            [dir(
+                "Me",
+                [
+                    dir(
+                        "OneDrive",
+                        [
+                            local("a.doc", 100, 1),
+                            local("b.doc", 200, 2),
+                            local("pinned.doc", 50, 3).attrs(FileAttrs::PINNED),
+                            local("excluded", 9, 4).attrs(both),
+                            file("ph", 20).reparse(ReparseTag::cloud(2)).fs_id(5),
+                            online_only("cloud", 1000).fs_id(6),
+                            file("plain", 4).fs_id(7),
+                            dir("sub", [local("c.doc", 300, 8)]).reparse(ReparseTag::cloud(6)),
+                            dir("$RECYCLE.BIN", [local("r", 1, 9)]),
+                        ],
+                    ),
+                    dir("Legacy", [local("d", 40, 10)]),
+                    dir("Box", [local("b", 30, 11)]),
+                    dir("docs", [file("x.tmp", 10).fs_id(12)]),
+                ],
+            )],
+        )],
+    )
+}
+
+fn sync() -> Vec<SyncRoot> {
+    vec![
+        root("Users/Me/OneDrive", "OneDrive", true),
+        root("Users/Me/Legacy", "Dropbox", false),
+        root("Users/Me/Box", "Box", true),
+    ]
+}
+
+fn scan() -> TestScan {
+    TestScan::with(tree(), true, sync(), super::mock::TEST_RULES)
+}
+
+fn unlimited() -> BulkThresholds {
+    BulkThresholds {
+        count: u64::MAX,
+        bytes: u64::MAX,
+    }
+}
+
+fn pick(t: &TestScan, paths: &[&str]) -> Selection {
+    Selection {
+        nodes: paths.iter().map(|p| t.find(p).0).collect(),
+        rules: Vec::new(),
+    }
+}
+
+fn od(name: &str) -> PathBuf {
+    PathBuf::from(format!(r"{OD}\{name}"))
+}
+
+fn options(allow_pinned: bool) -> OnlineOnlyOptions {
+    OnlineOnlyOptions { allow_pinned }
+}
+
+struct Run {
+    exec: Result<OnlineOnlyExecution, ExecuteError>,
+    dir: tempfile::TempDir,
+}
+
+fn run(
+    t: &TestScan,
+    p: &OnlineOnlyPreview,
+    ops: &dyn OnlineOnlyOps,
+    dry_run: bool,
+    cancel: &CancelToken,
+) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Mutex::new(Journal::open(dir.path()).unwrap());
+    let fs = MockFs::new();
+    fs.set_free(&[1000, 1600]);
+    let exec = execute_online_only(
+        &t.ctx(),
+        p,
+        &ExecuteOptions {
+            dry_run,
+            ..Default::default()
+        },
+        OnlinePlatform { ops, space: &fs },
+        &journal,
+        cancel,
+        &mut |_| {},
+    );
+    Run { exec, dir }
+}
+
+fn outcome_of<'a>(r: &'a ExecutionReport, path: &Path) -> &'a Outcome {
+    &r.items
+        .iter()
+        .find(|i| Path::new(&i.path) == path)
+        .unwrap_or_else(|| panic!("no result for {}", path.display()))
+        .outcome
+}
+
+fn skipped(reason: &str) -> Outcome {
+    Outcome::Skipped {
+        reason: reason.into(),
+    }
+}
+
+#[test]
+fn a_sync_root_folder_expands_to_its_candidates_only() {
+    let t = scan();
+    let ctx = t.ctx();
+    let sel = pick(
+        &t,
+        &[
+            "Users/Me/OneDrive",
+            "Users/Me/OneDrive/a.doc",
+            "Users/Me/Legacy/d",
+            "Users/Me/Box/b",
+            "Users/Me/docs/x.tmp",
+            "Users/Me/Legacy",
+            "Users/Me/docs",
+        ],
+    );
+    let p = preview_online_only(&ctx, &sel, options(false), &unlimited(), false);
+    let paths: Vec<&str> = p.items.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            r"Users\Me\OneDrive\a.doc",
+            r"Users\Me\OneDrive\b.doc",
+            r"Users\Me\OneDrive\sub\c.doc"
+        ]
+    );
+    let s = &p.summary;
+    assert_eq!((s.files, s.allocated, s.expected_freed), (3, 600, 600));
+    assert_eq!(s.merged, 1, "a.doc is inside the picked folder");
+    assert_eq!(s.pinned_available.files, 1);
+    assert_eq!(s.pinned_available.allocated, 50);
+    assert_eq!(s.pinned_included.files, 0);
+    assert_eq!(s.roots.len(), 1);
+    assert_eq!(s.roots[0].tally.allocated, 600);
+    let reason = |q: &str| t_reason(&p, t.find(q).0);
+    assert_eq!(
+        reason("Users/Me/Legacy/d"),
+        ExcludeReason::UnregisteredSyncFolder
+    );
+    assert_eq!(
+        reason("Users/Me/Legacy"),
+        ExcludeReason::UnregisteredSyncFolder
+    );
+    assert_eq!(
+        reason("Users/Me/Box/b"),
+        ExcludeReason::ProviderNotSupported
+    );
+    assert_eq!(
+        reason("Users/Me/docs/x.tmp"),
+        ExcludeReason::NotInSupportedSyncRoot
+    );
+    assert_eq!(
+        reason("Users/Me/docs"),
+        ExcludeReason::NotInSupportedSyncRoot
+    );
+    let below = |r: ExcludeReason| {
+        s.left_below
+            .iter()
+            .find(|c| c.reason == r)
+            .map_or(0, |c| c.items)
+    };
+    assert_eq!(below(ExcludeReason::Pinned), 1);
+    assert_eq!(below(ExcludeReason::CloudExcluded), 1);
+    assert_eq!(below(ExcludeReason::CloudNotInSync), 1);
+    assert_eq!(below(ExcludeReason::AlreadyOnlineOnly), 1);
+    assert_eq!(below(ExcludeReason::CloudStateUnknown), 1);
+    assert_eq!(below(ExcludeReason::Denied), 1);
+    assert!(
+        s.warnings
+            .iter()
+            .any(|w| matches!(w, PreviewWarning::ProviderFreesLater))
+    );
+    assert_eq!(p.rows(0, 10).items[0].root, "OneDrive");
+
+    // The opt-in adds the pinned file (only it).
+    let p = preview_online_only(&ctx, &sel, options(true), &unlimited(), false);
+    assert_eq!(p.summary.files, 4);
+    assert_eq!(p.summary.pinned_included.files, 1);
+    assert_eq!(p.summary.pinned_available.files, 0);
+    assert!(
+        p.items
+            .iter()
+            .any(|i| i.pinned && i.path.ends_with("pinned.doc"))
+    );
+    assert!(
+        p.summary
+            .warnings
+            .iter()
+            .any(|w| matches!(w, PreviewWarning::PinnedIncluded { items: 1, .. }))
+    );
+}
+
+fn pview(t: &TestScan, sel: &Selection) -> OnlineOnlyPreview {
+    preview_online_only(&t.ctx(), sel, options(false), &unlimited(), false)
+}
+
+fn t_reason(p: &OnlineOnlyPreview, node: u32) -> ExcludeReason {
+    p.excluded
+        .iter()
+        .find(|e| e.node == node)
+        .unwrap_or_else(|| panic!("node {node} not excluded"))
+        .reason
+}
+
+#[test]
+fn single_file_picks_follow_the_same_gates() {
+    let t = scan();
+    let sel = pick(
+        &t,
+        &[
+            "Users/Me/OneDrive/pinned.doc",
+            "Users/Me/OneDrive/excluded",
+            "Users/Me/OneDrive/ph",
+            "Users/Me/OneDrive/cloud",
+            "Users/Me/OneDrive/plain",
+            "Users/Me/OneDrive/$RECYCLE.BIN/r",
+            "Users/Me/OneDrive/$RECYCLE.BIN",
+            "Users/Me/OneDrive/sub/c.doc",
+        ],
+    );
+    let p = pview(&t, &sel);
+    assert_eq!(p.items.len(), 1);
+    let r = |q: &str| t_reason(&p, t.find(q).0);
+    assert_eq!(r("Users/Me/OneDrive/pinned.doc"), ExcludeReason::Pinned);
+    assert_eq!(
+        r("Users/Me/OneDrive/excluded"),
+        ExcludeReason::CloudExcluded
+    );
+    assert_eq!(r("Users/Me/OneDrive/ph"), ExcludeReason::CloudNotInSync);
+    assert_eq!(
+        r("Users/Me/OneDrive/cloud"),
+        ExcludeReason::AlreadyOnlineOnly
+    );
+    assert_eq!(
+        r("Users/Me/OneDrive/plain"),
+        ExcludeReason::CloudStateUnknown
+    );
+    assert_eq!(r("Users/Me/OneDrive/$RECYCLE.BIN/r"), ExcludeReason::Denied);
+    assert_eq!(r("Users/Me/OneDrive/$RECYCLE.BIN"), ExcludeReason::Denied);
+    // Nothing selected at all.
+    let p = pview(&t, &Selection::default());
+    assert!(p.items.is_empty());
+    assert!(
+        p.summary
+            .warnings
+            .iter()
+            .any(|w| matches!(w, PreviewWarning::NothingToMakeOnlineOnly))
+    );
+}
+
+#[test]
+fn execution_unpins_exactly_the_candidates_and_journals_undo_records() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let r = run(&t, &p, &ops, false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    assert_eq!(
+        ops.unpin_calls(),
+        [od("a.doc"), od("b.doc"), od(r"sub\c.doc")]
+    );
+    let s = &exec.report.summary;
+    assert_eq!(s.action, ActionKind::Unpin);
+    assert_eq!(s.status, ExecStatus::Completed);
+    assert_eq!(s.succeeded.items, 3);
+    assert_eq!(s.succeeded.freed, 600);
+    assert!(!s.recycled_needs_emptying);
+    assert!(s.journal_complete);
+    assert_eq!(s.space[0].before, Some(1000));
+    assert!(exec.report.removed.is_empty(), "unpinned files stay");
+    assert_eq!(exec.follow_up.len(), 3);
+    assert_eq!(
+        exec.follow_up.iter().map(|f| f.index).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(exec.follow_up[0].record.previous, PinState::Unspecified);
+
+    let idx = JournalIndex::load(r.dir.path());
+    let op = &idx.operations[0];
+    assert_eq!(op.kind, ActionKind::Unpin);
+    assert!(!op.dry_run);
+    assert_eq!(op.end.map(|e| e.1), Some(EndStatus::Completed));
+    assert_eq!(op.items.len(), 3);
+    for (i, f) in op.items.iter().zip(&exec.follow_up) {
+        assert_eq!(i.intent.action, ActionKind::Unpin);
+        assert_eq!(i.outcome.as_ref().unwrap().pin_record(), Some(&f.record));
+    }
+    let cands = idx.repin_candidates(&op.id);
+    assert_eq!(cands.len(), 3);
+    assert!(cands.iter().all(|c| !c.downloads()));
+    assert_eq!(idx.list_operations(0, 10).items[0].repinnable, 3);
+}
+
+#[test]
+fn a_dry_run_previews_the_same_and_unpins_nothing() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let sel = pick(&t, &["Users/Me/OneDrive"]);
+    let real = pview(&t, &sel);
+    let dry = preview_online_only(&t.ctx(), &sel, options(false), &unlimited(), true);
+    assert_eq!(real.items, dry.items);
+    assert_eq!(real.summary.expected_freed, dry.summary.expected_freed);
+    let r = run(&t, &dry, &ops, false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    assert!(ops.unpin_calls().is_empty());
+    assert_eq!(exec.report.summary.simulated.items, 3);
+    assert!(exec.follow_up.is_empty());
+    let idx = JournalIndex::load(r.dir.path());
+    assert!(idx.operations[0].dry_run);
+    // A real preview executed with the dry-run option set is a dry run too.
+    let r = run(&t, &real, &ops, true, &CancelToken::new());
+    assert!(r.exec.unwrap().report.summary.dry_run);
+    assert!(ops.unpin_calls().is_empty());
+}
+
+#[test]
+fn changes_after_the_scan_are_skipped_and_pinned_ones_need_the_opt_in() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    ops.edit(&od("a.doc"), |n| {
+        if let Ok(c) = &mut n.check {
+            c.observed.size = 101;
+        }
+    });
+    // The user pinned b.doc after the scan: refused even with the opt-in.
+    ops.set_pin(&od("b.doc"), PinState::Pinned);
+    ops.edit(&od(r"sub\c.doc"), |n| {
+        if let Ok(c) = &mut n.check
+            && let crate::online_only::PlaceholderStatus::Placeholder(i) = &mut c.placeholder
+        {
+            i.in_sync = false;
+        }
+    });
+    let p = preview_online_only(
+        &t.ctx(),
+        &pick(&t, &["Users/Me/OneDrive"]),
+        options(true),
+        &unlimited(),
+        false,
+    );
+    let r = run(&t, &p, &ops, false, &CancelToken::new());
+    let rep = r.exec.unwrap().report;
+    assert_eq!(ops.unpin_calls(), [od("pinned.doc")]);
+    assert_eq!(*outcome_of(&rep, &od("a.doc")), skipped("sizeChanged"));
+    assert_eq!(*outcome_of(&rep, &od("b.doc")), skipped("pinned"));
+    assert_eq!(*outcome_of(&rep, &od(r"sub\c.doc")), skipped("notInSync"));
+    let rec = outcome_of(&rep, &od("pinned.doc")).pin_record().unwrap();
+    assert_eq!(rec.previous, PinState::Pinned);
+    let idx = JournalIndex::load(r.dir.path());
+    let c = idx.repin_candidates(&idx.operations[0].id);
+    assert_eq!(c.len(), 1);
+    assert!(c[0].downloads(), "restoring PINNED downloads again");
+    assert_eq!(idx.list_operations(0, 1).items[0].repin_downloads.count, 1);
+}
+
+#[test]
+fn missing_moved_and_replaced_files_are_skipped() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    ops.edit(&od("a.doc"), |n| {
+        n.check = Err(OnlineOnlyError::Observe(ObserveError::NotFound))
+    });
+    ops.edit(&od("b.doc"), |n| {
+        if let Ok(c) = &mut n.check {
+            c.observed.final_path = Some(TestScan::path("Users/Me/elsewhere/b.doc"));
+        }
+    });
+    ops.edit(&od(r"sub\c.doc"), |n| {
+        if let Ok(c) = &mut n.check {
+            c.observed.fs_id = Some(crate::model::FsId(999));
+        }
+    });
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let rep = run(&t, &p, &ops, false, &CancelToken::new())
+        .exec
+        .unwrap()
+        .report;
+    assert!(ops.unpin_calls().is_empty());
+    assert_eq!(*outcome_of(&rep, &od("a.doc")), skipped("missing"));
+    assert_eq!(*outcome_of(&rep, &od("b.doc")), skipped("pathChanged"));
+    assert_eq!(
+        *outcome_of(&rep, &od(r"sub\c.doc")),
+        skipped("identityChanged")
+    );
+}
+
+/// Swaps the file between re-validation and `unpin_file`: another eligible placeholder gets
+/// the path just before it is unpinned.
+struct Swapping<'a>(&'a MockOnlineOnly);
+
+impl OnlineOnlyOps for Swapping<'_> {
+    fn check(&self, path: &Path) -> Result<PlaceholderCheck, OnlineOnlyError> {
+        self.0.check(path)
+    }
+    fn unpin_file(
+        &self,
+        path: &Path,
+        policy: UnpinPolicy,
+    ) -> Result<UnpinnedItem, OnlineOnlyError> {
+        self.0.edit(path, |n| {
+            if let Ok(c) = &mut n.check {
+                c.observed.fs_id = Some(crate::model::FsId(4242));
+            }
+        });
+        self.0.unpin_file(path, policy)
+    }
+    fn repin(&self, path: &Path, record: &PinRecord) -> Result<(), OnlineOnlyError> {
+        self.0.repin(path, record)
+    }
+    fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, OnlineOnlyError> {
+        self.0.list_dir(path)
+    }
+}
+
+#[test]
+fn a_file_swapped_right_before_unpinning_is_pinned_back() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive/a.doc"]));
+    let r = run(&t, &p, &Swapping(&ops), false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    assert_eq!(
+        *outcome_of(&exec.report, &od("a.doc")),
+        skipped("identityChanged")
+    );
+    assert!(exec.follow_up.is_empty());
+    let back = ops.check(&od("a.doc")).unwrap();
+    assert_eq!(back.info().unwrap().pin, PinState::Unspecified);
+}
+
+#[test]
+fn unpin_errors_are_reported_per_file() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    ops.edit(&od("a.doc"), |n| {
+        n.unpin_error = Some(OnlineOnlyError::Os {
+            op: crate::online_only::OsOp::SetPinState,
+            code: 32,
+        });
+    });
+    ops.edit(&od("b.doc"), |n| {
+        n.unpin_error = Some(OnlineOnlyError::Refused(Refusal::NotInSync));
+    });
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let exec = run(&t, &p, &ops, false, &CancelToken::new()).exec.unwrap();
+    assert_eq!(
+        *outcome_of(&exec.report, &od("a.doc")),
+        Outcome::Failed {
+            code: 32,
+            message: Some("inUse".into())
+        }
+    );
+    assert_eq!(
+        *outcome_of(&exec.report, &od("b.doc")),
+        skipped("notInSync")
+    );
+    assert!(matches!(
+        outcome_of(&exec.report, &od(r"sub\c.doc")),
+        Outcome::Succeeded { .. }
+    ));
+    assert_eq!(exec.follow_up.len(), 1);
+    assert_eq!(exec.follow_up[0].index, 2);
+}
+
+#[test]
+fn stops_journal_faults_and_discovery_warnings() {
+    let t = scan();
+    let sel = pick(&t, &["Users/Me/OneDrive"]);
+    // Volume gone during re-validation: nothing runs.
+    let ops = online_ops_from_scan(&t.ctx());
+    ops.edit(&od("b.doc"), |n| {
+        n.check = Err(OnlineOnlyError::Observe(ObserveError::VolumeGone));
+    });
+    let p = pview(&t, &sel);
+    let exec = run(&t, &p, &ops, false, &CancelToken::new()).exec.unwrap();
+    assert!(ops.unpin_calls().is_empty());
+    assert_eq!(exec.report.summary.status, ExecStatus::Aborted);
+    assert_eq!(exec.report.summary.stop, Some(StopCause::VolumeGone));
+    assert_eq!(exec.report.summary.not_run.items, 3);
+
+    // Cancelled before the first batch.
+    let ops = online_ops_from_scan(&t.ctx());
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let exec = run(&t, &p, &ops, false, &cancel).exec.unwrap();
+    assert!(ops.unpin_calls().is_empty());
+    assert_eq!(exec.report.summary.status, ExecStatus::Cancelled);
+
+    // Intents cannot be written: nothing runs.
+    let dir = tempfile::tempdir().unwrap();
+    let j = FaultyJournal::new(Journal::open(dir.path()).unwrap());
+    j.fail_at(JournalFault::Intents(0));
+    let fs = MockFs::new();
+    let exec = execute_online_only(
+        &t.ctx(),
+        &p,
+        &ExecuteOptions::default(),
+        OnlinePlatform {
+            ops: &ops,
+            space: &fs,
+        },
+        &j,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(ops.unpin_calls().is_empty());
+    assert_eq!(exec.report.summary.stop, Some(StopCause::JournalFailed));
+
+    // Discovery warnings: only a dry run.
+    let warn = DiscoveryWarning {
+        source: SyncRootSource::DropboxInfo,
+        message: "x".into(),
+    };
+    let tw = TestScan::build(
+        tree(),
+        true,
+        sync(),
+        super::mock::TEST_RULES,
+        &TestScan::locations(),
+        &[warn],
+    );
+    let sel = pick(&tw, &["Users/Me/OneDrive"]);
+    let p = preview_online_only(&tw.ctx(), &sel, options(false), &unlimited(), false);
+    assert!(p.summary.sync_discovery_incomplete);
+    let ops = online_ops_from_scan(&tw.ctx());
+    let r = run(&tw, &p, &ops, false, &CancelToken::new());
+    assert!(matches!(r.exec, Err(ExecuteError::SyncDiscoveryIncomplete)));
+    let r = run(&tw, &p, &ops, true, &CancelToken::new());
+    assert_eq!(r.exec.unwrap().report.summary.simulated.items, 3);
+    assert!(ops.unpin_calls().is_empty());
+}
+
+#[test]
+fn bulk_confirmation_and_consent_rules() {
+    let t = scan();
+    let sel = pick(&t, &["Users/Me/OneDrive"]);
+    let p = preview_online_only(
+        &t.ctx(),
+        &sel,
+        options(false),
+        &BulkThresholds { count: 2, bytes: 1 },
+        false,
+    );
+    assert_eq!(p.summary.bulk.as_ref().unwrap().expected, "3");
+    let ok = ExecuteOptions {
+        typed_confirmation: Some("3".into()),
+        ..Default::default()
+    };
+    assert!(check_execute_online(&p, &ok).is_ok());
+    assert!(matches!(
+        check_execute_online(&p, &ExecuteOptions::default()),
+        Err(ExecuteError::ConfirmationRequired)
+    ));
+    let consent = ExecuteOptions {
+        typed_confirmation: Some("3".into()),
+        permanent_delete: Some(PermanentDeleteConsent::granted_for_this_operation()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        check_execute_online(&p, &consent),
+        Err(ExecuteError::PermanentDeleteNotOffered)
+    ));
+    // A preview of another scan.
+    let other = TestScan::with(
+        dir("", [file("z", 1)]),
+        true,
+        Vec::new(),
+        super::mock::TEST_RULES,
+    );
+    let ops = MockOnlineOnly::new();
+    assert!(matches!(
+        run(&other, &p, &ops, false, &CancelToken::new()).exec,
+        Err(ExecuteError::StalePreview)
+    ));
+}
+
+#[test]
+fn follow_up_reports_freed_pending_and_failed_and_is_journaled() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let r = run(&t, &p, &ops, false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    let op = exec.report.summary.operation.clone().unwrap();
+    let cfg = PollConfig {
+        first_delay: Duration::from_secs(2),
+        interval: Duration::from_secs(10),
+        total: Duration::from_secs(60),
+    };
+    let mut f = FollowUp::new(
+        op.clone(),
+        exec.follow_up.clone(),
+        cfg,
+        Duration::ZERO,
+        Some(1000),
+    );
+    assert_eq!(f.next_due(), Some(Duration::from_secs(2)));
+    assert!(!f.poll_due(Duration::from_secs(1), &ops));
+    assert!(ops.provider_dehydrate(&od("a.doc")));
+    ops.set_pin(&od("b.doc"), PinState::Pinned);
+    assert!(f.poll_due(Duration::from_secs(2), &ops));
+    f.set_free_now(Some(1100));
+    let pr = f.progress();
+    assert_eq!(pr.freed.items, 1);
+    assert_eq!(pr.freed.allocated, 100);
+    assert_eq!(pr.failed.items, 1);
+    assert_eq!(pr.pending.items, 1);
+    assert_eq!(pr.awaiting_provider, 1);
+    assert_eq!((pr.free_before, pr.free_now), (Some(1000), Some(1100)));
+    assert!(!pr.finished);
+    assert_eq!(f.rows(FollowUpFilter::Pending, 0, 10).items[0].index, 2);
+    assert_eq!(
+        f.rows(FollowUpFilter::Failed, 0, 10).items[0].status,
+        DehydrationStatus::Failed(FailReason::PinChanged)
+    );
+    // The provider frees the last file: finished.
+    assert!(ops.provider_dehydrate(&od(r"sub\c.doc")));
+    assert!(f.poll_due(Duration::from_secs(12), &ops));
+    assert!(f.is_finished());
+    assert_eq!(f.progress().freed.items, 2);
+
+    let mut j = Journal::open(r.dir.path()).unwrap();
+    j.record_follow_up(&op, &f.final_statuses()).unwrap();
+    let idx = JournalIndex::load(r.dir.path());
+    let entry = idx.operation(&op).unwrap();
+    assert_eq!(entry.items[0].follow_up, Some(DehydrationStatus::Freed));
+    assert_eq!(
+        entry.items[1].follow_up,
+        Some(DehydrationStatus::Failed(FailReason::PinChanged))
+    );
+    let s = idx.summary(&op).unwrap();
+    let fu = s.follow_up.unwrap();
+    assert_eq!(
+        (fu.freed.count, fu.failed.count, fu.pending.count),
+        (2, 1, 0)
+    );
+    let page = idx.operation_items(&op, 0, 10).unwrap();
+    assert_eq!(page.items[2].follow_up, Some(DehydrationStatus::Freed));
+    let mut csv = Vec::new();
+    idx.write_csv(Some(&op), &mut csv).unwrap();
+    let csv = String::from_utf8(csv).unwrap();
+    assert!(csv.contains("previousPin=unspecified"));
+    assert!(csv.contains("failed:pinChanged"));
+}
+
+#[test]
+fn a_stopped_follow_up_keeps_pending_items_pending() {
+    let item = FollowUpItem {
+        index: 0,
+        node: 1,
+        path: "x".into(),
+        record: PinRecord {
+            previous: PinState::Unspecified,
+            fs_id: Some(crate::model::FsId(1)),
+            volume_serial: Some(7),
+            method: crate::online_only::UnpinMethod::PinState,
+        },
+        logical: 5,
+        allocated: 8,
+    };
+    let mut f = FollowUp::new(
+        crate::journal::OperationId("op".into()),
+        vec![item],
+        PollConfig::default(),
+        Duration::ZERO,
+        None,
+    );
+    f.stop();
+    assert!(f.is_finished());
+    assert!(f.progress().stopped);
+    assert!(!f.poll_due(Duration::from_secs(1000), &MockOnlineOnly::new()));
+    assert_eq!(
+        f.final_statuses(),
+        [(
+            0,
+            DehydrationStatus::Pending(PendingReason::AwaitingProvider)
+        )]
+    );
+}
+
+#[test]
+fn repinned_items_are_not_offered_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = Journal::open(tmp.path()).unwrap();
+    let rec = PinRecord {
+        previous: PinState::Pinned,
+        fs_id: Some(crate::model::FsId(5)),
+        volume_serial: Some(7),
+        method: crate::online_only::UnpinMethod::PinState,
+    };
+    let item = |path: &str| IntentItem {
+        action: ActionKind::Unpin,
+        path: path.into(),
+        canonical: None,
+        size: 10,
+        fs_id: rec.fs_id,
+        volume_serial: rec.volume_serial,
+        related: None,
+    };
+    let mut op = j.begin_operation(ActionKind::Unpin, false).unwrap();
+    let b = j
+        .write_intents(&mut op, vec![item("a"), item("b"), item("c")])
+        .unwrap();
+    j.write_results(
+        &mut op,
+        b,
+        vec![
+            Outcome::unpinned(rec),
+            Outcome::unpinned(rec),
+            Outcome::unpinned(rec),
+        ],
+    )
+    .unwrap();
+    let unpin_op = op.id().clone();
+    j.end_operation(op, EndStatus::Completed).unwrap();
+    let mut op = j.begin_operation(ActionKind::Repin, false).unwrap();
+    let repin = |idx: u32| IntentItem {
+        action: ActionKind::Repin,
+        related: Some(repin_ref(&unpin_op, idx)),
+        ..item("x")
+    };
+    let b = j
+        .write_intents(&mut op, vec![repin(0), repin(1), repin(2)])
+        .unwrap();
+    j.write_results(
+        &mut op,
+        b,
+        vec![
+            Outcome::succeeded(None),
+            skipped("pinChanged"),
+            skipped("osError"),
+        ],
+    )
+    .unwrap();
+    j.end_operation(op, EndStatus::Completed).unwrap();
+    let idx = JournalIndex::load(tmp.path());
+    let c = idx.repin_candidates(&unpin_op);
+    assert_eq!(c.iter().map(|c| c.index).collect::<Vec<_>>(), [2]);
+    assert_eq!(idx.summary(&unpin_op).unwrap().repinnable, 1);
+}
+
+#[test]
+fn an_interrupted_unpin_batch_is_reported_at_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    {
+        let mut j = Journal::open(tmp.path()).unwrap();
+        let mut op = j.begin_operation(ActionKind::Unpin, false).unwrap();
+        let _pending = j
+            .write_intents(
+                &mut op,
+                vec![IntentItem {
+                    action: ActionKind::Unpin,
+                    path: "p".into(),
+                    canonical: None,
+                    size: 42,
+                    fs_id: None,
+                    volume_serial: None,
+                    related: None,
+                }],
+            )
+            .unwrap();
+        // The process dies here: no results, no end.
+    }
+    let j = Journal::open(tmp.path()).unwrap();
+    let report = j.startup_scan();
+    assert_eq!(report.incomplete.len(), 1);
+    assert_eq!(report.incomplete[0].kind, ActionKind::Unpin);
+    assert_eq!(report.incomplete[0].pending_items, 1);
+    assert_eq!(report.incomplete[0].pending_bytes, 42);
+    // Nothing is offered for undo: the state of the item is unknown.
+    let idx = JournalIndex::load(tmp.path());
+    assert!(idx.repin_candidates(&idx.operations[0].id).is_empty());
+}
+
+#[test]
+fn unpin_records_round_trip_and_old_lines_still_read() {
+    let rec = PinRecord {
+        previous: PinState::Pinned,
+        fs_id: Some(crate::model::FsId(0x1234)),
+        volume_serial: Some(0xABCD),
+        method: crate::online_only::UnpinMethod::Attributes,
+    };
+    let s = serde_json::to_string(&Outcome::unpinned(rec)).unwrap();
+    assert_eq!(
+        s,
+        r#"{"status":"succeeded","unpin":{"previous":"pinned","fsId":"00000000000000000000000000001234","volumeSerial":43981,"method":"attributes"}}"#
+    );
+    let back: Outcome = serde_json::from_str(&s).unwrap();
+    assert_eq!(back.pin_record(), Some(&rec));
+    // A result written before unpin records existed.
+    let old: Outcome = serde_json::from_str(r#"{"status":"succeeded","recycleId":"$R1"}"#).unwrap();
+    assert_eq!(old, Outcome::succeeded(Some("$R1".into())));
+    assert!(old.pin_record().is_none());
+    // A malformed file id fails the record (and with it the line) instead of guessing.
+    assert!(
+        serde_json::from_str::<PinRecord>(
+            r#"{"previous":"pinned","fsId":"xyz","volumeSerial":1,"method":"pinState"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn every_non_candidate_is_refused_before_unpin_file() {
+    // Re-validation alone must stop these even if a stale preview claimed them: build the
+    // preview from a scan where they were candidates, then change the disk.
+    let t = scan();
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    for change in 0..6 {
+        let ops = online_ops_from_scan(&t.ctx());
+        let path = od("a.doc");
+        ops.edit(&path, |n| {
+            let Ok(c) = &mut n.check else { return };
+            match change {
+                0 => c.placeholder = crate::online_only::PlaceholderStatus::NotPlaceholder,
+                1 => c.observed.attrs |= FileAttrs::PINNED | FileAttrs::UNPINNED,
+                2 => c.parent_attrs = Some(FileAttrs::DIRECTORY | FileAttrs::PINNED),
+                3 => c.observed.reparse_tag = ReparseTag::MOUNT_POINT,
+                4 => {
+                    c.observed.final_path = Some(TestScan::path("Users/Me/Legacy/a.doc"));
+                }
+                _ => c.observed.final_path = Some(TestScan::path("Windows/a.doc")),
+            }
+        });
+        let rep = run(&t, &p, &ops, false, &CancelToken::new()).exec.unwrap();
+        assert!(
+            !ops.unpin_calls().contains(&path),
+            "change {change}: {:?}",
+            outcome_of(&rep.report, &path)
+        );
+        assert!(matches!(
+            outcome_of(&rep.report, &path),
+            Outcome::Skipped { .. }
+        ));
+    }
+}

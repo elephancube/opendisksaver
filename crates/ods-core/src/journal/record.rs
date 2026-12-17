@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::FsId;
+use crate::online_only::{DehydrationStatus, PinRecord};
 
 /// Version written into every journal line.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -44,6 +45,9 @@ pub enum ActionKind {
     HardlinkReplace,
     /// Undo: restore an item from the Recycle Bin.
     Restore,
+    /// Undo of `unpin`: restore the recorded pin state (`related` = `<op>#<item>` of the
+    /// unpin item). Older readers do not know this kind and skip such operations.
+    Repin,
 }
 
 /// How an operation ended.
@@ -95,6 +99,10 @@ pub enum Outcome {
         /// not know the field see a success without a Recycle Bin id (not restorable).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         deleted_not_recycled: bool,
+        /// An `unpin` item: the pin state before unpinning and the file identity, which undo
+        /// ("pin again") restores. Written only for unpin items; older readers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unpin: Option<PinRecord>,
     },
     /// Dry run: re-validation passed and the item would have been processed.
     Simulated,
@@ -128,6 +136,7 @@ impl Outcome {
         Self::Succeeded {
             recycle_id,
             deleted_not_recycled: false,
+            unpin: None,
         }
     }
 
@@ -136,6 +145,24 @@ impl Outcome {
         Self::Succeeded {
             recycle_id: None,
             deleted_not_recycled: true,
+            unpin: None,
+        }
+    }
+
+    /// An `unpin` item that was unpinned; `record` is what undo needs.
+    pub fn unpinned(record: PinRecord) -> Self {
+        Self::Succeeded {
+            recycle_id: None,
+            deleted_not_recycled: false,
+            unpin: Some(record),
+        }
+    }
+
+    /// The undo record of an unpinned item.
+    pub fn pin_record(&self) -> Option<&PinRecord> {
+        match self {
+            Self::Succeeded { unpin: Some(r), .. } => Some(r),
+            _ => None,
         }
     }
 
@@ -218,6 +245,7 @@ pub(crate) enum Record {
     Result(ResultLine),
     OpEnd(OpEndLine),
     Ack(AckLine),
+    FollowUp(FollowUpLine),
     /// A record type written by a newer version; ignored.
     #[serde(other)]
     Unknown,
@@ -278,6 +306,17 @@ pub(crate) struct OpEndLine {
 pub(crate) struct AckLine {
     pub op: OperationId,
     pub ts: i64,
+}
+
+/// The final state of an unpinned item after the dehydration follow-up (§9.3). Written after
+/// the operation, once per followed item; the last line for an item wins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FollowUpLine {
+    pub op: OperationId,
+    pub item: u32,
+    pub ts: i64,
+    pub status: DehydrationStatus,
 }
 
 impl IntentLine {

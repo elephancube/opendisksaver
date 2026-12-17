@@ -30,6 +30,12 @@ import type { PreviewHandle } from './bindings/PreviewHandle';
 import type { PreviewRow } from './bindings/PreviewRow';
 import type { ResultFilter } from './bindings/ResultFilter';
 import type { Selection } from './bindings/Selection';
+import type { FollowUpFilter } from './bindings/FollowUpFilter';
+import type { FollowUpRow } from './bindings/FollowUpRow';
+import type { OnlineOnlyRow } from './bindings/OnlineOnlyRow';
+import type { RepinReport } from './bindings/RepinReport';
+import type { UnpinEvent } from './bindings/UnpinEvent';
+import type { UnpinPreviewHandle } from './bindings/UnpinPreviewHandle';
 import { mockApi } from './api.mock';
 
 export type {
@@ -78,6 +84,15 @@ export type { VolumeBin } from './bindings/VolumeBin';
 export type { SyncRootSource } from './bindings/SyncRootSource';
 export type { CloudCaches } from './bindings/CloudCaches';
 export type { SyncRootSummary } from './bindings/SyncRootSummary';
+export type { FollowUpFilter, FollowUpRow, OnlineOnlyRow, RepinReport, UnpinEvent };
+export type { ExcludeReason } from './bindings/ExcludeReason';
+export type { UnpinPreviewHandle };
+export type { OnlineOnlySummary } from './bindings/OnlineOnlySummary';
+export type { FollowUpProgress } from './bindings/FollowUpProgress';
+export type { DehydrationStatus } from './bindings/DehydrationStatus';
+export type { RepinItemResult } from './bindings/RepinItemResult';
+export type { RepinStatus } from './bindings/RepinStatus';
+export type { PinState } from './bindings/PinState';
 
 /**
  * Backend API. Rejections are `{ code, params }` objects (see `errors.ts`); `scan.stale`
@@ -143,6 +158,11 @@ export interface Api {
   historyExportCsv(opId: OperationId | null): Promise<string>;
   /** Undo: restores items (`null`: all restorable) of `opId` from the Recycle Bin. */
   historyRestore(opId: OperationId, itemIds: number[] | null): Promise<RestoreReport>;
+  /**
+   * Undo of "make online-only": pins items (`null`: all repinnable) of `opId` again with their
+   * previous state. Restoring `pinned` downloads the file again (ask the user first).
+   */
+  historyRepin(opId: OperationId, itemIds: number[] | null): Promise<RepinReport>;
   /** Recycle Bin action: computes the preview of a selection (kept in the backend). */
   actionPreview(scanId: ScanId, selection: Selection): Promise<PreviewHandle>;
   /** A page of a preview's accepted items. */
@@ -173,6 +193,47 @@ export interface Api {
     offset: number,
     limit: number,
   ): Promise<Page<ItemResult>>;
+  /**
+   * "Make online-only": computes the preview of a selection (online-only candidates and
+   * folders in supported sync folders). Pinned files only with `allowPinned`.
+   */
+  unpinPreview(
+    scanId: ScanId,
+    selection: Selection,
+    allowPinned: boolean,
+  ): Promise<UnpinPreviewHandle>;
+  /** A page of the files of a "make online-only" preview. */
+  unpinPreviewItems(previewId: number, offset: number, limit: number): Promise<Page<OnlineOnlyRow>>;
+  /** A page of the excluded selections of a "make online-only" preview. */
+  unpinPreviewExcluded(previewId: number, offset: number, limit: number): Promise<Page<Excluded>>;
+  /**
+   * Executes a "make online-only" preview (at most once). `onEvent` receives progress, one
+   * `finished` / `failed` event and then, for a real run, `followUp` events until one is
+   * `finished`.
+   */
+  unpinExecute(
+    previewId: number,
+    typedConfirmation: string | null,
+    onEvent: (event: UnpinEvent) => void,
+  ): Promise<void>;
+  /** Requests cancellation of the running "make online-only" execution. */
+  unpinCancel(): Promise<void>;
+  /** A page of the item results of a finished "make online-only" execution. */
+  unpinResultItems(
+    previewId: number,
+    filter: ResultFilter,
+    offset: number,
+    limit: number,
+  ): Promise<Page<ItemResult>>;
+  /** A page of the followed files with their current state. */
+  unpinFollowUpItems(
+    previewId: number,
+    filter: FollowUpFilter,
+    offset: number,
+    limit: number,
+  ): Promise<Page<FollowUpRow>>;
+  /** Stops following an execution's files. */
+  unpinFollowUpCancel(previewId: number): Promise<void>;
 }
 
 /** Implementation backed by the Tauri commands. */
@@ -206,6 +267,7 @@ export const tauriApi: Api = {
     invoke<Page<HistoryItemRow>>('history_items', { opId, offset, limit }),
   historyExportCsv: (opId) => invoke<string>('history_export_csv', { opId }),
   historyRestore: (opId, itemIds) => invoke<RestoreReport>('history_restore', { opId, itemIds }),
+  historyRepin: (opId, itemIds) => invoke<RepinReport>('history_repin', { opId, itemIds }),
   actionPreview: (scanId, selection) =>
     invoke<PreviewHandle>('action_preview', { scanId, selection }),
   actionPreviewItems: (previewId, filter, offset, limit) =>
@@ -225,6 +287,23 @@ export const tauriApi: Api = {
   actionCancel: () => invoke<void>('action_cancel'),
   actionResultItems: (previewId, filter, offset, limit) =>
     invoke<Page<ItemResult>>('action_result_items', { previewId, filter, offset, limit }),
+  unpinPreview: (scanId, selection, allowPinned) =>
+    invoke<UnpinPreviewHandle>('unpin_preview', { scanId, selection, allowPinned }),
+  unpinPreviewItems: (previewId, offset, limit) =>
+    invoke<Page<OnlineOnlyRow>>('unpin_preview_items', { previewId, offset, limit }),
+  unpinPreviewExcluded: (previewId, offset, limit) =>
+    invoke<Page<Excluded>>('unpin_preview_excluded', { previewId, offset, limit }),
+  unpinExecute(previewId, typedConfirmation, onEvent) {
+    const channel = new Channel<UnpinEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>('unpin_execute', { previewId, typedConfirmation, onEvent: channel });
+  },
+  unpinCancel: () => invoke<void>('unpin_cancel'),
+  unpinResultItems: (previewId, filter, offset, limit) =>
+    invoke<Page<ItemResult>>('unpin_result_items', { previewId, filter, offset, limit }),
+  unpinFollowUpItems: (previewId, filter, offset, limit) =>
+    invoke<Page<FollowUpRow>>('unpin_follow_up_items', { previewId, filter, offset, limit }),
+  unpinFollowUpCancel: (previewId) => invoke<void>('unpin_follow_up_cancel', { previewId }),
 };
 
 /** `true` when running inside the Tauri webview (not a plain browser tab or a test). */

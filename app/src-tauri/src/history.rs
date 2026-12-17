@@ -16,6 +16,13 @@
 //!   sync folder. Undo holds the [`ExecutionGate`] shared with action executions, so it never
 //!   runs while files are being recycled or deleted.
 //!
+//! - **Undo of "make online-only"**: [`repin`] pins unpinned files again with the state they
+//!   had before (journaled `PinRecord`), using the same write-ahead protocol (a `repin`
+//!   operation, `related` = `<operation>#<item>`). The platform re-checks on the handle it
+//!   acts on that it is the same file (id + volume serial) and still `UNPINNED`; otherwise the
+//!   item is refused and nothing changes. Restoring `PINNED` makes the provider download the
+//!   file again (the UI warns before). Dry runs journal `simulated` and change nothing.
+//!
 //! CSV export writes into the user's Downloads folder under a new, unique name and returns the
 //! path. This needs no save-dialog plugin (no new dependency, permission or capability), and
 //! the app never overwrites an existing file.
@@ -31,8 +38,10 @@ use ods_core::cloud::SyncRoots;
 use ods_core::denylist::Denylist;
 use ods_core::journal::{
     ActionKind, EndStatus, HistoryItem, IntentItem, JournalIndex, OperationId, OperationSummary,
-    Outcome, RestoreCandidate, SKIP_NOT_IN_RECYCLE_BIN, StartupReport, utc_stamp,
+    Outcome, RepinCandidate, RestoreCandidate, SKIP_NOT_IN_RECYCLE_BIN, StartupReport, repin_ref,
+    utc_stamp,
 };
+use ods_core::online_only::{DehydrationStatus, OnlineOnlyError, OnlineOnlyOps, PinState};
 use ods_core::query::{MAX_PAGE, Page};
 use ods_core::recycle::{RecycleBin, RestoreCheck, RestoreError};
 use serde::Serialize;
@@ -96,6 +105,12 @@ pub struct HistoryItemRow {
     /// The item is in the Recycle Bin but undo for its action is not available yet
     /// (hardlink replacement, M5).
     pub undo_unsupported: bool,
+    /// `unpin` item that can be pinned again ("pin again").
+    pub repinnable: bool,
+    /// The state undo would restore (`unpin` items): `pinned` downloads the file again.
+    pub previous_pin: Option<PinState>,
+    /// `unpin` items: the state the dehydration follow-up found, if recorded.
+    pub follow_up: Option<DehydrationStatus>,
 }
 
 /// Result of restoring one item.
@@ -290,12 +305,18 @@ pub fn items(
         .operation_items(op, offset, limit.min(MAX_PAGE))
         .ok_or_else(|| err("history.unknownOperation"))?;
     let candidates: Vec<RestoreCandidate> = index.restore_candidates(op);
+    let repins: Vec<RepinCandidate> = index.repin_candidates(op);
     let items = page
         .items
         .into_iter()
         .map(|i: HistoryItem| {
             let c = candidates.iter().find(|c| c.index == i.index);
             let supported = c.is_some_and(|c| undo_supported(c.action));
+            let previous_pin = i
+                .outcome
+                .as_ref()
+                .and_then(Outcome::pin_record)
+                .map(|r| r.previous);
             HistoryItemRow {
                 index: i.index,
                 action: i.action,
@@ -304,6 +325,9 @@ pub fn items(
                 outcome: i.outcome,
                 restorable: supported,
                 undo_unsupported: c.is_some() && !supported,
+                repinnable: repins.iter().any(|r| r.index == i.index),
+                previous_pin,
+                follow_up: i.follow_up,
             }
         })
         .collect();
@@ -593,6 +617,210 @@ pub fn restore(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Undo of "make online-only" (pin again)
+// ---------------------------------------------------------------------------------------------
+
+/// Items per journal batch when pinning again.
+const REPIN_BATCH: usize = 1000;
+
+/// Result of pinning one item again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum RepinStatus {
+    /// The previous pin state was restored.
+    Repinned,
+    /// Dry run: would have been pinned again (nothing changed).
+    Simulated,
+    /// Left unchanged: another file has the path, the pin state changed since, the file is
+    /// gone, … (`reason` is the journal skip code).
+    Refused {
+        /// Skip code (`identityChanged`, `pinChanged`, `missing`, …).
+        reason: String,
+    },
+    /// The OS call failed.
+    Failed {
+        /// OS error code.
+        code: u32,
+    },
+    /// The item was not unpinned by this operation, or is already pinned again.
+    NotRepinnable,
+    /// Not attempted: recording in the journal failed before it.
+    NotRun,
+}
+
+/// Per-item result of [`repin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepinItemResult {
+    /// Index of the item in the original operation.
+    pub index: u32,
+    /// Path.
+    pub path: String,
+    /// Size at scan time.
+    pub size: u64,
+    /// The restored state was `pinned`: the provider downloads the file again.
+    pub downloads: bool,
+    /// What happened.
+    pub status: RepinStatus,
+}
+
+/// Result of [`repin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepinReport {
+    /// The `repin` operation written to the journal (`None` if nothing was attempted).
+    pub repin_operation: Option<OperationId>,
+    /// Dry run: nothing was changed.
+    pub dry_run: bool,
+    /// One entry per requested item, in item order.
+    pub items: Vec<RepinItemResult>,
+    /// Writing the journal failed part-way; later items were not attempted.
+    pub journal_error: bool,
+}
+
+/// What pinning one item again did: the journal outcome and the UI status.
+fn repin_one(ops: &dyn OnlineOnlyOps, c: &RepinCandidate, path: &str) -> (Outcome, RepinStatus) {
+    match ops.repin(Path::new(path), &c.record) {
+        Ok(()) => (Outcome::succeeded(None), RepinStatus::Repinned),
+        Err(OnlineOnlyError::Os { code, .. }) => (
+            Outcome::Failed {
+                code,
+                message: None,
+            },
+            RepinStatus::Failed { code },
+        ),
+        Err(e) => (
+            Outcome::Skipped {
+                reason: e.code().into(),
+            },
+            RepinStatus::Refused {
+                reason: e.code().into(),
+            },
+        ),
+    }
+}
+
+/// Undo of "make online-only": pins items of `op` again with their recorded previous state
+/// (`selection`: item indices; `None`: every repinnable item). `ops` may be `None` only for a
+/// dry run.
+///
+/// Write-ahead per batch: intents (flushed) → repin → results (flushed). The platform refuses
+/// an item whose file id / volume serial differ from the journaled record or whose pin state
+/// is no longer `UNPINNED`.
+pub fn repin(
+    journal: &JournalService,
+    ops: Option<&dyn OnlineOnlyOps>,
+    op: &OperationId,
+    selection: Option<&[u32]>,
+    dry_run: bool,
+) -> Result<RepinReport, ErrorPayload> {
+    let index = load_index(journal)?;
+    let entry = index
+        .operation(op)
+        .ok_or_else(|| err("history.unknownOperation"))?;
+    let candidates = index.repin_candidates(op);
+    let wanted: BTreeSet<u32> = match selection {
+        Some(ids) => ids.iter().copied().collect(),
+        None => candidates.iter().map(|c| c.index).collect(),
+    };
+    let mut results: Vec<RepinItemResult> = Vec::new();
+    let mut runnable: Vec<&RepinCandidate> = Vec::new();
+    for idx in wanted {
+        if let Some(c) = candidates.iter().find(|c| c.index == idx) {
+            runnable.push(c);
+        } else if let Some(i) = entry.items.iter().find(|i| i.index == idx) {
+            results.push(RepinItemResult {
+                index: idx,
+                path: i.intent.path.clone(),
+                size: i.intent.size,
+                downloads: false,
+                status: RepinStatus::NotRepinnable,
+            });
+        }
+    }
+    let mut report = RepinReport {
+        repin_operation: None,
+        dry_run,
+        items: Vec::new(),
+        journal_error: false,
+    };
+    if !runnable.is_empty() {
+        if !dry_run && ops.is_none() {
+            return Err(err("history.unsupported"));
+        }
+        let mut handle = journal.with(|j| j.begin_operation(ActionKind::Repin, dry_run))?;
+        report.repin_operation = Some(handle.id().clone());
+        let mut stopped = false;
+        for chunk in runnable.chunks(REPIN_BATCH) {
+            let row = |c: &RepinCandidate, status| RepinItemResult {
+                index: c.index,
+                path: c.path.clone(),
+                size: c.size,
+                downloads: c.downloads(),
+                status,
+            };
+            if stopped {
+                results.extend(chunk.iter().map(|c| row(c, RepinStatus::NotRun)));
+                continue;
+            }
+            let intents: Vec<IntentItem> = chunk
+                .iter()
+                .map(|c| IntentItem {
+                    action: ActionKind::Repin,
+                    path: c.path.clone(),
+                    canonical: c.canonical.clone(),
+                    size: c.size,
+                    fs_id: c.record.fs_id,
+                    volume_serial: c.record.volume_serial,
+                    related: Some(repin_ref(&c.op, c.index)),
+                })
+                .collect();
+            let batch = match journal.with(|j| j.write_intents(&mut handle, intents)) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(error = %e, "repin intent not recorded; stopping");
+                    stopped = true;
+                    report.journal_error = true;
+                    results.extend(chunk.iter().map(|c| row(c, RepinStatus::NotRun)));
+                    continue;
+                }
+            };
+            // Execute exactly the durable intents.
+            let (outcomes, statuses): (Vec<Outcome>, Vec<RepinStatus>) = chunk
+                .iter()
+                .zip(batch.items())
+                .map(|(c, it)| match (dry_run, ops) {
+                    (false, Some(ops)) => repin_one(ops, c, &it.path),
+                    _ => (Outcome::Simulated, RepinStatus::Simulated),
+                })
+                .unzip();
+            for (c, status) in chunk.iter().zip(statuses) {
+                results.push(row(c, status));
+            }
+            if let Err(e) = journal.with(|j| j.write_results(&mut handle, batch, outcomes)) {
+                tracing::warn!(error = %e, "repin results not recorded; stopping");
+                stopped = true;
+                report.journal_error = true;
+            }
+        }
+        let status = if stopped {
+            EndStatus::Aborted
+        } else {
+            EndStatus::Completed
+        };
+        if journal.with(|j| j.end_operation(handle, status)).is_err() {
+            report.journal_error = true;
+        }
+    }
+    results.sort_by_key(|r| r.index);
+    report.items = results;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------------------------
 
@@ -704,6 +932,41 @@ pub async fn history_restore(
             item_ids.as_deref(),
             dry_run,
             &RestoreGuards::platform(),
+        )
+    })
+    .await
+}
+
+/// Undo of "make online-only": pins items of `op_id` again (`item_ids` `null`: all of them).
+/// Respects the effective dry-run setting. Restoring `pinned` downloads the file again; the
+/// UI asks before.
+#[tauri::command]
+pub async fn history_repin(
+    app: AppHandle,
+    op_id: OperationId,
+    item_ids: Option<Vec<u32>>,
+) -> Result<RepinReport, ErrorPayload> {
+    blocking(app, move |app| {
+        let _permit = app
+            .state::<ExecutionGate>()
+            .try_acquire()
+            .ok_or_else(|| err("history.busy"))?;
+        let dry_run = dry_run_forced() || app.state::<SettingsStore>().get().dry_run;
+        let ops = if dry_run {
+            None
+        } else {
+            Some(
+                crate::online_actions::online_platform()
+                    .map_err(|_| err("history.unsupported"))?
+                    .0,
+            )
+        };
+        repin(
+            &app.state::<JournalService>(),
+            ops.as_deref(),
+            &op_id,
+            item_ids.as_deref(),
+            dry_run,
         )
     })
     .await

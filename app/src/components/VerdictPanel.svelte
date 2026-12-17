@@ -6,6 +6,7 @@
   import { groupsOf, syncFolderBytes } from '../lib/preview';
   import { results } from '../lib/stores/results.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
+  import OnlineOnlyPreview from './OnlineOnlyPreview.svelte';
   import RuleGroupList from './RuleGroupList.svelte';
 
   /**
@@ -32,6 +33,8 @@
   let error = $state<unknown>(null);
   let open = $state({ onlineOnly: false, safeToDelete: true, review: false });
   let caches = $state.raw<CloudCaches | null>(null);
+  /** The sync folder whose "make online-only" preview is open. */
+  let onlineNode = $state<number | null>(null);
 
   // Cloud caches outside sync folders (Google Drive streaming): information only, once.
   $effect(() => {
@@ -87,6 +90,10 @@
   const reviewGroups = $derived(groupsOf(groups, 'review'));
 </script>
 
+{#if onlineNode !== null}
+  <OnlineOnlyPreview nodes={[onlineNode]} onclose={() => (onlineNode = null)} />
+{/if}
+
 <section class="summary" aria-label={t('summary.heading')}>
   {#if error}
     <ErrorBanner {error} ondismiss={() => (error = null)} />
@@ -111,11 +118,10 @@
       {/if}
     </div>
 
-    <!-- 1. Online-only (cloud): information only until cloud support exists -->
+    <!-- 1. Online-only (cloud) -->
     <section class="cat v-onlineOnlyCandidate" aria-labelledby="cat-online">
       <header>
         <h3 id="cat-online">{t('summary.online.title')}</h3>
-        <span class="badge later">{t('summary.later')}</span>
       </header>
       <p class="body">{t('summary.online.body')}</p>
       <p class="muted">
@@ -145,6 +151,12 @@
                   <span class="muted">
                     {t('summary.online.pinned', { size: fmt.bytes(root.cloud.pinned.allocated) })}
                   </span>
+                {/if}
+                {#if root.node !== null && root.cloud.candidates.files + root.cloud.pinned.files > 0}
+                  {@const node = root.node}
+                  <button type="button" class="act" onclick={() => (onlineNode = node)}>
+                    {t('summary.online.make')}
+                  </button>
                 {/if}
               {:else}
                 <span class="muted">{t('verdicts.syncRoots.advice.useServiceSettings')}</span>
@@ -352,6 +364,9 @@
   }
   .later {
     opacity: 0.8;
+  }
+  .act {
+    font-size: 0.85rem;
   }
   .toggle {
     padding: 0.1rem 0;

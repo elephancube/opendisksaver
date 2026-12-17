@@ -10,6 +10,7 @@ import type {
 } from './api';
 import { actionMockControl, actionsMock } from './actions.mock';
 import { historyMock } from './history.mock';
+import { onlineMock } from './online.mock';
 
 const GB = 1024 ** 3;
 
@@ -99,6 +100,7 @@ const verdictSummary: VerdictSummary = {
       onlineOnlySupported: true,
       advice: 'onlineOnlyHere',
       foundInScan: true,
+      node: 30,
       tally: tally(10013, 8 * GB),
       cloud: {
         candidates: tally(800, 6 * GB),
@@ -169,6 +171,7 @@ const defaultSettings: Settings = {
     { name: 'Google AI Mode', url: 'https://www.google.com/search?udm=50&q={query}' },
   ],
   journal_retention_days: 90,
+  online_only_follow_up_minutes: 5,
 };
 let storedSettings = structuredClone(defaultSettings);
 const settingsView = (settings: Settings): SettingsView => ({
@@ -183,6 +186,7 @@ export const mockControl: { fallbackReason: string | null } = { fallbackReason: 
 export const mockApi: Api = {
   ...historyMock,
   ...actionsMock,
+  ...onlineMock,
   appInfo: () => Promise.resolve({ version: '0.0.0-mock', elevated: false, os: 'mock' }),
   listVolumes: () => Promise.resolve(structuredClone(volumes)),
   scanStart(_mountPath, fast, onProgress) {

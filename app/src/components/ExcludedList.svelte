@@ -4,8 +4,11 @@
   import { excludedMessages, PAGE_SIZE } from '../lib/preview';
   import ErrorBanner from './ErrorBanner.svelte';
 
-  /** Paged list of the selections a preview does not act on, with the translated reasons. */
-  let { previewId }: { previewId: number } = $props();
+  /**
+   * Paged list of the selections a preview does not act on, with the translated reasons.
+   * `kind` selects the preview type (Recycle Bin or "make online-only").
+   */
+  let { previewId, kind = 'recycle' }: { previewId: number; kind?: 'recycle' | 'unpin' } = $props();
 
   let rows = $state.raw<Excluded[]>([]);
   let total = $state(0);
@@ -17,7 +20,8 @@
     const gen = reset ? ++generation : generation;
     loading = true;
     try {
-      const page = await api.actionPreviewExcluded(previewId, reset ? 0 : rows.length, PAGE_SIZE);
+      const fetch = kind === 'unpin' ? api.unpinPreviewExcluded : api.actionPreviewExcluded;
+      const page = await fetch(previewId, reset ? 0 : rows.length, PAGE_SIZE);
       if (gen !== generation) return;
       rows = reset ? page.items : [...rows, ...page.items];
       total = page.total;

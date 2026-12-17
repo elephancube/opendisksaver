@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { api, type HistoryItemRow, type OperationSummary, type RestoreReport } from '../lib/api';
+  import {
+    api,
+    type HistoryItemRow,
+    type OperationSummary,
+    type RepinReport,
+    type RestoreReport,
+  } from '../lib/api';
   import ErrorBanner from './ErrorBanner.svelte';
   import {
     ITEM_PAGE,
@@ -14,6 +20,7 @@
     restoreTally,
   } from '../lib/history';
   import { fmt, t } from '../lib/i18n/index.svelte';
+  import { canRepin, followUpStatusMessage, repinStatusMessage, repinTally } from '../lib/online';
 
   let { op, onchanged }: { op: OperationSummary; onchanged: () => void } = $props();
 
@@ -25,11 +32,31 @@
   let error = $state<unknown>(null);
   let report = $state<RestoreReport | null>(null);
   let exported = $state<string | null>(null);
+  let repinReport = $state<RepinReport | null>(null);
+  /** "Pin again" waiting for confirmation: item ids (`null`: all) and whether it downloads. */
+  let confirmRepin = $state<{ ids: number[] | null; downloads: boolean } | null>(null);
 
   const undoable = $derived(canUndo(op));
   const counts = $derived(outcomeCounts(op));
   const permanent = $derived(permanentInMixed(op));
   const tally = $derived(report ? restoreTally(report) : null);
+  const repinnable = $derived(canRepin(op));
+  const repinDone = $derived(repinReport ? repinTally(repinReport) : null);
+
+  async function repin(itemIds: number[] | null) {
+    confirmRepin = null;
+    busy = true;
+    error = null;
+    try {
+      repinReport = await api.historyRepin(op.id, itemIds);
+      if (expanded) await loadItems(true);
+      onchanged();
+    } catch (e) {
+      error = e;
+    } finally {
+      busy = false;
+    }
+  }
 
   async function loadItems(reset: boolean) {
     loading = true;
@@ -93,6 +120,15 @@
           {busy ? t('history.undoing') : t('history.undoAll', { count: op.restorable })}
         </button>
       {/if}
+      {#if repinnable}
+        <button
+          type="button"
+          disabled={busy}
+          onclick={() => (confirmRepin = { ids: null, downloads: op.repinDownloads.count > 0 })}
+        >
+          {t('history.repinAll', { count: op.repinnable })}
+        </button>
+      {/if}
       <button type="button" onclick={toggle} aria-expanded={expanded}>
         {t(expanded ? 'history.hideItems' : 'history.showItems')}
       </button>
@@ -118,7 +154,44 @@
     {#if op.restorable > 0 && !op.dryRun}
       <span class="count">{t('history.count.restorable', { count: op.restorable })}</span>
     {/if}
+    {#if op.followUp}
+      <span class="count">
+        {t('history.count.followUp', {
+          freed: op.followUp.freed.count,
+          pending: op.followUp.pending.count,
+          failed: op.followUp.failed.count,
+        })}
+      </span>
+    {/if}
   </p>
+  {#if confirmRepin}
+    <div class="confirm" role="alertdialog" aria-label={t('history.repin.confirmTitle')}>
+      <p>{t('history.repin.confirm')}</p>
+      {#if confirmRepin.downloads}
+        <p class="problem">
+          {confirmRepin.ids
+            ? t('history.repin.downloadsOne')
+            : t('history.repin.downloads', {
+                count: op.repinDownloads.count,
+                size: fmt.bytes(op.repinDownloads.bytes),
+              })}
+        </p>
+      {/if}
+      <div class="actions">
+        <button type="button" onclick={() => (confirmRepin = null)}>
+          {t('history.repin.cancel')}
+        </button>
+        <button
+          type="button"
+          class="primary"
+          disabled={busy}
+          onclick={() => void repin(confirmRepin?.ids ?? null)}
+        >
+          {t('history.repin.go')}
+        </button>
+      </div>
+    </div>
+  {/if}
   {#if op.deletedNotRecycled.count > 0}
     <p class="problem" role="note">
       {t('history.deletedNotRecycled', { count: op.deletedNotRecycled.count })}
@@ -133,6 +206,34 @@
   {/if}
   {#if exported}
     <p class="status" role="status">{t('history.exported', { path: exported })}</p>
+  {/if}
+
+  {#if repinReport && repinDone}
+    <section class="report" aria-label={t('history.repin.heading')}>
+      <div class="report-head">
+        <strong>{t('history.repin.heading')}</strong>
+        <button type="button" onclick={() => (repinReport = null)}>
+          {t('history.restore.close')}
+        </button>
+      </div>
+      {#if repinReport.dryRun}
+        <p class="dry-note">{t('history.repin.dryRun')}</p>
+      {:else}
+        <p>{t('history.repin.summary', { done: repinDone.done, total: repinDone.total })}</p>
+      {/if}
+      {#if repinReport.journalError}
+        <p class="problem" role="alert">{t('history.restore.journalError')}</p>
+      {/if}
+      <ul class="results">
+        {#each repinReport.items as r (r.index)}
+          {@const m = repinStatusMessage(r.status)}
+          <li class:problem={r.status.kind !== 'repinned' && r.status.kind !== 'simulated'}>
+            <span class="path">{r.path}</span>
+            <span>{t(m.key, m.params)}</span>
+          </li>
+        {/each}
+      </ul>
+    </section>
   {/if}
 
   {#if report && tally}
@@ -187,11 +288,24 @@
               {#if reason}
                 <br /><small>{t(reason.key, reason.params)}</small>
               {/if}
+              {#if row.followUp}
+                {@const f = followUpStatusMessage(row.followUp)}
+                <br /><small>{t(f.key, f.params)}</small>
+              {/if}
             </td>
             <td>
               {#if row.restorable && !op.dryRun}
                 <button type="button" disabled={busy} onclick={() => void undo([row.index])}>
                   {t('history.undoItem')}
+                </button>
+              {:else if row.repinnable && !op.dryRun}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onclick={() =>
+                    (confirmRepin = { ids: [row.index], downloads: row.previousPin === 'pinned' })}
+                >
+                  {t('history.repinItem')}
                 </button>
               {:else if row.undoUnsupported}
                 <small>{t('history.undoUnsupported')}</small>
@@ -279,6 +393,18 @@
     margin: 0;
     font-size: 0.9rem;
     word-break: break-all;
+  }
+  .confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--border);
+    border-left: 4px solid #d97706;
+    border-radius: var(--radius);
+  }
+  .confirm p {
+    margin: 0;
   }
   .report {
     border: 1px solid var(--border);

@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::record::{ActionKind, EndStatus, OperationId, Outcome};
 use super::time::rfc3339;
 use super::{ItemEntry, JournalIndex, OperationEntry};
+use crate::online_only::{DehydrationStatus, PinRecord, PinState};
 use crate::query::Page;
 
 /// Count and bytes of items with one kind of outcome.
@@ -69,6 +70,28 @@ pub struct OperationSummary {
     pub pending: OutcomeTally,
     /// Items that can still be restored from the Recycle Bin (if the bin was not emptied).
     pub restorable: u32,
+    /// `unpin` operations: unpinned items that can still be pinned again ("undo").
+    pub repinnable: u32,
+    /// Of those, items that were pinned before ("always keep on this device"): pinning them
+    /// again makes the provider download them again.
+    pub repin_downloads: OutcomeTally,
+    /// `unpin` operations: the states recorded by the dehydration follow-up (`None` if no
+    /// follow-up was recorded, e.g. a dry run or the app ended first).
+    pub follow_up: Option<FollowUpTally>,
+}
+
+/// Items of an `unpin` operation by the state the dehydration follow-up found (§9.3).
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowUpTally {
+    /// The provider freed the local copy.
+    pub freed: OutcomeTally,
+    /// Not freed when the follow-up ended (open files are freed after they are closed).
+    pub pending: OutcomeTally,
+    /// Will not be freed (the file changed, was pinned again, or is gone).
+    pub failed: OutcomeTally,
 }
 
 /// One row of an operation's item list.
@@ -89,7 +112,50 @@ pub struct HistoryItem {
     pub size: u64,
     /// Result (`None`: intent without result).
     pub outcome: Option<Outcome>,
+    /// `unpin` items: the state the dehydration follow-up found, if recorded.
+    pub follow_up: Option<DehydrationStatus>,
 }
+
+/// Data to undo one unpinned item: pin it again with its recorded previous state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepinCandidate {
+    /// Operation the item belongs to.
+    pub op: OperationId,
+    /// Item index.
+    pub index: u32,
+    /// Display path.
+    pub path: String,
+    /// Canonical path, if recorded.
+    pub canonical: Option<String>,
+    /// Size at scan time.
+    pub size: u64,
+    /// What to restore, and the file identity to require.
+    pub record: PinRecord,
+}
+
+impl RepinCandidate {
+    /// Restoring the previous state downloads the file again ([`PinState::Pinned`]).
+    pub fn downloads(&self) -> bool {
+        self.record.previous == PinState::Pinned
+    }
+}
+
+/// The `related` value of a `repin` item: which unpin item it undoes.
+pub fn repin_ref(op: &OperationId, index: u32) -> String {
+    format!("{}#{index}", op.0)
+}
+
+/// Skip reasons of `repin` items after which the item is not offered for undo again: the file
+/// is gone or another one, or its pin state was changed by someone else (repinning would
+/// overwrite that choice).
+pub const SKIP_REPIN_FINAL: &[&str] = &[
+    "missing",
+    "identityChanged",
+    "identityUnknown",
+    "pinChanged",
+    "notPlaceholder",
+    "typeChanged",
+];
 
 /// Data to undo one recycled item (M3-08).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +199,56 @@ impl JournalIndex {
             .collect()
     }
 
+    /// Unpin items that were pinned again (or found final by a `repin` item), as
+    /// [`repin_ref`]s.
+    fn repinned_refs(&self) -> HashSet<&str> {
+        self.operations
+            .iter()
+            .flat_map(|o| o.items.iter())
+            .filter(|i| {
+                i.intent.action == ActionKind::Repin
+                    && match &i.outcome {
+                        Some(Outcome::Succeeded { .. }) => true,
+                        Some(Outcome::Skipped { reason }) => {
+                            SKIP_REPIN_FINAL.contains(&reason.as_str())
+                        }
+                        _ => false,
+                    }
+            })
+            .filter_map(|i| i.intent.related.as_deref())
+            .collect()
+    }
+
+    fn repinnable_in<'a>(
+        op: &'a OperationEntry,
+        done: &'a HashSet<&str>,
+    ) -> impl Iterator<Item = (&'a ItemEntry, &'a PinRecord)> + 'a {
+        op.items.iter().filter_map(move |i| {
+            let record = i.outcome.as_ref()?.pin_record()?;
+            (i.intent.action == ActionKind::Unpin
+                && !done.contains(repin_ref(&op.id, i.index).as_str()))
+            .then_some((i, record))
+        })
+    }
+
+    /// Unpinned items of an `unpin` operation that were not pinned again yet.
+    pub fn repin_candidates(&self, id: &OperationId) -> Vec<RepinCandidate> {
+        let done = self.repinned_refs();
+        let Some(op) = self.operation(id) else {
+            return Vec::new();
+        };
+        Self::repinnable_in(op, &done)
+            .map(|(i, record)| RepinCandidate {
+                op: op.id.clone(),
+                index: i.index,
+                path: i.intent.path.clone(),
+                canonical: i.intent.canonical.clone(),
+                size: i.intent.size,
+                record: *record,
+            })
+            .collect()
+    }
+
     fn restorable_in<'a>(
         op: &'a OperationEntry,
         restored: &'a HashSet<&str>,
@@ -155,12 +271,13 @@ impl JournalIndex {
     /// History list, newest first.
     pub fn list_operations(&self, offset: u32, limit: u32) -> Page<OperationSummary> {
         let restored = self.restored_ids();
+        let repinned = self.repinned_refs();
         let items = self
             .operations
             .iter()
             .skip(offset as usize)
             .take(limit as usize)
-            .map(|o| summarize(o, &restored))
+            .map(|o| summarize(o, &restored, &repinned))
             .collect();
         Page {
             items,
@@ -172,7 +289,9 @@ impl JournalIndex {
     /// Summary of one operation.
     pub fn summary(&self, id: &OperationId) -> Option<OperationSummary> {
         let restored = self.restored_ids();
-        self.operation(id).map(|o| summarize(o, &restored))
+        let repinned = self.repinned_refs();
+        self.operation(id)
+            .map(|o| summarize(o, &restored, &repinned))
     }
 
     /// Items of one operation in index order. `None` if the operation is unknown.
@@ -195,6 +314,7 @@ impl JournalIndex {
                 path: i.intent.path.clone(),
                 size: i.intent.size,
                 outcome: i.outcome.clone(),
+                follow_up: i.follow_up,
             })
             .collect();
         Some(Page {
@@ -251,6 +371,7 @@ impl JournalIndex {
                 "outcome",
                 "detail",
                 "recycle_id",
+                "follow_up",
             ],
         )?;
         let ops: Vec<&OperationEntry> = match op {
@@ -271,9 +392,12 @@ impl JournalIndex {
                             Outcome::Succeeded {
                                 recycle_id,
                                 deleted_not_recycled,
+                                unpin,
                             } => (
                                 if *deleted_not_recycled {
                                     "deletedNotRecycled".to_owned()
+                                } else if let Some(r) = unpin {
+                                    format!("previousPin={}", enum_name(&r.previous))
                                 } else {
                                     String::new()
                                 },
@@ -317,6 +441,7 @@ impl JournalIndex {
                         &outcome,
                         &detail,
                         &recycle,
+                        &i.follow_up.map(follow_up_name).unwrap_or_default(),
                     ],
                 )?;
             }
@@ -325,7 +450,20 @@ impl JournalIndex {
     }
 }
 
-fn summarize(o: &OperationEntry, restored: &HashSet<&str>) -> OperationSummary {
+/// `freed`, `pending:<reason>` or `failed:<reason>`.
+fn follow_up_name(s: DehydrationStatus) -> String {
+    match s {
+        DehydrationStatus::Freed => "freed".to_owned(),
+        DehydrationStatus::Pending(r) => format!("pending:{}", enum_name(&r)),
+        DehydrationStatus::Failed(r) => format!("failed:{}", enum_name(&r)),
+    }
+}
+
+fn summarize(
+    o: &OperationEntry,
+    restored: &HashSet<&str>,
+    repinned: &HashSet<&str>,
+) -> OperationSummary {
     let mut s = OperationSummary {
         id: o.id.clone(),
         kind: o.kind,
@@ -343,10 +481,21 @@ fn summarize(o: &OperationEntry, restored: &HashSet<&str>) -> OperationSummary {
         not_run: OutcomeTally::default(),
         pending: OutcomeTally::default(),
         restorable: 0,
+        repinnable: 0,
+        repin_downloads: OutcomeTally::default(),
+        follow_up: None,
     };
     for i in &o.items {
         let size = i.intent.size;
         s.total.add(size);
+        if let Some(f) = i.follow_up {
+            let t = s.follow_up.get_or_insert_with(FollowUpTally::default);
+            match f {
+                DehydrationStatus::Freed => t.freed.add(size),
+                DehydrationStatus::Pending(_) => t.pending.add(size),
+                DehydrationStatus::Failed(_) => t.failed.add(size),
+            }
+        }
         match &i.outcome {
             None => s.pending.add(size),
             Some(oc @ Outcome::Succeeded { .. }) => {
@@ -366,6 +515,12 @@ fn summarize(o: &OperationEntry, restored: &HashSet<&str>) -> OperationSummary {
     }
     s.restorable =
         u32::try_from(JournalIndex::restorable_in(o, restored).count()).unwrap_or(u32::MAX);
+    for (i, r) in JournalIndex::repinnable_in(o, repinned) {
+        s.repinnable = s.repinnable.saturating_add(1);
+        if r.previous == PinState::Pinned {
+            s.repin_downloads.add(i.intent.size);
+        }
+    }
     s
 }
 

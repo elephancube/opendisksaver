@@ -13,7 +13,7 @@
 //! ```
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -22,13 +22,15 @@ use super::{ActionJournal, RemovedNodes, ScanContext};
 use crate::aggregate::{AggregatedTree, SizeMode, aggregate};
 use crate::attrs::FileAttrs;
 use crate::canon::{CanonicalPath, node_path, node_paths};
-use crate::cloud::{SyncRoot, SyncRoots};
+use crate::cloud::{CloudFileState, SyncRoot, SyncRoots, cloud_file_state};
 use crate::denylist::{Denylist, SystemLocations};
 use crate::journal::{
     ActionKind, EndStatus, IntentItem, Journal, JournalError, OperationHandle, Outcome,
     PendingBatch,
 };
 use crate::model::{FileTime, FsId, NodeFlags, NodeId};
+use crate::online_only::mock::MockOnlineOnly;
+use crate::online_only::{PinState, PlaceholderCheck, PlaceholderInfo, PlaceholderStatus};
 use crate::query::path_of;
 use crate::rules::{PathVars, RuleSet, RuleSource};
 use crate::scan::mock::{MockNode, MockScanner, mock_volume};
@@ -237,6 +239,98 @@ impl FreeSpace for MockFs {
             st.free.front().copied()
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Online-only primitives as scanned
+// ---------------------------------------------------------------------------------------------
+
+/// A [`MockOnlineOnly`] whose items look exactly as `ctx`'s scan saw them: every file and
+/// folder with a Unicode path, observed with its scan attributes, size, last write time,
+/// volume serial, final path and file id (a missing scan id becomes `1_000_000 + node`), and
+/// the placeholder state its attributes imply ([`cloud_file_state`]): local in sync →
+/// unspecified (or unpinned) pin, in sync, all data on disk; pinned → pinned; excluded →
+/// excluded; not in sync → not in sync; online-only → no data on disk; unknown with a cloud
+/// tag → a placeholder in an unknown pin state, otherwise not a placeholder.
+pub fn online_ops_from_scan(ctx: &ScanContext<'_>) -> MockOnlineOnly {
+    let tree = ctx.tree;
+    let t = tree.table();
+    let serial = tree.volume().serial;
+    let ops = MockOnlineOnly::new();
+    for i in 0..tree.len() {
+        let id = NodeId(i as u32);
+        let flags = t.flags(id);
+        if flags.contains(NodeFlags::FOLDED_FILES) {
+            continue;
+        }
+        let Ok(path) = path_of(tree, id) else {
+            continue;
+        };
+        let is_dir = flags.contains(NodeFlags::IS_DIR);
+        let mut attrs = t.attrs(id);
+        if is_dir {
+            attrs |= FileAttrs::DIRECTORY;
+        }
+        let tag = t.reparse_tag(id);
+        let logical = t.logical(id);
+        let fs_id = t
+            .fs_id(id)
+            .filter(|f| *f != FsId::UNKNOWN)
+            .unwrap_or(FsId(1_000_000 + u128::from(id.0)));
+        let observed = Observed {
+            attrs,
+            reparse_tag: tag,
+            size: if is_dir { 0 } else { logical },
+            modified: t.times(id).modified,
+            fs_id: Some(fs_id),
+            volume_serial: Some(serial),
+            link_count: Some(t.link_count(id).unwrap_or(1)),
+            final_path: Some(node_path(t, ctx.root, id)),
+        };
+        let info = |pin, in_sync, on_disk| {
+            PlaceholderStatus::Placeholder(PlaceholderInfo {
+                pin,
+                in_sync,
+                on_disk_bytes: on_disk,
+                validated_bytes: on_disk,
+            })
+        };
+        let unpinned = attrs.contains(FileAttrs::UNPINNED);
+        let base = if unpinned {
+            PinState::Unpinned
+        } else {
+            PinState::Unspecified
+        };
+        let placeholder = if !tag.is_cloud() {
+            PlaceholderStatus::NotPlaceholder
+        } else if is_dir {
+            info(base, true, 0)
+        } else {
+            match cloud_file_state(attrs, tag) {
+                CloudFileState::LocalInSync => info(base, true, logical),
+                CloudFileState::Pinned => info(PinState::Pinned, true, logical),
+                CloudFileState::Excluded => info(PinState::Excluded, true, logical),
+                CloudFileState::NotInSync => info(base, false, logical),
+                CloudFileState::OnlineOnly => info(base, true, 0),
+                CloudFileState::Unknown => info(PinState::Other(9), false, logical),
+            }
+        };
+        let parent = t.parent(id);
+        let parent_attrs = if parent.is_some() {
+            Some(t.attrs(parent) | FileAttrs::DIRECTORY)
+        } else {
+            Some(FileAttrs::DIRECTORY)
+        };
+        ops.add(
+            PathBuf::from(path),
+            PlaceholderCheck {
+                observed,
+                placeholder,
+                parent_attrs,
+            },
+        );
+    }
+    ops
 }
 
 // ---------------------------------------------------------------------------------------------

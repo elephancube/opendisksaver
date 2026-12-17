@@ -184,6 +184,21 @@
         {/if}
       </fieldset>
 
+      <fieldset>
+        <legend>{t('settings.followUp.heading')}</legend>
+        <label>
+          <span>{t('settings.followUp.minutes')}</span>
+          <input type="number" step="1" bind:value={form.followUpMinutes} />
+          <span class="unit">{t('settings.unit.minutes')}</span>
+        </label>
+        <p class="hint">{t('settings.followUp.hint')}</p>
+        {#if errors.followUpMinutes}
+          <p class="error" role="alert">
+            {errorText('followUpMinutes', errors.followUpMinutes)}
+          </p>
+        {/if}
+      </fieldset>
+
       <div class="actions">
         <button type="submit" class="primary" disabled={!valid || busy}>
           {t('settings.save')}

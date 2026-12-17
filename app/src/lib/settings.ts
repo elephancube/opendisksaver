@@ -13,6 +13,7 @@ export interface SettingsForm {
   duplicateMinMiB: number;
   dryRun: boolean;
   journalRetentionDays: number;
+  followUpMinutes: number;
 }
 
 export type FormField = Exclude<keyof SettingsForm, 'language' | 'dryRun'>;
@@ -25,6 +26,7 @@ export const RANGES: Record<FormField, { min: number; max: number; integer: bool
   bulkSizeGiB: { min: 1 / 1024, max: 102_400, integer: false },
   duplicateMinMiB: { min: 1 / MIB, max: 1024 * 1024, integer: false },
   journalRetentionDays: { min: 1, max: 3650, integer: true },
+  followUpMinutes: { min: 1, max: 120, integer: true },
 };
 
 export type FieldError = 'required' | 'integer' | 'range';
@@ -39,6 +41,7 @@ export function toForm(s: Settings): SettingsForm {
     duplicateMinMiB: roundUnit(s.duplicate_min_size_bytes / MIB),
     dryRun: s.dry_run,
     journalRetentionDays: s.journal_retention_days,
+    followUpMinutes: s.online_only_follow_up_minutes,
   };
 }
 
@@ -55,6 +58,7 @@ export function fromForm(form: SettingsForm, base: Settings): Settings {
     duplicate_min_size_bytes: Math.round(form.duplicateMinMiB * MIB),
     dry_run: form.dryRun,
     journal_retention_days: form.journalRetentionDays,
+    online_only_follow_up_minutes: form.followUpMinutes,
   };
 }
 

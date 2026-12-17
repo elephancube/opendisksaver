@@ -41,4 +41,9 @@ ai_templates: Array<AiTemplate>,
 /**
  * Journal entries older than this many days may be deleted (spec 10.4).
  */
-journal_retention_days: number, };
+journal_retention_days: number, 
+/**
+ * After "make online-only", how long (minutes) the app follows whether the cloud
+ * service has freed the files (spec 9.3, default 5).
+ */
+online_only_follow_up_minutes: number, };
