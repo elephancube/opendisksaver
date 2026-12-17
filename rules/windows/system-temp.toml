@@ -1,0 +1,91 @@
+# Temporary and diagnostic data in Windows user locations.
+# `%SystemRoot%/Temp` lies inside the system denylist; the denylist carries an explicit
+# exception for it. Rules never override the denylist.
+schema_version = 1
+
+[[rule]]
+id = "win.temp.user"
+pattern = "%TEMP%/**"
+category = "SafeToDelete"
+risk = "medium"
+regenerable = false
+description = { en = "Your temporary folder. Files that are in use cannot be deleted; running installers or apps may still need recent files here.", ja = "ユーザーの一時フォルダです。使用中のファイルは削除できません。実行中のインストーラーやアプリが最近のファイルを使っていることがあります。" }
+tests = [
+  { path = "%TEMP%/tmp1234.tmp", expect = "match" },
+  { path = "%TEMP%/some folder/inner.dat", expect = "match" },
+  { path = "%LOCALAPPDATA%/Microsoft/Credentials/x", expect = "no-match" },
+  { path = "%USERPROFILE%/Documents/report.docx", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.temp.system"
+pattern = "%SystemRoot%/Temp/**"
+category = "SafeToDelete"
+risk = "medium"
+regenerable = false
+description = { en = "The system-wide temporary folder. Files in use cannot be deleted.", ja = "システム共通の一時フォルダです。使用中のファイルは削除できません。" }
+tests = [
+  { path = "%SystemRoot%/Temp/setup.log", expect = "match" },
+  { path = "%SystemRoot%/System32/config/SAM", expect = "no-match" },
+  { path = "%SystemRoot%/Tempfoo/x", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.crashdumps.user"
+pattern = "%LOCALAPPDATA%/CrashDumps/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = false
+description = { en = "Application crash dumps (.dmp). Only useful for debugging a crash, can be large.", ja = "アプリのクラッシュダンプ（.dmp）です。クラッシュの調査にしか使わず、サイズが大きくなることがあります。" }
+tests = [
+  { path = "%LOCALAPPDATA%/CrashDumps/app.exe.1234.dmp", expect = "match" },
+  { path = "%LOCALAPPDATA%/CrashDumpsExtra/app.dmp", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.wer.user"
+pattern = "%LOCALAPPDATA%/Microsoft/Windows/WER/{ReportArchive,ReportQueue,Temp}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = false
+description = { en = "Windows Error Reporting archives and queued reports for your account.", ja = "ユーザーごとのWindowsエラー報告のアーカイブと送信待ちレポートです。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Microsoft/Windows/WER/ReportArchive/AppCrash_x/Report.wer", expect = "match" },
+  { path = "%LOCALAPPDATA%/Microsoft/Windows/WER/settings.ini", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.thumbcache"
+pattern = "%LOCALAPPDATA%/Microsoft/Windows/Explorer/{thumbcache_*.db,iconcache_*.db}"
+category = "Review"
+risk = "low"
+regenerable = true
+description = { en = "Explorer thumbnail and icon caches. Explorer keeps them open, so they may not be deletable until Explorer restarts; they are rebuilt automatically.", ja = "エクスプローラーのサムネイル・アイコンのキャッシュです。エクスプローラーが使用中のため、再起動するまで削除できないことがあります。削除しても自動で作り直されます。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Microsoft/Windows/Explorer/thumbcache_256.db", expect = "match" },
+  { path = "%LOCALAPPDATA%/Microsoft/Windows/Explorer/ExplorerStartupLog.etl", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.inetcache.user"
+pattern = "%LOCALAPPDATA%/Microsoft/Windows/INetCache/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Windows internet cache used by Internet Explorer mode and some apps.", ja = "Internet Explorerモードや一部のアプリが使うWindowsのインターネットキャッシュです。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Microsoft/Windows/INetCache/IE/abc/image.png", expect = "match" },
+  { path = "%LOCALAPPDATA%/Microsoft/Windows/History/x", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.d3dscache.user"
+pattern = "%LOCALAPPDATA%/D3DSCache/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "DirectX shader cache. Games and apps rebuild it, possibly with a short stutter on first launch.", ja = "DirectXのシェーダーキャッシュです。ゲームやアプリが作り直します（初回起動時に少しもたつくことがあります）。" }
+tests = [
+  { path = "%LOCALAPPDATA%/D3DSCache/abcd/cache.idx", expect = "match" },
+  { path = "%LOCALAPPDATA%/Programs/D3DSCache.txt", expect = "no-match" },
+]

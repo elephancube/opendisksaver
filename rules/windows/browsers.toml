@@ -1,0 +1,69 @@
+# Browser caches. Only cache directories: never profiles, cookies, history, passwords,
+# bookmarks, extensions or local storage.
+schema_version = 1
+
+[[rule]]
+id = "win.browser.chrome.cache"
+pattern = "%LOCALAPPDATA%/Google/Chrome/User Data/*/{Cache,Code Cache,GPUCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Google Chrome page, script and GPU caches. Chrome rebuilds them as you browse; pages may load slightly slower once.", ja = "Google Chromeのページ・スクリプト・GPUのキャッシュです。閲覧中に自動で作り直されるため、削除しても問題ありません（一度だけ表示が少し遅くなることがあります）。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Default/Cache/Cache_Data/f_000001", expect = "match" },
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Profile 2/Code Cache/js/index", expect = "match" },
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Default/Cookies", expect = "no-match" },
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Default/History", expect = "no-match" },
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Default/Login Data", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.browser.edge.cache"
+pattern = "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/{Cache,Code Cache,GPUCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Microsoft Edge page, script and GPU caches. Edge rebuilds them as you browse.", ja = "Microsoft Edgeのページ・スクリプト・GPUのキャッシュです。閲覧中に自動で作り直されるため、削除しても問題ありません。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Microsoft/Edge/User Data/Default/Cache/Cache_Data/data_1", expect = "match" },
+  { path = "%LOCALAPPDATA%/Microsoft/Edge/User Data/Default/GPUCache/data_0", expect = "match" },
+  { path = "%LOCALAPPDATA%/Microsoft/Edge/User Data/Default/Bookmarks", expect = "no-match" },
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Default/Cache/f_1", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.browser.brave.cache"
+pattern = "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/{Cache,Code Cache,GPUCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Brave page, script and GPU caches. Brave rebuilds them as you browse.", ja = "Braveのページ・スクリプト・GPUのキャッシュです。閲覧中に自動で作り直されるため、削除しても問題ありません。" }
+tests = [
+  { path = "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/Default/Cache/Cache_Data/f_000010", expect = "match" },
+  { path = "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/Default/Preferences", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.browser.firefox.cache"
+pattern = "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/{cache2,startupCache,jumpListCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Firefox disk cache. It lives in the local (non-roaming) profile and is rebuilt as you browse.", ja = "Firefoxのディスクキャッシュです。閲覧中に自動で作り直されるため、削除しても問題ありません（ブックマークやパスワードは別の場所にあり、対象外です）。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/abcd1234.default-release/cache2/entries/ABCDEF", expect = "match" },
+  { path = "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/abcd1234.default-release/places.sqlite", expect = "no-match" },
+  { path = "%APPDATA%/Mozilla/Firefox/Profiles/abcd1234.default-release/places.sqlite", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.browser.chrome.shadercache"
+pattern = "%LOCALAPPDATA%/Google/Chrome/User Data/{ShaderCache,GrShaderCache,GraphiteDawnCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Chrome shader caches, rebuilt on demand.", ja = "Chromeのシェーダーキャッシュです。必要に応じて自動で作り直されます。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/ShaderCache/GPUCache/data_0", expect = "match" },
+  { path = "%LOCALAPPDATA%/Google/Chrome/User Data/Local State", expect = "no-match" },
+]

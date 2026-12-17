@@ -17,6 +17,9 @@ thiserror = "2"
 # TypeScript bindings for IPC types (MIT). `serde-compat` mirrors serde renames/tags.
 ts-rs = { version = "12", default-features = false, features = ["serde-compat", "no-serde-warnings"] }
 rayon = "1"
+# Rule DB: glob matching (Unlicense OR MIT) and TOML parsing (MIT OR Apache-2.0).
+globset = "0.4"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tempfile = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Length-prefixed IPC frames between the MFT helper and the UI (MIT OR Apache-2.0).

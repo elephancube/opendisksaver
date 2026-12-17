@@ -10,6 +10,7 @@ pub mod canon;
 pub mod denylist;
 pub mod model;
 pub mod query;
+pub mod rules;
 pub mod scan;
 pub mod traversal;
 pub mod volume;

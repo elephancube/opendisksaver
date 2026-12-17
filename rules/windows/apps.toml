@@ -1,0 +1,86 @@
+# Caches of common applications. Only pure caches: never accounts, settings or user content.
+schema_version = 1
+
+[[rule]]
+id = "win.app.discord.cache"
+pattern = "%APPDATA%/discord/{Cache,Code Cache,GPUCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Discord caches, rebuilt while the app runs.", ja = "Discordのキャッシュです。アプリの実行中に作り直されます。" }
+tests = [
+  { path = "%APPDATA%/discord/Cache/Cache_Data/f_000001", expect = "match" },
+  { path = "%APPDATA%/discord/Local Storage/leveldb/000003.log", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.app.slack.cache"
+pattern = "%APPDATA%/Slack/{Cache,Code Cache,GPUCache,Service Worker/CacheStorage}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Slack caches, downloaded again when needed.", ja = "Slackのキャッシュです。必要に応じて再ダウンロードされます。" }
+tests = [
+  { path = "%APPDATA%/Slack/Service Worker/CacheStorage/abc/1", expect = "match" },
+  { path = "%APPDATA%/Slack/storage/root-state.json", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.app.spotify.storage"
+pattern = "%LOCALAPPDATA%/Spotify/Storage/**"
+category = "Review"
+risk = "medium"
+regenerable = true
+description = { en = "Spotify's local cache, which may include songs downloaded for offline listening.", ja = "Spotifyのローカルキャッシュです。オフライン再生用にダウンロードした曲が含まれている場合があります。" }
+tests = [
+  { path = "%LOCALAPPDATA%/Spotify/Storage/ab/abcdef.file", expect = "match" },
+  { path = "%LOCALAPPDATA%/Spotify/prefs", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.app.steam.shadercache"
+pattern = "**/steamapps/shadercache/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Steam precompiled shader caches, regenerated or re-downloaded by Steam.", ja = "Steamのシェーダーキャッシュです。Steamが再生成または再ダウンロードします。" }
+tests = [
+  { path = "D:/SteamLibrary/steamapps/shadercache/730/a.bin", expect = "match" },
+  { path = "D:/SteamLibrary/steamapps/common/Game/game.exe", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.app.adobe.mediacache"
+pattern = "%APPDATA%/Adobe/Common/{Media Cache,Media Cache Files,Peak Files}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "Adobe Premiere/After Effects media cache and peak files. Regenerated when projects are opened; re-indexing can take a while.", ja = "Adobe Premiere / After Effectsのメディアキャッシュとピークファイルです。プロジェクトを開くと再生成されます（再作成に時間がかかることがあります）。" }
+tests = [
+  { path = "%APPDATA%/Adobe/Common/Media Cache Files/clip.mpgindex", expect = "match" },
+  { path = "%APPDATA%/Adobe/Common/Plug-ins/x.dll", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.gpu.nvidia.shadercache"
+pattern = "%LOCALAPPDATA%/NVIDIA/{DXCache,GLCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "NVIDIA driver shader caches, rebuilt by games and apps.", ja = "NVIDIAドライバーのシェーダーキャッシュです。ゲームやアプリが作り直します。" }
+tests = [
+  { path = "%LOCALAPPDATA%/NVIDIA/DXCache/abc.toc", expect = "match" },
+  { path = "%LOCALAPPDATA%/NVIDIA/NvBackend/x", expect = "no-match" },
+]
+
+[[rule]]
+id = "win.gpu.amd.shadercache"
+pattern = "%LOCALAPPDATA%/AMD/{DxCache,GLCache,VkCache,DxcCache}/**"
+category = "SafeToDelete"
+risk = "low"
+regenerable = true
+description = { en = "AMD driver shader caches, rebuilt by games and apps.", ja = "AMDドライバーのシェーダーキャッシュです。ゲームやアプリが作り直します。" }
+tests = [
+  { path = "%LOCALAPPDATA%/AMD/DxCache/abc.bin", expect = "match" },
+  { path = "%LOCALAPPDATA%/AMD/CN/config.json", expect = "no-match" },
+]
