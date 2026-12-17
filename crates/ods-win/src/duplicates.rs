@@ -14,8 +14,10 @@
 //!    size, last write time and file id. A `RECALL_ON_OPEN` file is thus never opened for
 //!    data.
 //! 3. The data handle: `GENERIC_READ`, sharing read, write and delete (other programs are not
-//!    blocked; changes are detected instead), `FILE_FLAG_SEQUENTIAL_SCAN` and
-//!    `FILE_FLAG_OPEN_REPARSE_POINT` (never follows a link that replaced the file). The same
+//!    blocked; changes are detected instead), `FILE_FLAG_SEQUENTIAL_SCAN`,
+//!    `FILE_FLAG_OPEN_REPARSE_POINT` (never follows a link that replaced the file) and
+//!    `FILE_FLAG_OPEN_NO_RECALL` (a file that became a placeholder after the checks above is
+//!    not recalled: the read fails instead). The same
 //!    checks run again on this handle, and its file id must equal the first handle's (the
 //!    same file).
 //! 4. After reading, [`ContentFile::verify_unchanged`] re-reads size and last write time on
@@ -37,7 +39,7 @@ use ods_core::duplicates::{
 use ods_core::pipeline::{ObserveError, Observed};
 use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    CreateFileW, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING,
 };
@@ -150,7 +152,7 @@ impl ContentReader for WinContentReader {
         let data = open(
             path,
             GENERIC_READ.0,
-            FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
         )?;
         let second = observe_handle(&data).map_err(from_observe)?;
         check(&second, expect)?;

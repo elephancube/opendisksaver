@@ -4,4 +4,4 @@
  * Why a pair is not replaced. [`HardlinkRefusal::code`] is the journal's skip reason (the UI
  * translates `hardlink.refusal.<code>`).
  */
-export type HardlinkRefusal = "notNtfs" | "differentVolume" | "alreadyLinked" | "replaceHasLinks" | "linkLimit" | "linkCountUnknown" | "encrypted" | "reparsePoint" | "alternateStreams" | "streamsUnknown" | "ownerDiffers" | "daclDiffers" | "securityUnreadable" | "sizeDiffers" | "contentDiffers" | "inUse" | "keepChanged" | "keepMissing";
+export type HardlinkRefusal = "notNtfs" | "differentVolume" | "alreadyLinked" | "replaceHasLinks" | "linkLimit" | "linkCountUnknown" | "encrypted" | "reparsePoint" | "alternateStreams" | "streamsUnknown" | "ownerDiffers" | "daclDiffers" | "securityUnreadable" | "sizeDiffers" | "contentDiffers" | "inUse" | "keepChanged" | "keepMissing" | "extendedAttributes" | "extendedAttributesUnknown" | "labelDiffers";

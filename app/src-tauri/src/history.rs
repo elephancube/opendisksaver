@@ -114,6 +114,11 @@ pub struct HistoryItemRow {
     pub previous_pin: Option<PinState>,
     /// `unpin` items: the state the dehydration follow-up found, if recorded.
     pub follow_up: Option<DehydrationStatus>,
+    /// `hardlinkReplace` items whose replacement is unresolved: the temporary
+    /// name that still holds the original data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hardlink_temp: Option<String>,
 }
 
 /// Result of restoring one item.
@@ -244,6 +249,7 @@ fn run_startup(journal: &JournalService, retention_days: u32) -> StartupReport {
             tracing::info!(
                 deleted = pruned.deleted,
                 kept_unacknowledged = pruned.kept_unacknowledged,
+                kept_hardlink = pruned.kept_hardlink,
                 errors = pruned.errors,
                 incomplete = report.incomplete.len(),
                 warnings = report.warning_count,
@@ -339,6 +345,7 @@ pub fn items(
                 repinnable: repins.iter().any(|r| r.index == i.index),
                 previous_pin,
                 follow_up: i.follow_up,
+                hardlink_temp: i.hardlink_temp,
             }
         })
         .collect();

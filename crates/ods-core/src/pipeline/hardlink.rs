@@ -53,7 +53,10 @@ use super::execute::{
     SpaceChange, StopCause, canonical_string, check_bulk, finish_items, with_failure_message,
 };
 use super::preview::{BulkConfirmation, page};
-use super::revalidate::{FreeSpace, RevalidationFailure, Revalidator, SkipCode, revalidate_item};
+use super::revalidate::{
+    FreeSpace, RevalidationFailure, Revalidator, SkipCode, revalidate_item,
+    revalidate_item_observed,
+};
 use super::select::{ActionItem, Expected, has_unsupported_name, representable};
 use super::{ActionJournal, ScanContext};
 use crate::aggregate::SizeMode;
@@ -253,6 +256,9 @@ pub enum HardlinkWarning {
     LinkCountsUnknown,
     /// Sync-folder discovery was incomplete: only a dry run can execute.
     SyncDiscoveryIncomplete,
+    /// "Each replaced file takes on the kept file's attributes (such as read-only or hidden)
+    /// and dates." (Always shown after the four of §8.3.)
+    AttributesReplaced,
 }
 
 /// The four warnings §8.3 requires before every hardlink replacement.
@@ -383,6 +389,7 @@ fn file_gate(ctx: &ScanContext<'_>, id: NodeId) -> Option<Gate> {
     if flags.contains(NodeFlags::UNEXPANDED)
         || flags.contains(NodeFlags::ONLINE_ONLY)
         || has_cloud_markers(attrs, tag)
+        || attrs.contains(FileAttrs::OFFLINE)
     {
         return Some((HardlinkExclude::CloudPlaceholder, None));
     }
@@ -602,6 +609,7 @@ pub fn preview_hardlink(
     }
     if !items.is_empty() {
         warnings.extend(REQUIRED_WARNINGS);
+        warnings.push(HardlinkWarning::AttributesReplaced);
         let table = ctx.tree.table();
         if items
             .iter()
@@ -712,7 +720,8 @@ fn keep_skip(c: SkipCode) -> String {
 }
 
 enum Check {
-    Pass,
+    /// Passed; A's link count when re-validation checked all of its names.
+    Pass(Option<u32>),
     Skip(String),
 }
 
@@ -744,8 +753,8 @@ fn revalidate_pair(
         Err(RevalidationFailure::VolumeGone) => return Err(StopCause::VolumeGone),
         Err(RevalidationFailure::Cancelled) => return Err(StopCause::Cancelled),
     }
-    match revalidate_item(ctx, &a, fs, cancel) {
-        Ok(()) => Ok(Check::Pass),
+    match revalidate_item_observed(ctx, &a, fs, cancel) {
+        Ok(o) => Ok(Check::Pass(o.link_count)),
         Err(RevalidationFailure::Skip(c)) => Ok(Check::Skip(keep_skip(c))),
         Err(RevalidationFailure::VolumeGone) => Err(StopCause::VolumeGone),
         Err(RevalidationFailure::Cancelled) => Err(StopCause::Cancelled),
@@ -780,6 +789,17 @@ fn record_of(it: &HardlinkItem, serial: u64) -> Option<(HardlinkRecord, Canonica
         },
         temp_canonical,
     ))
+}
+
+/// `true` if a replacement left B as a new name of A (A's link count grew by one).
+fn links_added(o: &Outcome) -> bool {
+    match o {
+        Outcome::Succeeded { .. } => true,
+        Outcome::Failed { message, .. } => {
+            message.as_deref() == Some(crate::hardlink::failure::RECYCLE_UNCONFIRMED)
+        }
+        _ => false,
+    }
 }
 
 fn progress_add(p: &mut ExecProgress, o: &Outcome) {
@@ -897,7 +917,7 @@ pub fn execute_hardlink(
         }
         // The Recycle Bin may have filled up since the preview.
         let pass: Vec<usize> = (0..batch.len())
-            .filter(|&k| matches!(checks[k], Check::Pass))
+            .filter(|&k| matches!(checks[k], Check::Pass(_)))
             .collect();
         if !pass.is_empty() {
             let cands: Vec<RecycleCandidate> = pass.iter().map(|&k| candidate(&batch[k])).collect();
@@ -915,7 +935,7 @@ pub fn execute_hardlink(
             .zip(checks.iter_mut())
             .map(|(it, check)| {
                 let rec = record_of(it, serial);
-                if rec.is_none() && matches!(check, Check::Pass) {
+                if rec.is_none() && matches!(check, Check::Pass(_)) {
                     *check = Check::Skip(SkipCode::IdentityUnknown.code().to_owned());
                 }
                 let (record, temp) = match rec {
@@ -948,21 +968,25 @@ pub fn execute_hardlink(
         // 3. Replace what passed, with the durable records.
         let first = pending.first_item();
         let mut outcomes: Vec<Outcome> = Vec::with_capacity(batch.len());
+        // Links added to each kept file in this batch (after its names were re-validated).
+        let mut added: HashMap<NodeId, u32> = HashMap::new();
         for (k, (it, check)) in batch.iter().zip(&checks).enumerate() {
             let o = match check {
                 Check::Skip(code) => Outcome::Skipped {
                     reason: code.clone(),
                 },
-                Check::Pass if dry_run => Outcome::Simulated,
-                Check::Pass if stop.is_some() || cancel.is_cancelled() => {
+                Check::Pass(_) if dry_run => Outcome::Simulated,
+                Check::Pass(_) if stop.is_some() || cancel.is_cancelled() => {
                     let s = stop.unwrap_or(StopCause::Cancelled);
                     stop = Some(s);
                     Outcome::NotRun {
                         reason: s.not_run(),
                     }
                 }
-                Check::Pass => {
+                Check::Pass(keep_links) => {
                     let item = &pending.items()[k];
+                    let keep_links = keep_links
+                        .map(|n| n.saturating_add(added.get(&it.keep).copied().unwrap_or(0)));
                     match (&item.hardlink, &temps[k]) {
                         (Some(record), Some(temp_canonical)) => {
                             let expect = PairExpect {
@@ -977,6 +1001,7 @@ pub fn execute_hardlink(
                                     expected: it.expected,
                                 },
                                 volume_serial: serial,
+                                keep_links,
                             };
                             let job = ReplaceJob {
                                 expect: &expect,
@@ -988,6 +1013,9 @@ pub fn execute_hardlink(
                                 |s: HardlinkStep| journal.hardlink_step(&op, index, s).is_ok();
                             let r =
                                 replace_one(platform.ops, platform.bin, &job, &mut step, cancel);
+                            if links_added(&r.outcome) {
+                                *added.entry(it.keep).or_insert(0) += 1;
+                            }
                             if let Some(s) = r.stop {
                                 stop = Some(match s {
                                     ReplaceStop::Journal => StopCause::JournalFailed,
@@ -1331,6 +1359,9 @@ pub struct HardlinkRecoveryResult {
     pub action: ActionKind,
     /// The replaced file's path.
     pub path: String,
+    /// The temporary name that holds (or held) the replaced file's original data: where to
+    /// look for it by hand when the state is unresolved.
+    pub temp_path: String,
     /// What was found and done.
     pub state: RecoveryState,
     /// The state was recorded in the journal.
@@ -1358,6 +1389,7 @@ pub fn recover_hardlinks(
                 index: c.index,
                 action: c.action,
                 path: c.path,
+                temp_path: c.record.temp_path,
                 state,
                 journaled,
             }

@@ -56,7 +56,7 @@
 //! that names outside the scanned tree keep the data alive. [`DuplicateGroup::reclaimable`]
 //! is the most that keeping one copy can free: the sum over the group minus the smallest
 //! [`DuplicateFile::freeable`] (at least one copy is always kept). The keep policy (M5-02)
-//! computes the exact figure for the user's choice.
+//! computes the exact figure for the user's choice (see [`plan_keep`]).
 //!
 //! # Concurrency, progress, cancellation
 //!
@@ -66,6 +66,7 @@
 
 mod detect;
 pub mod mock;
+mod policy;
 #[cfg(test)]
 mod tests;
 
@@ -79,6 +80,10 @@ use crate::query::{MAX_PAGE, Page};
 use crate::verdict::Verdict;
 
 pub use detect::find_duplicates;
+pub use policy::{
+    GroupPick, KeepPlan, KeepPlanSummary, KeepPolicy, KeepRequest, ManualKeep, PickError,
+    PlannedGroup, SkipReason, SkippedGroup, ValidPick, plan_keep, validate_picks,
+};
 
 /// Default minimum size of a candidate (1 MiB, spec §8.1): smaller duplicates free little
 /// space but dominate the number of files to open.

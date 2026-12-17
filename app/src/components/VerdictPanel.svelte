@@ -5,6 +5,7 @@
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { groupsOf } from '../lib/preview';
   import { results } from '../lib/stores/results.svelte';
+  import { view } from '../lib/stores/view.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
   import OnlineOnlyPreview from './OnlineOnlyPreview.svelte';
   import OnlineProposal from './OnlineProposal.svelte';
@@ -154,9 +155,11 @@
     <section class="cat v-duplicates" aria-labelledby="cat-dupes">
       <header>
         <h3 id="cat-dupes">{t('summary.dupes.title')}</h3>
-        <span class="badge later">{t('summary.later')}</span>
       </header>
       <p class="body">{t('summary.dupes.body')}</p>
+      <button type="button" class="toggle" onclick={() => view.show('duplicates')}>
+        {t('summary.dupes.open')}
+      </button>
     </section>
 
     <!-- 4. Review -->
@@ -292,15 +295,6 @@
   }
   .body {
     margin: 0.25rem 0;
-  }
-  .badge {
-    font-size: 0.75rem;
-    padding: 0 0.35rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-  }
-  .later {
-    opacity: 0.8;
   }
   .toggle {
     padding: 0.1rem 0;

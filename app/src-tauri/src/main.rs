@@ -118,6 +118,9 @@ fn main() {
             duplicates::duplicates_summary,
             duplicates::duplicates_groups,
             duplicates::duplicates_group_files,
+            duplicates::duplicates_plan,
+            duplicates::duplicates_recycle_preview,
+            duplicates::duplicates_hardlink_preview,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenDiskSaver")

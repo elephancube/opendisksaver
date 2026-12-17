@@ -8,6 +8,11 @@
 //! - The report stays in Rust; the WebView pages it with `duplicates_groups` and
 //!   `duplicates_group_files`. Only the latest finished report is kept, for the scan it was
 //!   computed on (`duplicates.stale` otherwise).
+//! - Keep policy (M5-02): `duplicates_plan` turns group ids + a policy (+ manual picks) into
+//!   `(keep, remove[])` pairs. `duplicates_recycle_preview` / `duplicates_hardlink_preview` take
+//!   such pairs, re-validate them against the report (a batch that would leave a group without
+//!   a kept copy is rejected here, whatever the UI sent) and then run the ordinary Recycle Bin /
+//!   hardlink preview, so every gate and the execute-time re-validation still apply.
 //! - The minimum size is the `duplicate_min_size_bytes` setting; the number of files read at
 //!   once follows the storage under the scanned volume (1 on hard disks).
 
@@ -18,9 +23,11 @@ use std::time::Duration;
 
 use ods_core::duplicates::{
     ContentReader, DuplicateError, DuplicateFileRow, DuplicateGroupRow, DuplicateOptions,
-    DuplicateProgress, DuplicateProgressSnapshot, DuplicateReport, DuplicateSummary,
-    find_duplicates,
+    DuplicateProgress, DuplicateProgressSnapshot, DuplicateReport, DuplicateSummary, GroupPick,
+    KeepPlan, KeepRequest, ValidPick, find_duplicates, plan_keep, validate_picks,
 };
+use ods_core::model::NodeId;
+use ods_core::pipeline::{HardlinkGroup, HardlinkSelection, Selection};
 use ods_core::query::{Page, path_of};
 use ods_core::scan::CancelToken;
 use serde::Serialize;
@@ -28,7 +35,8 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 
-use crate::actions::{context, scan_result};
+use crate::actions::{PreviewHandle, context, scan_result};
+use crate::hardlink_actions::HardlinkPreviewHandle;
 use crate::scan_service::{ErrorPayload, ScanResult};
 use crate::settings::SettingsStore;
 
@@ -314,6 +322,86 @@ pub fn duplicates_group_files(
         .ok_or_else(|| err("duplicates.invalidGroup"))
 }
 
+/// Picks nodes the scan's earlier actions removed.
+fn removed_predicate(r: &ScanResult) -> impl Fn(NodeId) -> bool + '_ {
+    move |id| r.removed.is_removed(r.tree.table(), id)
+}
+
+fn pick_error(e: ods_core::duplicates::PickError) -> ErrorPayload {
+    tracing::warn!(error = %e, "duplicate picks rejected");
+    err(e.code())
+}
+
+/// Validates `picks` against the latest report of scan `scan_id` (and the nodes removed since).
+pub(crate) fn checked_picks(
+    app: &AppHandle,
+    scan_id: u64,
+    picks: &[GroupPick],
+) -> Result<Vec<ValidPick>, ErrorPayload> {
+    let r = scan_result(app, scan_id).map_err(|_| err("duplicates.stale"))?;
+    let report = app.state::<DuplicateService>().report(scan_id)?;
+    validate_picks(&report, picks, &removed_predicate(&r)).map_err(pick_error)
+}
+
+/// The `(keep, remove[])` pairs `request` yields for the groups of the latest detection.
+#[tauri::command]
+pub fn duplicates_plan(
+    app: AppHandle,
+    scan_id: u64,
+    request: KeepRequest,
+) -> Result<KeepPlan, ErrorPayload> {
+    let r = scan_result(&app, scan_id).map_err(|_| err("duplicates.stale"))?;
+    let report = app.state::<DuplicateService>().report(scan_id)?;
+    Ok(plan_keep(&report, &request, &removed_predicate(&r)))
+}
+
+/// Recycle Bin preview of the files to remove in `picks` (the kept files are never selected).
+#[tauri::command]
+pub async fn duplicates_recycle_preview(
+    app: AppHandle,
+    scan_id: u64,
+    picks: Vec<GroupPick>,
+) -> Result<PreviewHandle, ErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let valid = checked_picks(&app, scan_id, &picks)?;
+        let selection = Selection {
+            nodes: valid
+                .iter()
+                .flat_map(|p| p.recycle.iter().map(|n| n.0))
+                .collect(),
+            rules: Vec::new(),
+        };
+        crate::actions::make_preview(&app, scan_id, &selection)
+    })
+    .await
+    .map_err(|_| err("duplicates.failed"))?
+}
+
+/// Hardlink replacement preview of `picks`.
+#[tauri::command]
+pub async fn duplicates_hardlink_preview(
+    app: AppHandle,
+    scan_id: u64,
+    picks: Vec<GroupPick>,
+) -> Result<HardlinkPreviewHandle, ErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let valid = checked_picks(&app, scan_id, &picks)?;
+        let selection = HardlinkSelection {
+            groups: valid
+                .into_iter()
+                .map(|p| HardlinkGroup {
+                    keep: p.keep.0,
+                    replace: p.replace.iter().map(|n| n.0).collect(),
+                    content_hash: Some(p.content_hash),
+                })
+                .collect(),
+        };
+        crate::hardlink_actions::make_preview(&app, scan_id, &selection)
+    })
+    .await
+    .map_err(|_| err("duplicates.failed"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +428,20 @@ mod tests {
         svc.begin(CancelToken::new()).unwrap();
         svc.end(None);
         assert!(svc.report(1).is_ok());
+    }
+
+    #[test]
+    fn rejected_picks_map_to_error_codes() {
+        use ods_core::duplicates::PickError;
+        assert_eq!(
+            pick_error(PickError::AllCopies(0)).code,
+            "duplicates.allCopies"
+        );
+        assert_eq!(pick_error(PickError::NoKeep(1)).code, "duplicates.noKeep");
+        assert_eq!(
+            pick_error(PickError::UnknownGroup(2)).code,
+            "duplicates.invalidGroup"
+        );
     }
 
     #[test]

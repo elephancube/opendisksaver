@@ -244,6 +244,7 @@ fn held(id: u128) -> HeldFile {
         },
         fs_name: "NTFS".into(),
         alternate_streams: Some(0),
+        extended_attributes: Some(0),
         security: Some(default_security()),
     }
 }
@@ -272,6 +273,7 @@ fn every_safeguard_refuses_with_its_own_reason() {
         keep: expect_of(&a),
         replace: expect_of(&b),
         volume_serial: 7,
+        keep_links: Some(1),
     };
     assert_eq!(check_pair(&e, &a, &b), Ok(()));
     type Edit = fn(&mut HeldFile, &mut HeldFile);
@@ -324,6 +326,24 @@ fn every_safeguard_refuses_with_its_own_reason() {
             b.security.as_mut().unwrap().dacl_protected = true;
         }),
         ("securityUnreadable", |a, _| a.security = None),
+        ("cloudPlaceholder", |_, b| {
+            b.observed.attrs |= FileAttrs::OFFLINE
+        }),
+        ("cloudPlaceholder", |a, _| {
+            a.observed.attrs |= FileAttrs::OFFLINE
+        }),
+        ("extendedAttributes", |_, b| {
+            b.extended_attributes = Some(12)
+        }),
+        ("extendedAttributes", |a, _| a.extended_attributes = Some(1)),
+        ("extendedAttributesUnknown", |a, _| {
+            a.extended_attributes = None
+        }),
+        ("labelDiffers", |_, b| {
+            b.security.as_mut().unwrap().label = vec![vec![0x11, 0, 20, 0]];
+        }),
+        // A gained a name after re-validation checked its names.
+        ("keepChanged", |a, _| a.observed.link_count = Some(2)),
     ];
     for (code, edit) in cases {
         let (mut a2, mut b2) = (a.clone(), b.clone());
@@ -339,6 +359,7 @@ fn every_safeguard_refuses_with_its_own_reason() {
         keep: expect_of(&a),
         replace: expect_of(&a),
         volume_serial: 7,
+        keep_links: None,
     };
     assert_eq!(check_pair(&same, &a, &a), Err("alreadyLinked".into()));
     let mut big = held(2);
@@ -347,6 +368,7 @@ fn every_safeguard_refuses_with_its_own_reason() {
         keep: expect_of(&a),
         replace: expect_of(&big),
         volume_serial: 7,
+        keep_links: None,
     };
     assert_eq!(check_pair(&e2, &a, &big), Err("sizeDiffers".into()));
     // A one below the limit is fine.
@@ -356,6 +378,7 @@ fn every_safeguard_refuses_with_its_own_reason() {
         keep: expect_of(&a3),
         replace: expect_of(&b),
         volume_serial: 7,
+        keep_links: None,
     };
     assert_eq!(check_pair(&e3, &a3, &b), Ok(()));
 }
@@ -1078,4 +1101,189 @@ fn replaced_nodes_are_refused_on_a_second_run() {
     assert_eq!(skip_reason(&r), "identityChanged");
     let _ = NodeId(0);
     let _ = Path::new("");
+}
+
+// ---------------------------------------------------------------------------------------------
+// R5 review fixes
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn preview_warns_that_attributes_are_replaced() {
+    let env = Env::new();
+    let p = env.preview(&env.sel("Users/Me/Docs/a.bin", &["Users/Me/Docs/b.bin"]));
+    assert_eq!(p.summary.warnings[4], HardlinkWarning::AttributesReplaced);
+}
+
+#[test]
+fn a_recycle_that_moved_t_but_reported_a_failure_is_left_linked() {
+    // M1: the executor reports a failure although T is already in the bin. The rollback must
+    // not remove the name B (the last copy of B's data would then only be in the bin).
+    let env = Env::new();
+    let (a, b) = (
+        env.path("Users/Me/Docs/a.bin"),
+        env.path("Users/Me/Docs/b.bin"),
+    );
+    env.fs.fault(MockFault::RecycleMovesThenFails(0x8000_4005));
+    let r = env.replace("Users/Me/Docs/a.bin", &["Users/Me/Docs/b.bin"]);
+    assert!(
+        matches!(&r.items[0].outcome, Outcome::Failed { message, .. }
+            if message.as_deref() == Some(failure::RECYCLE_UNCONFIRMED)),
+        "{:?}",
+        r.items[0].outcome
+    );
+    assert_eq!(env.fs.id_of(&b), Some(FsId(101)), "B still names A's file");
+    assert_eq!(env.fs.links(&a), 2);
+    assert!(!env.fs.events().iter().any(|e| e.starts_with("unlink")));
+    assert_eq!(env.fs.bin().len(), 1, "T is in the bin");
+    // History points at T until recovery confirms the end state.
+    let op = the_op(&env);
+    let item = &env.index().operation_items(&op, 0, 10).unwrap().items[0];
+    assert!(item.hardlink_temp.as_deref().unwrap().contains(TEMP_TAG));
+    let rec = env.recover();
+    assert_eq!(rec[0].state, RecoveryState::Completed);
+    let item = &env.index().operation_items(&op, 0, 10).unwrap().items[0];
+    assert_eq!(item.hardlink_temp, None);
+}
+
+#[test]
+fn a_recycle_that_kept_t_is_still_rolled_back_without_the_pair() {
+    // M1, the normal case of the unheld rollback: T is B's file, B is A's: unlink, rename back.
+    let env = Env::new();
+    env.fs.fault(MockFault::Fail(MockPoint::Recycle, 5));
+    let r = env.replace("Users/Me/Docs/a.bin", &["Users/Me/Docs/b.bin"]);
+    assert!(
+        matches!(&r.items[0].outcome, Outcome::Failed { code: 5, message }
+        if message.as_deref() == Some(failure::RECYCLE))
+    );
+    env.assert_untouched("Users/Me/Docs/b.bin", 102);
+}
+
+#[test]
+fn transient_recovery_failures_are_retried() {
+    // M2: a crash after the rename, and the first rename back fails (e.g. T open elsewhere).
+    let env = crash_at(MockPoint::Rename);
+    env.fs.fault(MockFault::Fail(MockPoint::RenameFile, 32));
+    let rec = env.recover();
+    assert_eq!(
+        rec[0].state,
+        RecoveryState::Unresolved {
+            reason: "renameFailed".into()
+        }
+    );
+    assert!(rec[0].temp_path.contains(TEMP_TAG));
+    let op = the_op(&env);
+    let item = &env.index().operation_items(&op, 0, 10).unwrap().items[0];
+    assert_eq!(
+        item.hardlink_temp.as_deref(),
+        Some(rec[0].temp_path.as_str())
+    );
+    // Still a candidate: the next attempt succeeds.
+    let rec = env.recover();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].state, RecoveryState::RenamedBack);
+    env.assert_untouched("Users/Me/Docs/b.bin", 102);
+    assert!(env.recover().is_empty());
+}
+
+#[test]
+fn recovery_never_reverts_an_edit_of_the_shared_file() {
+    // L1: crashed after the link; then the user edits the file through B (or A).
+    let env = crash_at(MockPoint::Link);
+    let b = env.path("Users/Me/Docs/b.bin");
+    env.fs.change(&b, |f| {
+        f.content[0] ^= 1;
+        f.modified = 9_999;
+    });
+    let rec = env.recover();
+    assert_eq!(
+        rec[0].state,
+        RecoveryState::Unresolved {
+            reason: "linkedFileChanged".into()
+        }
+    );
+    assert_eq!(env.fs.id_of(&b), Some(FsId(101)), "B keeps the edit");
+    assert!(
+        env.fs.names().iter().any(|n| n.contains(TEMP_TAG)),
+        "T kept"
+    );
+    // Final: not retried, but still shown with T's path.
+    assert!(env.recover().is_empty());
+    let op = the_op(&env);
+    let item = &env.index().operation_items(&op, 0, 10).unwrap().items[0];
+    assert!(item.hardlink_temp.is_some());
+}
+
+#[test]
+fn an_interrupted_undo_never_reverts_an_edit() {
+    // L1 for undo: T restored, then the shared file is edited before recovery.
+    let env = Env::new();
+    env.replace("Users/Me/Docs/a.bin", &["Users/Me/Docs/b.bin"]);
+    let op = the_op(&env);
+    env.fs.crash_after(MockPoint::Restore);
+    assert!(catch_unwind(AssertUnwindSafe(|| undo(&env, &op))).is_err());
+    let b = env.path("Users/Me/Docs/b.bin");
+    env.fs.change(&b, |f| f.modified = 4_242);
+    let rec = env.recover();
+    assert_eq!(
+        rec[0].state,
+        RecoveryState::Unresolved {
+            reason: "linkedFileChanged".into()
+        }
+    );
+    assert_eq!(env.fs.id_of(&b), Some(FsId(101)));
+}
+
+#[test]
+fn undo_refuses_an_edit_seen_only_on_the_unlink_handle() {
+    // L1: `remove_link` itself refuses when the shared file differs from the record.
+    let env = Env::new();
+    env.replace("Users/Me/Docs/a.bin", &["Users/Me/Docs/b.bin"]);
+    let b = env.path("Users/Me/Docs/b.bin");
+    let rec = env.index().operations[0].items[0]
+        .intent
+        .hardlink
+        .clone()
+        .unwrap();
+    env.fs.change(&b, |f| f.modified = 1);
+    let r = env.fs.remove_link(
+        Path::new(&b),
+        rec.keep_fs_id,
+        rec.volume_serial,
+        Some(LinkedState::of(&rec)),
+    );
+    assert_eq!(r, Err(HardlinkError::Mismatch(SkipCode::ModifiedChanged)));
+    assert_eq!(env.fs.id_of(&b), Some(FsId(101)));
+}
+
+#[test]
+fn a_name_gained_by_the_kept_file_after_revalidation_is_refused() {
+    // L7
+    let env = Env::new();
+    env.fs.fault(MockFault::GainKeepLinkOnOpen);
+    let r = env.replace("Users/Me/Docs/a.bin", &["Users/Me/Docs/b.bin"]);
+    assert_eq!(skip_reason(&r), "keepChanged");
+    env.assert_untouched("Users/Me/Docs/b.bin", 102);
+
+    // Links this operation adds itself are expected.
+    let env = Env::new();
+    let r = env.replace(
+        "Users/Me/Docs/a.bin",
+        &[
+            "Users/Me/Docs/b.bin",
+            "Users/Me/Docs/c.bin",
+            "Users/Me/Docs/d.bin",
+        ],
+    );
+    assert_eq!(r.summary.succeeded.items, 3, "{:?}", r.items);
+    assert_eq!(env.fs.links(&env.path("Users/Me/Docs/a.bin")), 4);
+}
+
+#[test]
+fn offline_files_are_excluded_at_selection() {
+    // L4
+    let env = Env::of(scan_with(vec![
+        f("off.bin", 120).attrs(FileAttrs::OFFLINE | FileAttrs::ARCHIVE),
+    ]));
+    let p = env.preview(&env.sel("Users/Me/Docs/a.bin", &["Users/Me/Docs/off.bin"]));
+    assert_eq!(p.excluded[0].reason, HardlinkExclude::CloudPlaceholder);
 }

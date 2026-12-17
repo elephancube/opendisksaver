@@ -2,6 +2,8 @@ import en from './i18n/locales/en.json';
 import type { MessageKey, Params } from './i18n/core';
 import type {
   ActionKind,
+  HardlinkUndoReport,
+  HardlinkUndoStatus,
   OperationSummary,
   Outcome,
   RestoreReport,
@@ -89,6 +91,48 @@ export function reasonMessage(outcome: Outcome | null): Message | null {
 /** Undo is offered for real (not dry-run) operations with items still in the Recycle Bin. */
 export function canUndo(op: OperationSummary): boolean {
   return !op.dryRun && op.kind !== 'restore' && op.restorable > 0;
+}
+
+/** Hardlink-replacement undo is offered for real operations with replaced files to separate. */
+export function canHardlinkUndo(op: OperationSummary): boolean {
+  return !op.dryRun && op.hardlinkUndoable > 0;
+}
+
+/** Text of one item of a hardlink undo report. */
+export function hardlinkUndoStatusMessage(status: HardlinkUndoStatus): Message {
+  switch (status.kind) {
+    case 'failed':
+      return {
+        key: 'history.hardlinkUndo.status.failed',
+        params: { code: hexCode(status.code) },
+      };
+    case 'refused': {
+      const key = `hardlink.undo.${status.reason}`;
+      if (known(key)) return { key };
+      const refusal = `hardlink.refusal.${status.reason}`;
+      if (known(refusal)) return { key: refusal };
+      return { key: 'history.hardlinkUndo.status.refused', params: { code: status.reason } };
+    }
+    default:
+      return { key: `history.hardlinkUndo.status.${status.kind}` };
+  }
+}
+
+/** `undone` counts real undos, `simulated` dry-run ones; the rest were left as they were. */
+export function hardlinkUndoTally(report: HardlinkUndoReport): {
+  total: number;
+  undone: number;
+  simulated: number;
+  problems: number;
+} {
+  let undone = 0;
+  let simulated = 0;
+  for (const item of report.items) {
+    if (item.status.kind === 'undone') undone++;
+    else if (item.status.kind === 'simulated') simulated++;
+  }
+  const total = report.items.length;
+  return { total, undone, simulated, problems: total - undone - simulated };
 }
 
 /** How the operation ended; `unfinished` if it has no end record (still running or crashed). */

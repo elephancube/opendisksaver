@@ -2,9 +2,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { OperationSummary, RestoreReport } from './api';
 import { mockApi } from './api.mock';
 import {
+  canHardlinkUndo,
   canUndo,
   endKey,
   failureMessage,
+  hardlinkUndoStatusMessage,
+  hardlinkUndoTally,
   hexCode,
   interruptedTotals,
   outcomeCounts,
@@ -209,5 +212,57 @@ describe('mock history', () => {
     await expect(mockApi.historyItems('nope', 0, 10)).rejects.toMatchObject({
       code: 'history.unknownOperation',
     });
+  });
+});
+
+describe('hardlink undo', () => {
+  beforeEach(() => resetMockHistory());
+
+  it('is offered for real operations with undoable items only', () => {
+    expect(canHardlinkUndo(op({ hardlinkUndoable: 2 }))).toBe(true);
+    expect(canHardlinkUndo(op({ hardlinkUndoable: 2, dryRun: true }))).toBe(false);
+    expect(canHardlinkUndo(op({ hardlinkUndoable: 0 }))).toBe(false);
+    // The Recycle Bin restore is not offered for it: the item needs the hardlink undo.
+    expect(canUndo(op({ kind: 'hardlinkReplace', restorable: 0, hardlinkUndoable: 2 }))).toBe(
+      false,
+    );
+  });
+
+  it('explains statuses with the shared refusal texts', () => {
+    expect(hardlinkUndoStatusMessage({ kind: 'undone' }).key).toBe(
+      'history.hardlinkUndo.status.undone',
+    );
+    expect(hardlinkUndoStatusMessage({ kind: 'refused', reason: 'lastLink' }).key).toBe(
+      'hardlink.undo.lastLink',
+    );
+    expect(hardlinkUndoStatusMessage({ kind: 'refused', reason: 'inUse' }).key).toBe(
+      'hardlink.refusal.inUse',
+    );
+    expect(hardlinkUndoStatusMessage({ kind: 'refused', reason: 'x' }).params).toEqual({
+      code: 'x',
+    });
+    expect(hardlinkUndoStatusMessage({ kind: 'failed', code: 5 }).params).toEqual({
+      code: '0x00000005',
+    });
+  });
+
+  it('mock undo makes replaced files independent and records an operation', async () => {
+    const list = await mockApi.historyList(0, 50);
+    const hl = list.items.find((o) => o.kind === 'hardlinkReplace')!;
+    expect(hl.hardlinkUndoable).toBe(2);
+    const items = await mockApi.historyItems(hl.id, 0, 10);
+    expect(items.items.every((i) => i.hardlinkUndoable)).toBe(true);
+    const report = await mockApi.historyHardlinkUndo(hl.id, null);
+    expect(hardlinkUndoTally(report)).toEqual({ total: 2, undone: 2, simulated: 0, problems: 0 });
+    const after = await mockApi.historyList(0, 50);
+    expect(after.items.find((o) => o.id === hl.id)!.hardlinkUndoable).toBe(0);
+    expect(after.items[0]!.kind).toBe('hardlinkUndo');
+    const again = await mockApi.historyHardlinkUndo(hl.id, null);
+    expect(again.items).toEqual([]);
+  });
+
+  it('mock recovery lists what was rolled back', async () => {
+    const r = await mockApi.hardlinkRecover();
+    expect(r[0]!.state.kind).toBe('rolledBack');
   });
 });

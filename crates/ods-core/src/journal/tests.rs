@@ -384,6 +384,7 @@ fn journal_retention() {
         PruneReport {
             deleted: 1,
             kept_unacknowledged: 1,
+            kept_hardlink: 0,
             errors: 0
         }
     );
@@ -499,4 +500,125 @@ fn journal_restore_candidates() {
     assert_eq!(idx.summary(&id).unwrap().restorable, 1);
     // Newest first.
     assert_eq!(idx.list_operations(0, 1).items[0].kind, ActionKind::Restore);
+}
+
+fn hardlink_item(path: &str) -> IntentItem {
+    IntentItem {
+        action: ActionKind::HardlinkReplace,
+        hardlink: Some(crate::hardlink::HardlinkRecord {
+            keep_path: r"C:\d\a.bin".into(),
+            keep_canonical: None,
+            keep_fs_id: FsId(1),
+            replace_fs_id: FsId(2),
+            volume_serial: 7,
+            temp_path: format!("{path}.ods-hl-0000000000000001"),
+            temp_canonical: None,
+            size: 4,
+            replace_modified: 5,
+            keep_modified: 6,
+            content_hash: None,
+        }),
+        ..item(path, 4)
+    }
+}
+
+#[test]
+fn retention_keeps_unresolved_hardlink_items() {
+    use crate::hardlink::{RecoveryState, failure};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let now = SystemTime::now();
+    let age = |name: &str, days: u64| {
+        let f = OpenOptions::new().append(true).open(d.join(name)).unwrap();
+        f.set_modified(now - Duration::from_secs(days * 86_400))
+            .unwrap();
+    };
+    // Old, complete and acknowledged, but its rollback failed: the journal is the only
+    // record of the temporary file.
+    let mut a = journal(d, 1_000, 1);
+    let mut op = a
+        .begin_operation(ActionKind::HardlinkReplace, false)
+        .unwrap();
+    let id = op.id().clone();
+    let b = a
+        .write_intents(&mut op, vec![hardlink_item(r"C:\d\b.bin")])
+        .unwrap();
+    a.write_results(
+        &mut op,
+        b,
+        vec![Outcome::Failed {
+            code: 5,
+            message: Some(failure::ROLLBACK.into()),
+        }],
+    )
+    .unwrap();
+    a.end_operation(op, EndStatus::Completed).unwrap();
+    a.acknowledge(std::slice::from_ref(&id)).unwrap();
+    let mut cur = journal(d, 4_000, 4);
+    age(a.file_name(), 120);
+
+    let rep = cur.prune(DEFAULT_RETENTION);
+    assert_eq!((rep.deleted, rep.kept_hardlink), (0, 1));
+    assert!(a.path().exists());
+    // The history shows where the original data is.
+    let idx = cur.load();
+    let it = &idx.operation_items(&id, 0, 10).unwrap().items[0];
+    assert_eq!(
+        it.hardlink_temp.as_deref(),
+        Some(r"C:\d\b.bin.ods-hl-0000000000000001")
+    );
+
+    // A transient unresolved recovery keeps it too (and it stays a recovery candidate).
+    cur.record_hardlink_recovery(
+        &id,
+        0,
+        &RecoveryState::Unresolved {
+            reason: "renameFailed".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(cur.load().hardlink_recovery_candidates().len(), 1);
+    assert_eq!(cur.prune(DEFAULT_RETENTION).kept_hardlink, 1);
+    // A final unresolved state: kept, no longer a candidate.
+    cur.record_hardlink_recovery(
+        &id,
+        0,
+        &RecoveryState::Unresolved {
+            reason: "replaceChanged".into(),
+        },
+    )
+    .unwrap();
+    assert!(cur.load().hardlink_recovery_candidates().is_empty());
+    assert_eq!(cur.prune(DEFAULT_RETENTION).kept_hardlink, 1);
+    // Resolved: the file may go.
+    cur.record_hardlink_recovery(&id, 0, &RecoveryState::RolledBack)
+        .unwrap();
+    let idx = cur.load();
+    assert_eq!(
+        idx.operation_items(&id, 0, 10).unwrap().items[0].hardlink_temp,
+        None
+    );
+    assert_eq!(cur.prune(DEFAULT_RETENTION).deleted, 1);
+    assert!(!a.path().exists());
+}
+
+#[test]
+fn hardlink_journal_lines_tolerate_other_versions() {
+    use crate::hardlink::{HardlinkRecord, RecoveryState};
+    // A state written by a newer version.
+    let s: RecoveryState = serde_json::from_str(r#"{"kind":"rebuiltSomehow","detail":1}"#).unwrap();
+    assert_eq!(s, RecoveryState::Unknown);
+    assert!(s.is_resolved() && !s.is_retryable());
+    let s: RecoveryState =
+        serde_json::from_str(r#"{"kind":"unresolved","reason":"volumeUnavailable"}"#).unwrap();
+    assert!(s.is_retryable());
+    // A record without the optional fields and with fields of a newer version.
+    let r: HardlinkRecord = serde_json::from_str(
+        r#"{"keepPath":"C:\\a","keepFsId":"1","replaceFsId":"2","volumeSerial":7,
+            "tempPath":"C:\\b.ods-hl-1","size":4,"replaceModified":5,"keepModified":6,
+            "someFutureField":{"x":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(r.keep_canonical, None);
+    assert_eq!(r.temp_path, r"C:\b.ods-hl-1");
 }

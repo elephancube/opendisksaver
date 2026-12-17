@@ -32,7 +32,20 @@
    * Shown as a large modal over the results view. The backend re-validates everything on
    * execute; this view never decides what is allowed.
    */
-  let { onclose }: { onclose: () => void } = $props();
+  let {
+    onclose,
+    load,
+    onfinished,
+  }: {
+    onclose: () => void;
+    /**
+     * Creates the preview instead of using the picked selection (the duplicates screen
+     * sends its keep/remove pairs). The backend still validates and re-validates everything.
+     */
+    load?: (scanId: number) => Promise<PreviewHandle>;
+    /** Called when an execution finished (real or dry run). */
+    onfinished?: (outcome: ExecutionSummary) => void;
+  } = $props();
 
   type Phase = 'loading' | 'preview' | 'running' | 'done';
   let phase = $state<Phase>('loading');
@@ -56,7 +69,7 @@
     const scanId = results.scanId;
     if (scanId === null) return;
     let stale = false;
-    api.actionPreview(scanId, selection.toSelection(scanId)).then(
+    (load ? load(scanId) : api.actionPreview(scanId, selection.toSelection(scanId))).then(
       (h) => {
         if (stale) return;
         handle = h;
@@ -86,6 +99,7 @@
             outcome = event.summary;
             phase = 'done';
             selection.acted();
+            onfinished?.(event.summary);
           } else {
             error = event.error;
             phase = 'done';

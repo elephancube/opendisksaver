@@ -188,6 +188,37 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| err("actions.failed"))?
 }
 
+/// Computes and stores the hardlink preview of `selection` on scan `scan_id`.
+pub(crate) fn make_preview(
+    app: &AppHandle,
+    scan_id: u64,
+    selection: &HardlinkSelection,
+) -> Result<HardlinkPreviewHandle, ErrorPayload> {
+    let r = scan_result(app, scan_id)?;
+    let ctx = context(&r)?;
+    hardlink_ops()?;
+    let bin = app
+        .state::<RecycleService>()
+        .get()
+        .map_err(|_| err("actions.recycleUnavailable"))?;
+    let settings = app.state::<SettingsStore>().get();
+    let p = preview_hardlink(
+        &ctx,
+        selection,
+        bin.as_ref(),
+        &settings.bulk,
+        effective_dry_run(app),
+    );
+    let summary = p.summary.clone();
+    let preview_id = app
+        .state::<HardlinkActionService>()
+        .store_preview(scan_id, p);
+    Ok(HardlinkPreviewHandle {
+        preview_id,
+        summary,
+    })
+}
+
 /// Computes the hardlink preview of `selection` on scan `scan_id`.
 #[tauri::command]
 pub async fn hardlink_preview(
@@ -195,32 +226,7 @@ pub async fn hardlink_preview(
     scan_id: u64,
     selection: HardlinkSelection,
 ) -> Result<HardlinkPreviewHandle, ErrorPayload> {
-    blocking(app, move |app| {
-        let r = scan_result(app, scan_id)?;
-        let ctx = context(&r)?;
-        hardlink_ops()?;
-        let bin = app
-            .state::<RecycleService>()
-            .get()
-            .map_err(|_| err("actions.recycleUnavailable"))?;
-        let settings = app.state::<SettingsStore>().get();
-        let p = preview_hardlink(
-            &ctx,
-            &selection,
-            bin.as_ref(),
-            &settings.bulk,
-            effective_dry_run(app),
-        );
-        let summary = p.summary.clone();
-        let preview_id = app
-            .state::<HardlinkActionService>()
-            .store_preview(scan_id, p);
-        Ok(HardlinkPreviewHandle {
-            preview_id,
-            summary,
-        })
-    })
-    .await
+    blocking(app, move |app| make_preview(app, scan_id, &selection)).await
 }
 
 /// A page of the pairs of a hardlink preview.
@@ -301,8 +307,11 @@ pub async fn hardlink_execute(
                 }))
                 .is_err();
                 if panicked {
-                    // The journal keeps the item's last step; the next start recovers it.
+                    // The journal keeps the item's last step. Recover now, still holding the
+                    // execution permit (nothing else can act meanwhile), so a half-done item
+                    // is not left until the next start; what stays unresolved is retried then.
                     tracing::error!("hardlink worker panicked; execution ended");
+                    recover_after_panic(&app.state::<JournalService>());
                     app.state::<HardlinkActionService>()
                         .finish(preview_id, None);
                     let _ = on_event.send(ActionEvent::Failed {
@@ -472,6 +481,21 @@ fn recover(journal: &JournalService) -> Result<Vec<HardlinkRecoveryResult>, Erro
     Ok(results)
 }
 
+/// Recovery right after a panicked hardlink worker (the caller holds the execution permit).
+/// A panic in the recovery itself is caught and logged: the next start retries.
+fn recover_after_panic(journal: &JournalService) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recover(journal))) {
+        Ok(Ok(results)) => {
+            tracing::info!(
+                items = results.len(),
+                "hardlink recovery after a worker panic"
+            );
+        }
+        Ok(Err(e)) => tracing::warn!(code = %e.code, "hardlink recovery after a panic failed"),
+        Err(_) => tracing::error!("hardlink recovery after a panic panicked"),
+    }
+}
+
 /// Startup: recovers interrupted hardlink items once, before any new action can start (the
 /// caller holds no permit; this takes the [`ExecutionGate`] if it is free and otherwise leaves
 /// the work to `hardlink_recover`).
@@ -535,6 +559,66 @@ mod tests {
         assert!(token.is_cancelled());
         s.finish(a, None);
         s.start(b, CancelToken::new()).unwrap();
+    }
+
+    /// L6: the recovery that runs right after a worker panic puts back an item the panic left
+    /// renamed (real files in a temp dir).
+    #[cfg(windows)]
+    #[test]
+    fn recovery_after_a_panic_puts_the_original_back() {
+        use ods_core::hardlink::HardlinkRecord;
+        use ods_core::journal::{ActionKind, IntentItem, Journal};
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a.bin"), tmp.path().join("b.bin"));
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::write(&b, b"same").unwrap();
+        let ops = ods_win::hardlink::WinHardlinkOps::new();
+        let (oa, ob) = (
+            ops.inspect(&a).unwrap().unwrap(),
+            ops.inspect(&b).unwrap().unwrap(),
+        );
+        let t = tmp.path().join("b.bin.ods-hl-0000000000000001");
+        let jdir = tmp.path().join("journal");
+        {
+            let mut j = Journal::open(&jdir).unwrap();
+            let mut op = j
+                .begin_operation(ActionKind::HardlinkReplace, false)
+                .unwrap();
+            let _pending = j
+                .write_intents(
+                    &mut op,
+                    vec![IntentItem {
+                        action: ActionKind::HardlinkReplace,
+                        path: b.to_string_lossy().into_owned(),
+                        canonical: None,
+                        size: 4,
+                        fs_id: ob.fs_id,
+                        volume_serial: ob.volume_serial,
+                        related: Some(a.to_string_lossy().into_owned()),
+                        unpin: None,
+                        hardlink: Some(HardlinkRecord {
+                            keep_path: a.to_string_lossy().into_owned(),
+                            keep_canonical: None,
+                            keep_fs_id: oa.fs_id.unwrap(),
+                            replace_fs_id: ob.fs_id.unwrap(),
+                            volume_serial: ob.volume_serial.unwrap(),
+                            temp_path: t.to_string_lossy().into_owned(),
+                            temp_canonical: None,
+                            size: 4,
+                            replace_modified: ob.modified,
+                            keep_modified: oa.modified,
+                            content_hash: None,
+                        }),
+                    }],
+                )
+                .unwrap();
+        }
+        // The worker "panicked" right after renaming B to T.
+        std::fs::rename(&b, &t).unwrap();
+        let svc = JournalService::open(&jdir);
+        recover_after_panic(&svc);
+        assert_eq!(ops.inspect(&b).unwrap().unwrap().fs_id, ob.fs_id);
+        assert!(!t.exists());
     }
 
     #[test]

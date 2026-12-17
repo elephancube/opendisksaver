@@ -9,6 +9,7 @@ import type {
   VolumeEntry,
 } from './api';
 import { actionMockControl, actionsMock } from './actions.mock';
+import { duplicatesMock } from './duplicates.mock';
 import { historyMock } from './history.mock';
 import { onlineMock } from './online.mock';
 
@@ -192,6 +193,7 @@ export const mockApi: Api = {
   ...historyMock,
   ...actionsMock,
   ...onlineMock,
+  ...duplicatesMock,
   appInfo: () => Promise.resolve({ version: '0.0.0-mock', elevated: false, os: 'mock' }),
   listVolumes: () => Promise.resolve(structuredClone(volumes)),
   scanStart(_mountPath, fast, onProgress) {

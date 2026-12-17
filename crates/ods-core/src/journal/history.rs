@@ -119,6 +119,16 @@ pub struct HistoryItem {
     pub outcome: Option<Outcome>,
     /// `unpin` items: the state the dehydration follow-up found, if recorded.
     pub follow_up: Option<DehydrationStatus>,
+    /// Hardlink items: what the last recovery found, if it ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hardlink_recovery: Option<RecoveryState>,
+    /// Hardlink items not resolved yet ([`ItemEntry::hardlink_needs_attention`]): the
+    /// temporary name that keeps the replaced file's original data, so the user can restore it
+    /// by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hardlink_temp: Option<String>,
 }
 
 /// Data to undo one unpinned item: pin it again with its recorded previous state.
@@ -184,7 +194,9 @@ pub struct HardlinkUndoCandidate {
 
 /// A hardlink item (replacement or undo) of a real run that may have been interrupted between
 /// its steps: its intent has no result, or its result is a failure (a failed step's rollback
-/// may itself have failed), and no recovery has been recorded for it yet.
+/// may itself have failed), and no recovery has been recorded for it yet — or the last one
+/// recorded is unresolved for a transient reason
+/// ([`RecoveryState::is_retryable`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardlinkRecoveryCandidate {
     /// Operation the item belongs to.
@@ -412,7 +424,9 @@ impl JournalIndex {
                         action,
                         ActionKind::HardlinkReplace | ActionKind::HardlinkUndo
                     ) && interrupted
-                        && i.hardlink_recovery.is_none())
+                        && i.hardlink_recovery
+                            .as_ref()
+                            .is_none_or(RecoveryState::is_retryable))
                     .then(|| HardlinkRecoveryCandidate {
                         op: o.id.clone(),
                         index: i.index,
@@ -476,6 +490,11 @@ impl JournalIndex {
                 size: i.intent.size,
                 outcome: i.outcome.clone(),
                 follow_up: i.follow_up,
+                hardlink_recovery: i.hardlink_recovery.clone(),
+                hardlink_temp: i
+                    .hardlink_needs_attention()
+                    .then(|| i.intent.hardlink.as_ref().map(|r| r.temp_path.clone()))
+                    .flatten(),
             })
             .collect();
         Some(Page {

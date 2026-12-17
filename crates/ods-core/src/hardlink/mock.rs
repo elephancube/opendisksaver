@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
-    HardlinkError, HardlinkOp, HardlinkOps, HardlinkRefusal, HeldFile, HeldPair, SecurityInfo,
-    Which,
+    HardlinkError, HardlinkOp, HardlinkOps, HardlinkRefusal, HeldFile, HeldPair, LinkedState,
+    SecurityInfo, Which,
 };
 use crate::attrs::{FileAttrs, ReparseTag};
 use crate::canon::{CanonicalPath, fold};
@@ -47,6 +47,8 @@ pub struct MockFile {
     pub streams: Option<u32>,
     /// Owner and DACL (`None`: unreadable).
     pub security: Option<SecurityInfo>,
+    /// Extended attributes in bytes (`None`: cannot be read).
+    pub ea: Option<u32>,
     /// Open for writing by someone else.
     pub in_use: bool,
 }
@@ -61,6 +63,7 @@ impl MockFile {
             modified,
             streams: Some(0),
             security: Some(default_security()),
+            ea: Some(0),
             in_use: false,
         }
     }
@@ -72,6 +75,7 @@ pub fn default_security() -> SecurityInfo {
         owner: vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1],
         dacl: Some(vec![vec![0, 0x10, 20, 0, 0xFF, 1, 0x1F, 0]]),
         dacl_protected: false,
+        label: Vec::new(),
     }
 }
 
@@ -104,6 +108,12 @@ pub enum MockFault {
     RecycleRefused,
     /// `link` reports success but links nothing (the verification must catch it).
     LinkSilentlyNothing,
+    /// `recycle` moves the item to the bin but reports a failure with this code (an executor
+    /// that ended without a completion notice).
+    RecycleMovesThenFails(u32),
+    /// `open_pair` adds a name (`<keep>.gained`) to the kept file right before reading its
+    /// facts (a name gained after re-validation).
+    GainKeepLinkOnOpen,
 }
 
 #[derive(Default)]
@@ -340,6 +350,7 @@ impl MockLinkFs {
             observed: Self::observe_locked(st, path)?,
             fs_name: st.fs_name.clone(),
             alternate_streams: f.streams,
+            extended_attributes: f.ea,
             security: f.security.clone(),
         })
     }
@@ -539,6 +550,10 @@ impl HardlinkOps for MockLinkFs {
             error: ObserveError::NotFound,
         };
         let keep_id = st.names.get(&key(&kp)).ok_or(missing(Which::Keep))?.1;
+        if Self::take(&mut st, &MockFault::GainKeepLinkOnOpen) {
+            let name = format!("{kp}.gained");
+            st.names.insert(key(&name), (name, keep_id));
+        }
         let replace_id = st.names.get(&key(&rp)).ok_or(missing(Which::Replace))?.1;
         for id in [keep_id, replace_id] {
             if st.files.get(&id).is_some_and(|f| f.in_use) || st.held.contains(&id) {
@@ -571,6 +586,7 @@ impl HardlinkOps for MockLinkFs {
         path: &Path,
         expect: FsId,
         volume_serial: u64,
+        unchanged: Option<LinkedState>,
     ) -> Result<(), HardlinkError> {
         {
             let mut st = guard(&self.st);
@@ -592,6 +608,10 @@ impl HardlinkOps for MockLinkFs {
             }
             if Self::link_count(&st, id) < 2 {
                 return Err(HardlinkError::Mismatch(SkipCode::LinkCountUnknown));
+            }
+            if let (Some(u), Some(f)) = (unchanged, st.files.get(&id)) {
+                u.check(f.content.len() as u64, f.modified)
+                    .map_err(HardlinkError::Mismatch)?;
             }
             if st.held.contains(&id) || st.files.get(&id).is_some_and(|f| f.in_use) {
                 return Err(HardlinkError::Os {
@@ -686,6 +706,25 @@ impl RecycleBin for MockLinkFs {
                 continue;
             }
             if let Some(code) = Self::take_fault(&mut st, MockPoint::Recycle) {
+                outcomes.push(Outcome::Failed {
+                    code,
+                    message: None,
+                });
+                continue;
+            }
+            let lies = st
+                .faults
+                .iter()
+                .position(|f| matches!(f, MockFault::RecycleMovesThenFails(_)));
+            if let Some(pos) = lies
+                && let MockFault::RecycleMovesThenFails(code) = st.faults.remove(pos)
+            {
+                if let Some(entry) = st.names.remove(&key(&p)) {
+                    st.next_bin += 1;
+                    let rid = format!("$R{:06}", st.next_bin);
+                    st.bin.insert(rid, entry);
+                    st.events.push(format!("recycle {p}"));
+                }
                 outcomes.push(Outcome::Failed {
                     code,
                     message: None,

@@ -14,6 +14,9 @@ pub struct PruneReport {
     pub deleted: u32,
     /// Expired files kept because they hold unacknowledged incomplete operations.
     pub kept_unacknowledged: u32,
+    /// Expired files kept because they hold hardlink items that are not resolved yet (the
+    /// journal is the only record of the temporary file with the original data).
+    pub kept_hardlink: u32,
     /// Files that could not be inspected or deleted.
     pub errors: u32,
 }
@@ -59,9 +62,27 @@ pub(crate) fn prune(
         .filter(|o| !o.acknowledged && o.is_incomplete())
         .map(|o| o.file.as_str())
         .collect();
+    // Never drop the only record of a hardlink item's temporary file (unresolved recovery, a
+    // failed rollback, a pending item). Its recovery lines may sit in a newer file that is
+    // pruned first: the item then becomes a recovery candidate again, which is harmless
+    // (recovery decides from the current state) and journals its state anew.
+    let hardlink: HashSet<&str> = index
+        .operations
+        .iter()
+        .filter(|o| {
+            o.items
+                .iter()
+                .any(super::ItemEntry::hardlink_needs_attention)
+        })
+        .map(|o| o.file.as_str())
+        .collect();
     for name in expired {
         if keep.contains(name.as_str()) {
             report.kept_unacknowledged += 1;
+            continue;
+        }
+        if hardlink.contains(name.as_str()) {
+            report.kept_hardlink += 1;
             continue;
         }
         match fs::remove_file(dir.join(&name)) {

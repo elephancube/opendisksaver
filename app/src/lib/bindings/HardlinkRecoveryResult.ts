@@ -24,6 +24,11 @@ action: ActionKind,
  */
 path: string, 
 /**
+ * The temporary name that holds (or held) the replaced file's original data: where to
+ * look for it by hand when the state is unresolved.
+ */
+tempPath: string, 
+/**
  * What was found and done.
  */
 state: RecoveryState, 

@@ -3,4 +3,4 @@
 /**
  * A warning shown before executing (§8.3; UI key `hardlink.warning.<warning>`).
  */
-export type HardlinkWarning = "editsChangeAll" | "saveBreaksLink" | "backupDuplicates" | "freedAfterEmptying" | "linkCountsUnknown" | "syncDiscoveryIncomplete";
+export type HardlinkWarning = "editsChangeAll" | "saveBreaksLink" | "backupDuplicates" | "freedAfterEmptying" | "linkCountsUnknown" | "syncDiscoveryIncomplete" | "attributesReplaced";

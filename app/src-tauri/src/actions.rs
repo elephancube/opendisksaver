@@ -293,6 +293,37 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| err("actions.failed"))?
 }
 
+/// Computes and stores the preview of `selection` on scan `scan_id`.
+pub(crate) fn make_preview(
+    app: &AppHandle,
+    scan_id: u64,
+    selection: &Selection,
+) -> Result<PreviewHandle, ErrorPayload> {
+    let r = scan_result(app, scan_id)?;
+    let ctx = context(&r)?;
+    platform_fs()?;
+    let bin = app
+        .state::<RecycleService>()
+        .get()
+        .map_err(|_| err("actions.recycleUnavailable"))?;
+    let settings = app.state::<SettingsStore>().get();
+    let p = preview(
+        &ctx,
+        selection,
+        bin.as_ref(),
+        PreviewOptions {
+            bulk: &settings.bulk,
+            dry_run: effective_dry_run(app),
+        },
+    );
+    let summary = p.summary.clone();
+    let preview_id = app.state::<ActionService>().store_preview(scan_id, p);
+    Ok(PreviewHandle {
+        preview_id,
+        summary,
+    })
+}
+
 /// Computes the preview of `selection` on scan `scan_id`.
 #[tauri::command]
 pub async fn action_preview(
@@ -300,32 +331,7 @@ pub async fn action_preview(
     scan_id: u64,
     selection: Selection,
 ) -> Result<PreviewHandle, ErrorPayload> {
-    blocking(app, move |app| {
-        let r = scan_result(app, scan_id)?;
-        let ctx = context(&r)?;
-        platform_fs()?;
-        let bin = app
-            .state::<RecycleService>()
-            .get()
-            .map_err(|_| err("actions.recycleUnavailable"))?;
-        let settings = app.state::<SettingsStore>().get();
-        let p = preview(
-            &ctx,
-            &selection,
-            bin.as_ref(),
-            PreviewOptions {
-                bulk: &settings.bulk,
-                dry_run: effective_dry_run(app),
-            },
-        );
-        let summary = p.summary.clone();
-        let preview_id = app.state::<ActionService>().store_preview(scan_id, p);
-        Ok(PreviewHandle {
-            preview_id,
-            summary,
-        })
-    })
-    .await
+    blocking(app, move |app| make_preview(app, scan_id, &selection)).await
 }
 
 /// A page of the accepted items of a preview.

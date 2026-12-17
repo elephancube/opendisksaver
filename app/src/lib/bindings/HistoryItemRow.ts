@@ -52,4 +52,9 @@ previousPin: PinState | null,
 /**
  * `unpin` items: the state the dehydration follow-up found, if recorded.
  */
-followUp: DehydrationStatus | null, };
+followUp: DehydrationStatus | null, 
+/**
+ * `hardlinkReplace` items whose replacement is unresolved: the temporary
+ * name that still holds the original data.
+ */
+hardlinkTemp?: string, };

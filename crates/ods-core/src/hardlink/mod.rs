@@ -17,9 +17,14 @@
 //! - same NTFS volume as the scan (volume serial, file system name `NTFS`, stable file ids);
 //! - no sync folder (registered or not) and no cloud markers, the denylist on **every** name of
 //!   both files;
-//! - B has exactly one link (otherwise nothing is freed); A has fewer than [`MAX_LINKS`];
-//! - neither file encrypted (EFS), a reparse point, or carrying alternate data streams;
-//! - same owner and same DACL (see [`SecurityInfo`] for the comparison);
+//! - B has exactly one link (otherwise nothing is freed); A has fewer than [`MAX_LINKS`], and
+//!   no more names than re-validation saw (plus the links this operation added): a name A
+//!   gained after its names were checked against the denylist and the sync folders is refused
+//!   (`keepChanged`);
+//! - neither file encrypted (EFS), `OFFLINE`, a reparse point, or carrying alternate data
+//!   streams or extended attributes (EAs);
+//! - same owner, same DACL and same mandatory integrity label (see [`SecurityInfo`] for the
+//!   comparison);
 //! - both files unchanged since the scan (file id, size, last write time, final path), and
 //!   A and B not already the same file;
 //! - names Win32 would alter are refused at selection;
@@ -40,8 +45,10 @@
 //! 3. Journal step [`HardlinkStep::Rename`] (flushed) → rename B to T **through B's handle**
 //!    (`FileRenameInfo`, never replacing).
 //! 4. Journal step [`HardlinkStep::Link`] (flushed) → create the name B as a link to A
-//!    (`CreateHardLinkW`), then verify that B now names A's file (file id, volume, final path,
-//!    link count ≥ 2). On failure: roll back (below).
+//!    through A's handle, in the folder held open since step 1 (Windows: `FileLinkInformation`
+//!    relative to that folder's handle, so a junction retargeted meanwhile cannot redirect
+//!    it), then verify that B now names A's file (file id, volume, final path, link count ≥
+//!    2). On failure: roll back (below).
 //! 5. Journal step [`HardlinkStep::Recycle`] (flushed) → close both handles → send T to the
 //!    Recycle Bin through the platform's [`RecycleBin`] with T's identity checked right before
 //!    the move (B's file id, size and last write time, T's final path). Never deleted
@@ -50,10 +57,15 @@
 //!
 //! **Rollback** ([`HardlinkStep::Rollback`] journaled first): if the name B exists and names
 //! A's file, that name is removed ([`HardlinkOps::remove_link`]: only a name of a file with at
-//! least two links, checked on the deleting handle, so no data can be lost); then T is renamed
-//! back to B (through the held handle, or [`HardlinkOps::rename_file`] which checks T's file id
-//! on its handle). If the rollback itself fails, the item is journaled as failed with
-//! `rollbackFailed` and left to recovery; T keeps B's data in any case.
+//! least two links whose size and last write time are still A's, checked on the deleting
+//! handle, so no data and no edit can be lost); then T is renamed back to B (through the held
+//! handle, or [`HardlinkOps::rename_file`] which checks T's file id on its handle). After the
+//! handles were closed (a failed recycle), T is inspected **first**: only if T still is B's
+//! file is anything touched; if T is gone while B names A's file, the Recycle Bin moved T
+//! despite reporting a failure — the replacement is left as it is
+//! ([`failure::RECYCLE_UNCONFIRMED`]); anything else is left alone for recovery. If the
+//! rollback itself fails, the item is journaled as failed with `rollbackFailed` and left to
+//! recovery; T keeps B's data in any case.
 //!
 //! # Recovery of interrupted items ([`recover`])
 //!
@@ -65,7 +77,7 @@
 //! | ---------------- | ------------------- | ---------------------------- | -------- |
 //! | B's file         | absent / not B's    | not started or rolled back   | nothing ([`RecoveryState::Untouched`]) |
 //! | absent           | B's file            | renamed, not linked          | rename T → B ([`RecoveryState::RenamedBack`]) |
-//! | A's file         | B's file            | linked, T not recycled       | remove the name B (A's file keeps its other names), rename T → B ([`RecoveryState::RolledBack`]) |
+//! | A's file         | B's file            | linked, T not recycled       | remove the name B (A's file keeps its other names) if A's file is unchanged, rename T → B ([`RecoveryState::RolledBack`]; edited since: `linkedFileChanged`) |
 //! | A's file         | absent / not B's    | replacement done             | nothing ([`RecoveryState::Completed`]) |
 //! | absent           | absent / not B's    | unknown (user deleted B?)    | nothing ([`RecoveryState::Unresolved`]) |
 //! | another file     | any                 | B replaced by someone        | nothing ([`RecoveryState::Unresolved`]) |
@@ -74,10 +86,15 @@
 //! completed forward): the user sees the original file again and can repeat the operation. The
 //! same table completes an interrupted **undo** (its end state is the same "B is B's file").
 //! The candidates are the hardlink items of real runs whose intent has no result or whose
-//! result is a failure, and that have no recovery line yet
+//! result is a failure, and that have no recovery line yet — or whose last recovery line is
+//! an unresolved state with a **transient** cause ([`RecoveryState::is_retryable`]: the volume
+//! was unavailable, a check, rename or unlink failed), which is retried at every start and on
+//! request
 //! ([`JournalIndex::hardlink_recovery_candidates`](crate::journal::JournalIndex::hardlink_recovery_candidates)).
-//! The app runs it at startup and on request; each item's final state is journaled
-//! (`hardlinkRecovery` line). Running it again is harmless (every decision is taken from the
+//! Definitive states (`missing`, `replaceChanged`, `linkedFileChanged`, `lastLink`,
+//! `recordInvalid`) are final: the history shows T's path so the user can restore it by
+//! hand, and retention keeps the journal file. Each attempt is journaled (`hardlinkRecovery`
+//! line; the last one counts). Running it again is harmless (every decision is taken from the
 //! current state).
 //!
 //! Residual window: a crash after T was recycled but before the result line was written
@@ -112,9 +129,14 @@
 //! The pair is accepted only if these are byte-identical. Consequences, deliberately
 //! conservative: two files in different folders whose inherited ACEs have the same content
 //! compare equal (the ACEs are identical bytes); an explicit ACE never equals an inherited one
-//! with the same rights; a null DACL equals only a null DACL; ACE order matters. The group SID
-//! and the SACL are not compared (they do not grant access). Residual risk: later permission
-//! changes propagated from **either** parent folder now apply to the shared file.
+//! with the same rights; a null DACL equals only a null DACL; ACE order matters. The mandatory
+//! integrity label ACEs (from the SACL, readable with `READ_CONTROL`) must be identical too (a
+//! low-integrity process may write one file but not the other). The group SID and the rest
+//! of the SACL (auditing) are not compared (they do not grant access). Residual risk: later
+//! permission changes propagated from **either** parent folder now apply to the shared file.
+//!
+//! B's own attributes (read-only, hidden …), timestamps and any other per-file metadata are
+//! A's after the replacement; the preview says so ([`HardlinkWarning::AttributesReplaced`](crate::pipeline::HardlinkWarning::AttributesReplaced)).
 
 pub mod mock;
 mod recovery;
@@ -133,7 +155,7 @@ use crate::pipeline::{Expected, ObserveError, Observed, SkipCode, check_observed
 use crate::recycle::{BatchItem, ItemIdentity, RecycleBin, RestoreCheck, RestoreError, StopReason};
 use crate::scan::CancelToken;
 
-pub use recovery::{RecoveryState, recover};
+pub use recovery::{RETRYABLE_REASONS, RecoveryState, recover};
 
 /// Most links `CreateHardLinkW` allows per file on NTFS: A must have fewer before a link is
 /// added.
@@ -179,6 +201,13 @@ pub fn random_suffix() -> u64 {
 /// What the journal keeps about one replacement (in the intent of `hardlinkReplace` items and,
 /// copied, of `hardlinkUndo` items): enough to recover an interrupted item from the file
 /// system state alone and to undo it (§8.3, §10.4).
+///
+/// Compatibility: journals outlive versions (recovery reads records of earlier launches).
+/// Unknown fields are ignored when reading, and **every field added after the first release
+/// must be optional** (`Option` with `#[serde(default, skip_serializing_if =
+/// "Option::is_none")]`, or `#[serde(default)]`), so that older lines still parse and
+/// remain recoverable. The fields below without a default are the original set and must
+/// never be removed or renamed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardlinkRecord {
@@ -250,6 +279,9 @@ pub struct SecurityInfo {
     pub dacl: Option<Vec<Vec<u8>>>,
     /// The DACL is protected from inheritance (`SE_DACL_PROTECTED`).
     pub dacl_protected: bool,
+    /// The mandatory integrity label ACEs of the SACL, each exactly as stored (empty: no
+    /// label, i.e. the default medium level).
+    pub label: Vec<Vec<u8>>,
 }
 
 /// What the platform read about one file through the handle it holds.
@@ -262,6 +294,8 @@ pub struct HeldFile {
     pub fs_name: String,
     /// Named (alternate) data streams; `None` if they could not be listed.
     pub alternate_streams: Option<u32>,
+    /// Size of the extended attributes in bytes (0: none); `None` if it could not be read.
+    pub extended_attributes: Option<u32>,
     /// Owner and DACL; `None` if they could not be read.
     pub security: Option<SecurityInfo>,
 }
@@ -309,6 +343,12 @@ pub enum HardlinkRefusal {
     KeepChanged,
     /// The file to keep no longer exists.
     KeepMissing,
+    /// Extended attributes (EAs).
+    ExtendedAttributes,
+    /// The extended attributes could not be checked.
+    ExtendedAttributesUnknown,
+    /// Different mandatory integrity labels.
+    LabelDiffers,
 }
 
 impl HardlinkRefusal {
@@ -333,6 +373,9 @@ impl HardlinkRefusal {
             Self::InUse => "inUse",
             Self::KeepChanged => "keepChanged",
             Self::KeepMissing => "keepMissing",
+            Self::ExtendedAttributes => "extendedAttributes",
+            Self::ExtendedAttributesUnknown => "extendedAttributesUnknown",
+            Self::LabelDiffers => "labelDiffers",
         }
     }
 }
@@ -410,6 +453,45 @@ impl HardlinkError {
 // Platform interface
 // ---------------------------------------------------------------------------------------------
 
+/// The state a shared file (A's) must still have before one of its names is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedState {
+    /// Size.
+    pub size: u64,
+    /// Last write time (0: unknown, not compared).
+    pub modified: FileTime,
+}
+
+impl LinkedState {
+    /// A's state as recorded at replacement.
+    pub fn of(rec: &HardlinkRecord) -> Self {
+        Self {
+            size: rec.size,
+            modified: rec.keep_modified,
+        }
+    }
+
+    /// The mismatch code if `o` (size, last write time) differs from this state.
+    pub fn check(&self, size: u64, modified: FileTime) -> Result<(), SkipCode> {
+        if size != self.size {
+            return Err(SkipCode::SizeChanged);
+        }
+        if self.modified != 0 && modified != self.modified {
+            return Err(SkipCode::ModifiedChanged);
+        }
+        Ok(())
+    }
+}
+
+/// `true` for the mismatches [`HardlinkOps::remove_link`] reports when the shared file was
+/// edited.
+pub(crate) fn is_edit_mismatch(e: &HardlinkError) -> bool {
+    matches!(
+        e,
+        HardlinkError::Mismatch(SkipCode::SizeChanged | SkipCode::ModifiedChanged)
+    )
+}
+
 /// Platform primitives of the hardlink replacement. Implementations must never read file data
 /// except in [`HeldPair::contents_equal`], never follow a reparse point in the last component,
 /// and never delete data: the only removal is [`HardlinkOps::remove_link`], of a **name** of a
@@ -431,14 +513,18 @@ pub trait HardlinkOps: Send + Sync {
     fn inspect(&self, path: &Path) -> Result<Option<Observed>, HardlinkError>;
 
     /// Removes the name `path` if — checked on the handle used to delete it, which denies
-    /// writing and deleting to others — it names file `expect` on volume `volume_serial` and
-    /// that file has at least two links (so its data stays reachable through another name).
-    /// Otherwise [`HardlinkError::Mismatch`] and nothing changes.
+    /// writing and deleting to others — it names file `expect` on volume `volume_serial`,
+    /// that file has at least two links (so its data stays reachable through another name)
+    /// and, if `unchanged` is given, still has that size and last write time (so an edit made
+    /// through the name is never silently reverted: [`SkipCode::SizeChanged`] /
+    /// [`SkipCode::ModifiedChanged`]). Otherwise [`HardlinkError::Mismatch`] and nothing
+    /// changes.
     fn remove_link(
         &self,
         path: &Path,
         expect: FsId,
         volume_serial: u64,
+        unchanged: Option<LinkedState>,
     ) -> Result<(), HardlinkError>;
 
     /// Renames `from` to `to` (never replacing an existing `to`) if — checked on the handle
@@ -497,6 +583,9 @@ pub struct PairExpect {
     pub replace: FileExpect,
     /// The scan's volume serial.
     pub volume_serial: u64,
+    /// Most names A may have: its link count when re-validation checked every name, plus the
+    /// links this operation added to it since (`None`: not known, not compared).
+    pub keep_links: Option<u32>,
 }
 
 fn file_matches(e: &FileExpect, o: &Observed, serial: u64) -> Result<(), SkipCode> {
@@ -529,6 +618,10 @@ pub fn check_pair(e: &PairExpect, keep: &HeldFile, replace: &HeldFile) -> Result
         if f.observed.attrs.contains(FileAttrs::REPARSE_POINT) || f.observed.reparse_tag.is_some() {
             return refuse(HardlinkRefusal::ReparsePoint);
         }
+        // Offline (HSM / remote storage): its data may not be local; never read or linked.
+        if f.observed.attrs.contains(FileAttrs::OFFLINE) {
+            return Err(SkipCode::CloudPlaceholder.code().to_owned());
+        }
     }
     file_matches(&e.replace, ro, e.volume_serial).map_err(|c| c.code().to_owned())?;
     if file_matches(&e.keep, ko, e.volume_serial).is_err() {
@@ -541,12 +634,21 @@ pub fn check_pair(e: &PairExpect, keep: &HeldFile, replace: &HeldFile) -> Result
         (None, _) | (_, None) => return refuse(HardlinkRefusal::LinkCountUnknown),
         (Some(n), _) if n != 1 => return refuse(HardlinkRefusal::ReplaceHasLinks),
         (_, Some(n)) if n >= MAX_LINKS => return refuse(HardlinkRefusal::LinkLimit),
+        // A gained a name after re-validation checked all of its names.
+        (_, Some(n)) if e.keep_links.is_some_and(|max| n > max) => {
+            return refuse(HardlinkRefusal::KeepChanged);
+        }
         _ => {}
     }
     match (keep.alternate_streams, replace.alternate_streams) {
         (Some(0), Some(0)) => {}
         (None, _) | (_, None) => return refuse(HardlinkRefusal::StreamsUnknown),
         _ => return refuse(HardlinkRefusal::AlternateStreams),
+    }
+    match (keep.extended_attributes, replace.extended_attributes) {
+        (Some(0), Some(0)) => {}
+        (None, _) | (_, None) => return refuse(HardlinkRefusal::ExtendedAttributesUnknown),
+        _ => return refuse(HardlinkRefusal::ExtendedAttributes),
     }
     match (&keep.security, &replace.security) {
         (Some(a), Some(b)) => {
@@ -555,6 +657,9 @@ pub fn check_pair(e: &PairExpect, keep: &HeldFile, replace: &HeldFile) -> Result
             }
             if a.dacl != b.dacl || a.dacl_protected != b.dacl_protected {
                 return refuse(HardlinkRefusal::DaclDiffers);
+            }
+            if a.label != b.label {
+                return refuse(HardlinkRefusal::LabelDiffers);
             }
         }
         _ => return refuse(HardlinkRefusal::SecurityUnreadable),
@@ -631,6 +736,10 @@ pub mod failure {
     pub const RECYCLE: &str = "hardlinkRecycleFailed";
     /// A rollback failed: left to the recovery (the temporary file keeps B's data).
     pub const ROLLBACK: &str = "hardlinkRollbackFailed";
+    /// The Recycle Bin reported a failure, but the temporary file is gone and B names the
+    /// kept file: the replacement was left as it is (the temporary file is most likely in the
+    /// Recycle Bin, without a recorded id, so it cannot be undone from history).
+    pub const RECYCLE_UNCONFIRMED: &str = "hardlinkRecycleUnconfirmed";
     /// Reading the contents failed.
     pub const READ: &str = "hardlinkReadFailed";
 }
@@ -686,35 +795,81 @@ fn open_refusal(e: &HardlinkError) -> Option<String> {
     })
 }
 
+/// How a rollback ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackEnd {
+    /// B is its original file again.
+    Restored,
+    /// T is gone and B names A's file: the replacement had in fact completed. Left as is.
+    LeftLinked,
+}
+
 /// Undoes a partly done replacement: removes the name B if it names A's file, then renames T
-/// back to B (through the held handle when there is one).
+/// back to B (through the held handle when there is one). Without the held pair (after a
+/// failed recycle) T is inspected first and nothing is touched unless T still is B's file.
 fn rollback(
     ops: &dyn HardlinkOps,
     pair: Option<&mut Box<dyn HeldPair + '_>>,
     job: &ReplaceJob<'_>,
-) -> Result<(), HardlinkError> {
+) -> Result<RollbackEnd, HardlinkError> {
     let rec = job.record;
     let b = job.replace_path();
+    let Some(p) = pair else {
+        return rollback_unheld(ops, job);
+    };
+    // B's handle is held, so T still is B's file.
     match ops.inspect(&b)? {
         None => {}
         Some(o) if is_file(&o, rec.keep_fs_id, rec.volume_serial) => {
             // Removing a name of A's file needs A's handle closed (it denies delete sharing).
-            let mut pair_ref = pair;
-            if let Some(p) = pair_ref.as_mut() {
-                p.release_keep();
-            }
-            ops.remove_link(&b, rec.keep_fs_id, rec.volume_serial)?;
-            return match pair_ref {
-                Some(p) => p.rename_back(),
-                None => ops.rename_file(&job.temp_path(), &b, rec.replace_fs_id, rec.volume_serial),
-            };
+            p.release_keep();
+            ops.remove_link(
+                &b,
+                rec.keep_fs_id,
+                rec.volume_serial,
+                Some(LinkedState::of(rec)),
+            )?;
         }
         // Something else took the name B: never touch it; T keeps B's data.
         Some(_) => return Err(HardlinkError::Mismatch(SkipCode::IdentityChanged)),
     }
-    match pair {
-        Some(p) => p.rename_back(),
-        None => ops.rename_file(&job.temp_path(), &b, rec.replace_fs_id, rec.volume_serial),
+    p.rename_back()?;
+    Ok(RollbackEnd::Restored)
+}
+
+/// [`rollback`] with no handle held: T first, then B.
+fn rollback_unheld(
+    ops: &dyn HardlinkOps,
+    job: &ReplaceJob<'_>,
+) -> Result<RollbackEnd, HardlinkError> {
+    let rec = job.record;
+    let (b, t) = (job.replace_path(), job.temp_path());
+    let t_obs = ops.inspect(&t)?;
+    let b_obs = ops.inspect(&b)?;
+    let b_is_a = b_obs
+        .as_ref()
+        .is_some_and(|o| is_file(o, rec.keep_fs_id, rec.volume_serial));
+    match t_obs {
+        Some(o) if is_file(&o, rec.replace_fs_id, rec.volume_serial) => {
+            match b_obs {
+                None => {}
+                Some(_) if b_is_a => ops.remove_link(
+                    &b,
+                    rec.keep_fs_id,
+                    rec.volume_serial,
+                    Some(LinkedState::of(rec)),
+                )?,
+                // Something else took the name B: never touch it; T keeps B's data.
+                Some(_) => return Err(HardlinkError::Mismatch(SkipCode::IdentityChanged)),
+            }
+            ops.rename_file(&t, &b, rec.replace_fs_id, rec.volume_serial)?;
+            Ok(RollbackEnd::Restored)
+        }
+        // T was moved after all (the Recycle Bin reported a failure, e.g. it ended without a
+        // completion notice): B is a whole file, leave it linked.
+        None if b_is_a => Ok(RollbackEnd::LeftLinked),
+        // Unknown state: touch nothing, recovery decides later.
+        _ => Err(HardlinkError::Mismatch(SkipCode::IdentityChanged)),
     }
 }
 
@@ -889,8 +1044,12 @@ fn roll_back(
     let journaled = step(HardlinkStep::Rollback);
     let stop = (!journaled).then_some(ReplaceStop::Journal);
     match rollback(ops, pair, job) {
-        Ok(()) => Replaced {
+        Ok(RollbackEnd::Restored) => Replaced {
             outcome: failed(code, key),
+            stop,
+        },
+        Ok(RollbackEnd::LeftLinked) => Replaced {
+            outcome: failed(code, failure::RECYCLE_UNCONFIRMED),
             stop,
         },
         Err(_) => Replaced {
@@ -1019,7 +1178,12 @@ pub fn undo_one(
             reason: crate::journal::NotRunReason::Aborted,
         };
     }
-    if let Err(e) = ops.remove_link(replace_path, keep, serial) {
+    if let Err(e) = ops.remove_link(replace_path, keep, serial, Some(LinkedState::of(record))) {
+        // Edited between the check above and the handle: B keeps the edit; T stays restored
+        // (B is unchanged, recovery finds "linked, T present" and refuses for the same reason).
+        if is_edit_mismatch(&e) {
+            return skipped(undo_skip::LINKED_FILE_CHANGED);
+        }
         return fail(&e);
     }
 

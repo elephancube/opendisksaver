@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     api,
+    type HardlinkUndoReport,
     type HistoryItemRow,
     type OperationSummary,
     type RepinReport,
@@ -10,8 +11,11 @@
   import {
     ITEM_PAGE,
     actionKey,
+    canHardlinkUndo,
     canUndo,
     endKey,
+    hardlinkUndoStatusMessage,
+    hardlinkUndoTally,
     outcomeCounts,
     permanentInMixed,
     outcomeKey,
@@ -33,6 +37,7 @@
   let report = $state<RestoreReport | null>(null);
   let exported = $state<string | null>(null);
   let repinReport = $state<RepinReport | null>(null);
+  let hardlinkReport = $state<HardlinkUndoReport | null>(null);
   /** "Pin again" waiting for confirmation: item ids (`null`: all) and whether it downloads. */
   let confirmRepin = $state<{ ids: number[] | null; downloads: boolean } | null>(null);
 
@@ -40,6 +45,8 @@
   const counts = $derived(outcomeCounts(op));
   const permanent = $derived(permanentInMixed(op));
   const tally = $derived(report ? restoreTally(report) : null);
+  const hardlinkUndoable = $derived(canHardlinkUndo(op));
+  const hardlinkTally = $derived(hardlinkReport ? hardlinkUndoTally(hardlinkReport) : null);
   const repinnable = $derived(canRepin(op));
   const repinDone = $derived(repinReport ? repinTally(repinReport) : null);
 
@@ -94,6 +101,21 @@
     }
   }
 
+  /** Turns replaced files back into independent files (the original comes from the bin). */
+  async function hardlinkUndo(itemIds: number[] | null) {
+    busy = true;
+    error = null;
+    try {
+      hardlinkReport = await api.historyHardlinkUndo(op.id, itemIds);
+      if (expanded) await loadItems(true);
+      onchanged();
+    } catch (e) {
+      error = e;
+    } finally {
+      busy = false;
+    }
+  }
+
   async function exportCsv() {
     error = null;
     exported = null;
@@ -119,6 +141,18 @@
       {#if undoable}
         <button type="button" class="primary" disabled={busy} onclick={() => void undo(null)}>
           {busy ? t('history.undoing') : t('history.undoAll', { count: op.restorable })}
+        </button>
+      {/if}
+      {#if hardlinkUndoable}
+        <button
+          type="button"
+          class="primary"
+          disabled={busy}
+          onclick={() => void hardlinkUndo(null)}
+        >
+          {busy
+            ? t('history.undoing')
+            : t('history.hardlinkUndoAll', { count: op.hardlinkUndoable })}
         </button>
       {/if}
       {#if repinnable}
@@ -237,6 +271,39 @@
     </section>
   {/if}
 
+  {#if hardlinkReport && hardlinkTally}
+    <section class="report" aria-label={t('history.hardlinkUndo.heading')}>
+      <div class="report-head">
+        <strong>{t('history.hardlinkUndo.heading')}</strong>
+        <button type="button" onclick={() => (hardlinkReport = null)}>
+          {t('history.restore.close')}
+        </button>
+      </div>
+      {#if hardlinkReport.dryRun}
+        <p class="dry-note">{t('history.hardlinkUndo.dryRun')}</p>
+      {:else}
+        <p>
+          {t('history.hardlinkUndo.summary', {
+            done: hardlinkTally.undone,
+            total: hardlinkTally.total,
+          })}
+        </p>
+      {/if}
+      {#if hardlinkReport.journalError}
+        <p class="problem" role="alert">{t('history.restore.journalError')}</p>
+      {/if}
+      <ul class="results">
+        {#each hardlinkReport.items as r (r.index)}
+          {@const m = hardlinkUndoStatusMessage(r.status)}
+          <li class:problem={r.status.kind !== 'undone' && r.status.kind !== 'simulated'}>
+            <span class="path">{r.path}</span>
+            <span>{t(m.key, m.params)}</span>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+
   {#if report && tally}
     <section class="report" aria-label={t('history.restore.heading')}>
       <div class="report-head">
@@ -293,6 +360,9 @@
                 {@const f = followUpStatusMessage(row.followUp)}
                 <br /><small>{t(f.key, f.params)}</small>
               {/if}
+              {#if row.hardlinkTemp}
+                <br /><small>{t('hardlink.recovery.tempPath', { path: row.hardlinkTemp })}</small>
+              {/if}
             </td>
             <td>
               {#if row.restorable && !op.dryRun}
@@ -307,6 +377,14 @@
                     (confirmRepin = { ids: [row.index], downloads: row.previousPin === 'pinned' })}
                 >
                   {t('history.repinItem')}
+                </button>
+              {:else if row.hardlinkUndoable && !op.dryRun}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onclick={() => void hardlinkUndo([row.index])}
+                >
+                  {t('history.hardlinkUndoItem')}
                 </button>
               {:else if row.undoUnsupported}
                 <small>{t('history.undoUnsupported')}</small>

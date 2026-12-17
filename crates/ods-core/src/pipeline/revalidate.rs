@@ -298,6 +298,17 @@ pub fn revalidate_item(
     fs: &dyn Revalidator,
     cancel: &CancelToken,
 ) -> Result<(), RevalidationFailure> {
+    revalidate_item_observed(ctx, item, fs, cancel).map(drop)
+}
+
+/// [`revalidate_item`], returning what the check observed (e.g. the link count whose names
+/// were all checked).
+pub(crate) fn revalidate_item_observed(
+    ctx: &ScanContext<'_>,
+    item: &ActionItem,
+    fs: &dyn Revalidator,
+    cancel: &CancelToken,
+) -> Result<Observed, RevalidationFailure> {
     let volume = ctx.tree.volume();
     let o = fs
         .observe(Path::new(&item.path))
@@ -316,10 +327,11 @@ pub fn revalidate_item(
         return Err(SkipCode::SyncFolder.into());
     }
     if item.is_dir {
-        check_tree(ctx, fs, item.node, &item.path, cancel)
+        check_tree(ctx, fs, item.node, &item.path, cancel)?;
     } else {
-        check_links(ctx, fs, &item.path, &o)
+        check_links(ctx, fs, &item.path, &o)?;
     }
+    Ok(o)
 }
 
 /// Compares a folder's subtree on disk with the scan.

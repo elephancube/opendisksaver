@@ -37,6 +37,19 @@ import type { OnlineOnlyRow } from './bindings/OnlineOnlyRow';
 import type { RepinReport } from './bindings/RepinReport';
 import type { UnpinEvent } from './bindings/UnpinEvent';
 import type { UnpinPreviewHandle } from './bindings/UnpinPreviewHandle';
+import type { DuplicateEvent } from './bindings/DuplicateEvent';
+import type { DuplicateFileRow } from './bindings/DuplicateFileRow';
+import type { DuplicateGroupRow } from './bindings/DuplicateGroupRow';
+import type { DuplicateSummary } from './bindings/DuplicateSummary';
+import type { GroupPick } from './bindings/GroupPick';
+import type { HardlinkExcluded } from './bindings/HardlinkExcluded';
+import type { HardlinkPreviewHandle } from './bindings/HardlinkPreviewHandle';
+import type { HardlinkRecoveryResult } from './bindings/HardlinkRecoveryResult';
+import type { HardlinkRow } from './bindings/HardlinkRow';
+import type { HardlinkSelection } from './bindings/HardlinkSelection';
+import type { HardlinkUndoReport } from './bindings/HardlinkUndoReport';
+import type { KeepPlan } from './bindings/KeepPlan';
+import type { KeepRequest } from './bindings/KeepRequest';
 import { mockApi } from './api.mock';
 
 export type {
@@ -94,6 +107,40 @@ export type { DehydrationStatus } from './bindings/DehydrationStatus';
 export type { RepinItemResult } from './bindings/RepinItemResult';
 export type { RepinStatus } from './bindings/RepinStatus';
 export type { PinState } from './bindings/PinState';
+export type {
+  DuplicateEvent,
+  DuplicateFileRow,
+  DuplicateGroupRow,
+  DuplicateSummary,
+  GroupPick,
+  HardlinkExcluded,
+  HardlinkPreviewHandle,
+  HardlinkRecoveryResult,
+  HardlinkRow,
+  HardlinkSelection,
+  HardlinkUndoReport,
+  KeepPlan,
+  KeepRequest,
+};
+export type { DuplicateExclusion } from './bindings/DuplicateExclusion';
+export type { DuplicateProgressSnapshot } from './bindings/DuplicateProgressSnapshot';
+export type { DuplicateStage } from './bindings/DuplicateStage';
+export type { ExclusionCount } from './bindings/ExclusionCount';
+export type { HardlinkExclude } from './bindings/HardlinkExclude';
+export type { HardlinkExcludeCount } from './bindings/HardlinkExcludeCount';
+export type { HardlinkGroup } from './bindings/HardlinkGroup';
+export type { HardlinkSummary } from './bindings/HardlinkSummary';
+export type { HardlinkUndoItem } from './bindings/HardlinkUndoItem';
+export type { HardlinkUndoStatus } from './bindings/HardlinkUndoStatus';
+export type { HardlinkWarning } from './bindings/HardlinkWarning';
+export type { KeepPlanSummary } from './bindings/KeepPlanSummary';
+export type { KeepPolicy } from './bindings/KeepPolicy';
+export type { ManualKeep } from './bindings/ManualKeep';
+export type { PlannedGroup } from './bindings/PlannedGroup';
+export type { RecoveryState } from './bindings/RecoveryState';
+export type { SkipReason } from './bindings/SkipReason';
+export type { SkippedGroup } from './bindings/SkippedGroup';
+export type { BulkConfirmation } from './bindings/BulkConfirmation';
 
 /**
  * Backend API. Rejections are `{ code, params }` objects (see `errors.ts`); `scan.stale`
@@ -250,6 +297,72 @@ export interface Api {
   ): Promise<Page<FollowUpRow>>;
   /** Stops following an execution's files. */
   unpinFollowUpCancel(previewId: number): Promise<void>;
+  /**
+   * Starts duplicate detection (reads files; never cloud placeholders). Resolves once it
+   * started; `onEvent` receives progress and exactly one `finished` / `cancelled` / `failed`.
+   */
+  duplicatesStart(scanId: ScanId, onEvent: (event: DuplicateEvent) => void): Promise<void>;
+  /** Cancels a running detection. */
+  duplicatesCancel(): Promise<void>;
+  /** Totals of the latest detection of the scan (`duplicates.stale` if there is none). */
+  duplicatesSummary(scanId: ScanId): Promise<DuplicateSummary>;
+  /** A page of duplicate groups, largest reclaimable first. */
+  duplicatesGroups(scanId: ScanId, offset: number, limit: number): Promise<Page<DuplicateGroupRow>>;
+  /** A page of the copies in one group. */
+  duplicatesGroupFiles(
+    scanId: ScanId,
+    group: number,
+    offset: number,
+    limit: number,
+  ): Promise<Page<DuplicateFileRow>>;
+  /** Which copy of each group stays under a policy: `(keep, remove[])` pairs. */
+  duplicatesPlan(scanId: ScanId, request: KeepRequest): Promise<KeepPlan>;
+  /**
+   * Recycle Bin preview of the files to remove in `picks`. The backend rejects a batch that
+   * would remove every copy of a group. Continue with the `action*` commands.
+   */
+  duplicatesRecyclePreview(scanId: ScanId, picks: GroupPick[]): Promise<PreviewHandle>;
+  /** Hardlink replacement preview of `picks` (same rejection). Continue with `hardlink*`. */
+  duplicatesHardlinkPreview(scanId: ScanId, picks: GroupPick[]): Promise<HardlinkPreviewHandle>;
+  /** Hardlink replacement preview of an explicit selection (pairs picked elsewhere). */
+  hardlinkPreview(scanId: ScanId, selection: HardlinkSelection): Promise<HardlinkPreviewHandle>;
+  /** A page of the pairs a hardlink preview replaces. */
+  hardlinkPreviewItems(
+    previewId: number,
+    offset: number,
+    limit: number,
+  ): Promise<Page<HardlinkRow>>;
+  /** A page of the pairs a hardlink preview leaves out, with the reasons. */
+  hardlinkPreviewExcluded(
+    previewId: number,
+    offset: number,
+    limit: number,
+  ): Promise<Page<HardlinkExcluded>>;
+  /**
+   * Executes a hardlink preview (at most once). Resolves when the confirmation was accepted
+   * and the run started; `onEvent` receives progress and one `finished` / `failed` event.
+   */
+  hardlinkExecute(
+    previewId: number,
+    typedConfirmation: string | null,
+    onEvent: (event: ActionEvent) => void,
+  ): Promise<void>;
+  /** Requests cancellation of the running hardlink execution (between pairs). */
+  hardlinkCancel(): Promise<void>;
+  /** A page of the item results of a finished hardlink execution. */
+  hardlinkResultItems(
+    previewId: number,
+    filter: ResultFilter,
+    offset: number,
+    limit: number,
+  ): Promise<Page<ItemResult>>;
+  /**
+   * Undo of hardlink replacement: makes the replaced files of `opId` independent again
+   * (`null`: all undoable items). The original file comes back from the Recycle Bin.
+   */
+  historyHardlinkUndo(opId: OperationId, itemIds: number[] | null): Promise<HardlinkUndoReport>;
+  /** Resolves interrupted hardlink replacements and undos now; returns what was done. */
+  hardlinkRecover(): Promise<HardlinkRecoveryResult[]>;
 }
 
 /** Implementation backed by the Tauri commands. */
@@ -326,6 +439,39 @@ export const tauriApi: Api = {
   unpinFollowUpItems: (previewId, filter, offset, limit) =>
     invoke<Page<FollowUpRow>>('unpin_follow_up_items', { previewId, filter, offset, limit }),
   unpinFollowUpCancel: (previewId) => invoke<void>('unpin_follow_up_cancel', { previewId }),
+  duplicatesStart(scanId, onEvent) {
+    const channel = new Channel<DuplicateEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>('duplicates_start', { scanId, onEvent: channel });
+  },
+  duplicatesCancel: () => invoke<void>('duplicates_cancel'),
+  duplicatesSummary: (scanId) => invoke<DuplicateSummary>('duplicates_summary', { scanId }),
+  duplicatesGroups: (scanId, offset, limit) =>
+    invoke<Page<DuplicateGroupRow>>('duplicates_groups', { scanId, offset, limit }),
+  duplicatesGroupFiles: (scanId, group, offset, limit) =>
+    invoke<Page<DuplicateFileRow>>('duplicates_group_files', { scanId, group, offset, limit }),
+  duplicatesPlan: (scanId, request) => invoke<KeepPlan>('duplicates_plan', { scanId, request }),
+  duplicatesRecyclePreview: (scanId, picks) =>
+    invoke<PreviewHandle>('duplicates_recycle_preview', { scanId, picks }),
+  duplicatesHardlinkPreview: (scanId, picks) =>
+    invoke<HardlinkPreviewHandle>('duplicates_hardlink_preview', { scanId, picks }),
+  hardlinkPreview: (scanId, selection) =>
+    invoke<HardlinkPreviewHandle>('hardlink_preview', { scanId, selection }),
+  hardlinkPreviewItems: (previewId, offset, limit) =>
+    invoke<Page<HardlinkRow>>('hardlink_preview_items', { previewId, offset, limit }),
+  hardlinkPreviewExcluded: (previewId, offset, limit) =>
+    invoke<Page<HardlinkExcluded>>('hardlink_preview_excluded', { previewId, offset, limit }),
+  hardlinkExecute(previewId, typedConfirmation, onEvent) {
+    const channel = new Channel<ActionEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>('hardlink_execute', { previewId, typedConfirmation, onEvent: channel });
+  },
+  hardlinkCancel: () => invoke<void>('hardlink_cancel'),
+  hardlinkResultItems: (previewId, filter, offset, limit) =>
+    invoke<Page<ItemResult>>('hardlink_result_items', { previewId, filter, offset, limit }),
+  historyHardlinkUndo: (opId, itemIds) =>
+    invoke<HardlinkUndoReport>('history_hardlink_undo', { opId, itemIds }),
+  hardlinkRecover: () => invoke<HardlinkRecoveryResult[]>('hardlink_recover'),
 };
 
 /** `true` when running inside the Tauri webview (not a plain browser tab or a test). */

@@ -2,10 +2,14 @@
 
 /**
  * What the recovery found (and left) for one interrupted item.
+ *
+ * Journals outlive versions: a state written by a newer version reads as
+ * [`RecoveryState::Unknown`] (treated as final: this version does not act on it).
  */
 export type RecoveryState = { "kind": "untouched" } | { "kind": "renamedBack" } | { "kind": "rolledBack" } | { "kind": "completed" } | { "kind": "unresolved", 
 /**
- * Reason code (`missing`, `replaceChanged`, `observeFailed`, `volumeUnavailable`,
- * `renameFailed`, `unlinkFailed`, `recordInvalid`).
+ * Reason code (`missing`, `replaceChanged`, `linkedFileChanged`, `lastLink`,
+ * `recordInvalid`; transient: `observeFailed`, `volumeUnavailable`, `renameFailed`,
+ * `unlinkFailed`).
  */
-reason: string, };
+reason: string, } | { "kind": "unknown" };

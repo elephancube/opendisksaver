@@ -1,5 +1,7 @@
 import type {
   Api,
+  HardlinkUndoItem,
+  HardlinkUndoReport,
   HistoryItemRow,
   OperationSummary,
   Outcome,
@@ -20,6 +22,8 @@ type HistoryApi = Pick<
   | 'historyExportCsv'
   | 'historyRestore'
   | 'historyRepin'
+  | 'historyHardlinkUndo'
+  | 'hardlinkRecover'
 >;
 
 const MB = 1024 ** 2;
@@ -74,7 +78,7 @@ const item = (
 
 let ops: MockOp[] = [];
 let startup: StartupReport = { incomplete: [], warningCount: 0 };
-let nextOp = 4;
+let nextOp = 5;
 
 const unpinned = (previous: 'unspecified' | 'pinned'): Outcome => ({
   status: 'succeeded',
@@ -116,6 +120,20 @@ function reset() {
           recycleId: null,
           deletedNotRecycled: true,
         }),
+      ],
+    },
+    {
+      summary: {
+        id: 'mock-4',
+        kind: 'hardlinkReplace',
+        dryRun: false,
+        started: now - 30 * 60 * 1000,
+        ended: now - 30 * 60 * 1000 + 3000,
+        endStatus: 'completed',
+      },
+      items: [
+        item(0, 'D:\\Backup\\2024\\holiday.mp4', 640 * MB, ok(5), 'hardlinkReplace'),
+        item(1, 'D:\\Backup\\2024\\holiday-copy.mp4', 640 * MB, ok(6), 'hardlinkReplace'),
       ],
     },
     {
@@ -196,7 +214,7 @@ function reset() {
     ],
     warningCount: 0,
   };
-  nextOp = 4;
+  nextOp = 5;
 }
 reset();
 
@@ -284,7 +302,64 @@ function repinMock(
   return Promise.resolve({ repinOperation: id, dryRun: false, items, journalError: false });
 }
 
+/** Mock undo of hardlink replacement: every undoable item becomes independent again. */
+function hardlinkUndoMock(op: MockOp, itemIds: number[] | null): HardlinkUndoReport {
+  const wanted = op.items.filter((it) =>
+    itemIds ? itemIds.includes(it.index) : it.hardlinkUndoable,
+  );
+  const items: HardlinkUndoItem[] = wanted.map((it) => {
+    const status: HardlinkUndoItem['status'] = it.hardlinkUndoable
+      ? it.path.endsWith('-copy.mp4') && itemIds !== null
+        ? { kind: 'refused', reason: 'linkedFileChanged' }
+        : { kind: 'undone' }
+      : { kind: 'notUndoable' };
+    if (status.kind === 'undone') it.hardlinkUndoable = false;
+    return { index: it.index, path: it.path, size: it.size, status };
+  });
+  const done = items.some((r) => r.status.kind === 'undone');
+  let undoOperation: string | null = null;
+  if (done) {
+    undoOperation = `mock-${nextOp++}`;
+    ops.unshift({
+      summary: {
+        id: undoOperation,
+        kind: 'hardlinkUndo',
+        dryRun: false,
+        started: Date.now(),
+        ended: Date.now(),
+        endStatus: 'completed',
+      },
+      items: items
+        .filter((r) => r.status.kind === 'undone')
+        .map((r, n) => item(n, r.path, r.size, { status: 'succeeded' }, 'hardlinkUndo')),
+    });
+  }
+  return { undoOperation, dryRun: false, items, journalError: false };
+}
+
 export const historyMock: HistoryApi = {
+  historyHardlinkUndo: (opId, itemIds) => findOp(opId).then((op) => hardlinkUndoMock(op, itemIds)),
+  hardlinkRecover: () =>
+    Promise.resolve([
+      {
+        op: 'mock-0',
+        index: 0,
+        action: 'hardlinkReplace' as const,
+        path: 'D:\\Backup\\2024\\holiday.mp4',
+        tempPath: 'D:\\Backup\\2024\\holiday.mp4.ods-0.tmp',
+        state: { kind: 'rolledBack' as const },
+        journaled: true,
+      },
+      {
+        op: 'mock-0',
+        index: 1,
+        action: 'hardlinkReplace' as const,
+        path: 'D:\\Backup\\2024\\beach.mp4',
+        tempPath: 'D:\\Backup\\2024\\beach.mp4.ods-1.tmp',
+        state: { kind: 'unresolved' as const, reason: 'volumeUnavailable' },
+        journaled: true,
+      },
+    ]),
   historyStartupReport: () => Promise.resolve(structuredClone(startup)),
   historyAcknowledge(ids) {
     startup = { ...startup, incomplete: startup.incomplete.filter((o) => !ids.includes(o.id)) };

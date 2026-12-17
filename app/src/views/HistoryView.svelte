@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type OperationSummary } from '../lib/api';
+  import { api, type HardlinkRecoveryResult, type OperationSummary } from '../lib/api';
   import ErrorBanner from '../components/ErrorBanner.svelte';
   import HistoryOperation from '../components/HistoryOperation.svelte';
-  import { OPERATION_PAGE } from '../lib/history';
+  import { recoveryMessage, recoveryRetryable } from '../lib/duplicates';
+  import { OPERATION_PAGE, actionKey } from '../lib/history';
   import { t } from '../lib/i18n/index.svelte';
   import { settings } from '../lib/stores/settings.svelte';
   import { startupNotice } from '../lib/stores/startup.svelte';
@@ -13,6 +14,9 @@
   let loaded = $state(false);
   let error = $state<unknown>(null);
   let exported = $state<string | null>(null);
+
+  let recovering = $state(false);
+  let recovery = $state.raw<HardlinkRecoveryResult[] | null>(null);
 
   const retentionDays = $derived(settings.value?.journal_retention_days ?? 90);
 
@@ -38,6 +42,20 @@
     startupNotice.acknowledge().catch(() => {});
   });
 
+  /** Resolves replacements and undos a crash interrupted (also done once at startup). */
+  async function recover() {
+    recovering = true;
+    error = null;
+    try {
+      recovery = await api.hardlinkRecover();
+      await load();
+    } catch (e) {
+      error = e;
+    } finally {
+      recovering = false;
+    }
+  }
+
   async function exportAll() {
     error = null;
     exported = null;
@@ -52,10 +70,44 @@
 <section class="history">
   <div class="top">
     <h2>{t('history.heading')}</h2>
-    <button type="button" disabled={total === 0} onclick={() => void exportAll()}>
-      {t('history.exportAll')}
-    </button>
+    <div class="top-actions">
+      <button type="button" disabled={recovering} onclick={() => void recover()}>
+        {t('history.recover')}
+      </button>
+      <button type="button" disabled={total === 0} onclick={() => void exportAll()}>
+        {t('history.exportAll')}
+      </button>
+    </div>
   </div>
+  {#if recovery}
+    <section class="note" aria-label={t('history.recover.heading')}>
+      <strong>{t('history.recover.heading')}</strong>
+      {#if recovery.length === 0}
+        <p>{t('history.recover.none')}</p>
+      {:else}
+        <ul class="recovered">
+          {#each recovery as r (`${r.op}:${r.index}`)}
+            {@const m = recoveryMessage(r.state)}
+            <li class:problem={r.state.kind === 'unresolved'}>
+              <span class="path">{t(actionKey(r.action))}: {r.path}</span>
+              <span>
+                {t(m.message.key, {
+                  reason: m.reason ? t(m.reason.key, m.reason.params) : '',
+                })}
+              </span>
+              {#if r.state.kind === 'unresolved'}
+                <small>{t('hardlink.recovery.tempPath', { path: r.tempPath })}</small>
+                {#if recoveryRetryable(r.state)}
+                  <small>{t('hardlink.recovery.retry')}</small>
+                {/if}
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      <button type="button" onclick={() => (recovery = null)}>{t('history.restore.close')}</button>
+    </section>
+  {/if}
 
   <div class="note" role="note">
     <p>{t('history.note.undo')}</p>
@@ -114,6 +166,30 @@
   }
   .note p {
     margin: 0.15rem 0;
+  }
+  .top-actions {
+    display: flex;
+    gap: 0.5rem;
+  }
+  .recovered {
+    margin: 0.3rem 0;
+    padding: 0;
+    list-style: none;
+  }
+  .recovered li {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    column-gap: 1rem;
+  }
+  .recovered small {
+    flex-basis: 100%;
+  }
+  .problem {
+    color: var(--danger-fg, #c0392b);
+  }
+  .path {
+    word-break: break-all;
   }
   .status {
     margin: 0;

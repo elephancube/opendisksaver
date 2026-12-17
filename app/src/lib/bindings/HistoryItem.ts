@@ -2,6 +2,7 @@
 import type { ActionKind } from "./ActionKind";
 import type { DehydrationStatus } from "./DehydrationStatus";
 import type { Outcome } from "./Outcome";
+import type { RecoveryState } from "./RecoveryState";
 
 /**
  * One row of an operation's item list.
@@ -34,4 +35,14 @@ outcome: Outcome | null,
 /**
  * `unpin` items: the state the dehydration follow-up found, if recorded.
  */
-followUp: DehydrationStatus | null, };
+followUp: DehydrationStatus | null, 
+/**
+ * Hardlink items: what the last recovery found, if it ran.
+ */
+hardlinkRecovery?: RecoveryState, 
+/**
+ * Hardlink items not resolved yet ([`ItemEntry::hardlink_needs_attention`]): the
+ * temporary name that keeps the replaced file's original data, so the user can restore it
+ * by hand.
+ */
+hardlinkTemp?: string, };

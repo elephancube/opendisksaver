@@ -540,35 +540,236 @@ fn a_failed_link_is_rolled_back_on_ntfs() {
 }
 
 const KILL_ENV: &str = "ODS_HARDLINK_KILL_CHILD_DIR";
+const KILL_MODE_ENV: &str = "ODS_HARDLINK_KILL_MODE";
 
-/// Child side of the kill test: replaces `b.bin` by a link to `a.bin` and stops forever
-/// right after B was renamed to its temporary name (before the link). Does nothing unless
-/// started by `killed_between_rename_and_link_is_recovered`.
+/// Where the child stops forever (the parent kills it there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillAt {
+    /// After B was renamed to T, before the link.
+    Link,
+    /// After the link, inside the Recycle Bin call (T not moved yet).
+    Recycle,
+    /// During the rollback of a failed recycle: after the name B was removed, before T is
+    /// renamed back.
+    Rollback,
+    /// During an undo: T restored from the Recycle Bin, before the name B is removed.
+    Undo,
+}
+
+impl KillAt {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Recycle => "recycle",
+            Self::Rollback => "rollback",
+            Self::Undo => "undo",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "recycle" => Self::Recycle,
+            "rollback" => Self::Rollback,
+            "undo" => Self::Undo,
+            _ => Self::Link,
+        }
+    }
+}
+
+/// Signals the parent and blocks forever.
+fn park(ready: &Path) -> ! {
+    let tmp = ready.with_extension("tmp");
+    fs::write(&tmp, b"1").unwrap();
+    fs::rename(&tmp, ready).unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// The real Recycle Bin, except that `recycle` either parks the process (kill test) or
+/// reports a failure without moving anything (forces the rollback).
+struct ChildBin {
+    inner: WinRecycleBin,
+    ready: PathBuf,
+    park_in_recycle: bool,
+}
+
+impl RecycleBin for ChildBin {
+    fn volume_bin(&self, volume: &str) -> ods_core::recycle::VolumeBin {
+        self.inner.volume_bin(volume)
+    }
+    fn recycle(
+        &self,
+        items: &[ods_core::recycle::BatchItem],
+        _cancel: &CancelToken,
+    ) -> ods_core::recycle::BatchReport {
+        if self.park_in_recycle {
+            park(&self.ready);
+        }
+        ods_core::recycle::BatchReport {
+            outcomes: vec![
+                Outcome::Failed {
+                    code: 0x8000_4005,
+                    message: None,
+                };
+                items.len()
+            ],
+            stop: None,
+        }
+    }
+    fn delete_permanently(
+        &self,
+        items: &[ods_core::recycle::BatchItem],
+        consent: ods_core::recycle::PermanentDeleteConsent,
+        cancel: &CancelToken,
+    ) -> ods_core::recycle::BatchReport {
+        self.inner.delete_permanently(items, consent, cancel)
+    }
+    fn restore(
+        &self,
+        recycle_id: &str,
+        original: &Path,
+        check: &ods_core::recycle::RestoreCheck<'_>,
+    ) -> Result<PathBuf, ods_core::recycle::RestoreError> {
+        self.inner.restore(recycle_id, original, check)
+    }
+}
+
+/// Child side of the kill tests: replaces `b.bin` by a link to `a.bin` (or undoes that
+/// replacement) and stops forever at the point named by [`KILL_MODE_ENV`]. Does nothing
+/// unless started by one of the `killed_*` tests.
 #[test]
 fn hardlink_kill_child() {
     let Some(dir) = std::env::var_os(KILL_ENV) else {
         return;
     };
+    let mode = KillAt::parse(&std::env::var(KILL_MODE_ENV).unwrap_or_default());
     let f = Fixture::at(Path::new(&dir), "kill-child").expect("checked by the parent");
-    let s = scan(&f);
-    let p = preview(&s, &f.bin, "a.bin", &["b.bin"]);
-    let journal = Mutex::new(Journal::open(f.journal_dir()).unwrap());
     let ready = f.dir.join("ready");
+    let journal = Mutex::new(Journal::open(f.journal_dir()).unwrap());
+    let hook_ready = ready.clone();
+    let park_at = match mode {
+        KillAt::Link => Some(HookPoint::Link),
+        KillAt::Rollback => Some(HookPoint::RenameFile),
+        KillAt::Undo => Some(HookPoint::RemoveLink),
+        KillAt::Recycle => None,
+    };
     let ops = WinHardlinkOps::with_hook(Arc::new(move |at| {
-        if at == HookPoint::Link {
-            let tmp = ready.with_extension("tmp");
-            fs::write(&tmp, b"1").unwrap();
-            fs::rename(&tmp, &ready).unwrap();
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
-            }
+        if Some(at) == park_at {
+            park(&hook_ready);
         }
         None
     }));
-    let _ = run(&s, &f, &ops, &p, &journal);
+    if mode == KillAt::Undo {
+        let s = scan(&f);
+        let index = JournalIndex::load(&f.journal_dir());
+        let op = index
+            .operations
+            .iter()
+            .find(|o| o.kind == ActionKind::HardlinkReplace)
+            .unwrap()
+            .id
+            .clone();
+        let _ = undo_hardlinks(
+            &index,
+            &journal,
+            Some(&ops),
+            Some(&f.bin),
+            &op,
+            None,
+            false,
+            UndoGuards {
+                denylist: &s.denylist,
+                sync_roots: &s.sync,
+            },
+        );
+    } else {
+        let s = scan(&f);
+        let p = preview(&s, &f.bin, "a.bin", &["b.bin"]);
+        let bin = ChildBin {
+            inner: WinRecycleBin::new().unwrap(),
+            ready: ready.clone(),
+            park_in_recycle: mode == KillAt::Recycle,
+        };
+        let real_bin;
+        let bin: &dyn RecycleBin = if mode == KillAt::Link {
+            real_bin = WinRecycleBin::new().unwrap();
+            &real_bin
+        } else {
+            &bin
+        };
+        let _ = execute_hardlink(
+            &s.ctx(),
+            &p,
+            &ExecuteOptions::default(),
+            HardlinkPlatform {
+                ops: &ops,
+                bin,
+                fs: &WinRevalidator,
+                space: &WinRevalidator,
+            },
+            &journal,
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+    }
     // The fixture must not clean up the parent's directory.
     std::mem::forget(f);
-    unreachable!("the parent kills this process at the link");
+    unreachable!("the parent kills this process at {mode:?}");
+}
+
+/// Runs the child until it parks at `mode`, then kills it.
+fn kill_child_at(f: &Fixture, mode: KillAt) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "hardlink_kill_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(KILL_ENV, &f.dir)
+        .env(KILL_MODE_ENV, mode.name())
+        .spawn()
+        .unwrap();
+    let ready = f.dir.join("ready");
+    let start = Instant::now();
+    while !ready.exists() {
+        if start.elapsed() > Duration::from_secs(120) || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("child did not reach {mode:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    let _ = fs::remove_file(&ready);
+}
+
+/// "Next start": recovers from the journal, checks the end state and that it is recorded.
+fn recover_and_check(
+    f: &Fixture,
+    want: RecoveryState,
+    a: &Path,
+    b: &Path,
+    b_id: Option<ods_core::model::FsId>,
+    data: &[u8],
+) {
+    let index = JournalIndex::load(&f.journal_dir());
+    let journal = Mutex::new(Journal::open(f.journal_dir()).unwrap());
+    let rec = recover_hardlinks(&index, &journal, &WinHardlinkOps::new());
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert_eq!(rec[0].state, want);
+    assert_eq!(id(b), b_id, "B is its original file again");
+    assert_eq!(links(a), 1);
+    assert_eq!(fs::read(b).unwrap(), data);
+    no_temp_left(&f.data);
+    let again = recover_hardlinks(
+        &JournalIndex::load(&f.journal_dir()),
+        &journal,
+        &WinHardlinkOps::new(),
+    );
+    assert!(again.is_empty(), "recorded once");
 }
 
 #[test]
@@ -583,45 +784,79 @@ fn killed_between_rename_and_link_is_recovered() {
     let a = f.file("a.bin", &data);
     let b = f.file("b.bin", &data);
     let b_id = id(&b);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "hardlink_kill_child",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(KILL_ENV, &f.dir)
-        .spawn()
-        .unwrap();
-    let ready = f.dir.join("ready");
-    let start = Instant::now();
-    while !ready.exists() {
-        if start.elapsed() > Duration::from_secs(120) || child.try_wait().unwrap().is_some() {
-            let _ = child.kill();
-            panic!("child did not reach the link step");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    child.kill().unwrap();
-    let status = child.wait().unwrap();
-    assert!(!status.success());
-
+    kill_child_at(&f, KillAt::Link);
     // The "crash" state: B renamed away, no link yet.
     assert_eq!(id(&b), None, "B is at its temporary name");
-    // "Next start": recovery from the journal.
+    recover_and_check(&f, RecoveryState::RenamedBack, &a, &b, b_id, &data);
+}
+
+#[test]
+fn killed_after_link_before_recycle_is_recovered() {
+    if std::env::var_os(KILL_ENV).is_some() {
+        return;
+    }
+    let Some(f) = Fixture::new("kill-recycle") else {
+        return;
+    };
+    let data = content(128 * 1024);
+    let a = f.file("a.bin", &data);
+    let b = f.file("b.bin", &data);
+    let b_id = id(&b);
+    kill_child_at(&f, KillAt::Recycle);
+    assert_eq!(id(&b), id(&a), "B names A's file, T still holds B's");
+    recover_and_check(&f, RecoveryState::RolledBack, &a, &b, b_id, &data);
+    assert!(f.our_bin_items().is_empty());
+}
+
+#[test]
+fn killed_during_rollback_is_recovered() {
+    if std::env::var_os(KILL_ENV).is_some() {
+        return;
+    }
+    let Some(f) = Fixture::new("kill-rollback") else {
+        return;
+    };
+    let data = content(128 * 1024);
+    let a = f.file("a.bin", &data);
+    let b = f.file("b.bin", &data);
+    let b_id = id(&b);
+    kill_child_at(&f, KillAt::Rollback);
+    // The link B was removed; T not renamed back yet.
+    assert_eq!(id(&b), None);
+    recover_and_check(&f, RecoveryState::RenamedBack, &a, &b, b_id, &data);
+}
+
+#[test]
+fn killed_during_undo_is_recovered() {
+    if std::env::var_os(KILL_ENV).is_some() {
+        return;
+    }
+    let Some(f) = Fixture::new("kill-undo") else {
+        return;
+    };
+    let data = content(128 * 1024);
+    let a = f.file("a.bin", &data);
+    let b = f.file("b.bin", &data);
+    let b_id = id(&b);
+    {
+        let s = scan(&f);
+        let p = preview(&s, &f.bin, "a.bin", &["b.bin"]);
+        let journal = Mutex::new(Journal::open(f.journal_dir()).unwrap());
+        let r = run(&s, &f, &WinHardlinkOps::new(), &p, &journal);
+        assert!(matches!(r.items[0].outcome, Outcome::Succeeded { .. }));
+    }
+    kill_child_at(&f, KillAt::Undo);
+    // T restored next to B, B still names A's file.
+    assert_eq!(id(&b), id(&a));
+    assert!(f.our_bin_items().is_empty(), "T left the bin");
+    recover_and_check(&f, RecoveryState::RolledBack, &a, &b, b_id, &data);
     let index = JournalIndex::load(&f.journal_dir());
-    let journal = Mutex::new(Journal::open(f.journal_dir()).unwrap());
-    let rec = recover_hardlinks(&index, &journal, &WinHardlinkOps::new());
-    assert_eq!(rec.len(), 1, "{rec:?}");
-    assert_eq!(rec[0].state, RecoveryState::RenamedBack);
-    assert_eq!(id(&b), b_id);
-    assert_eq!(links(&a), 1);
-    assert_eq!(fs::read(&b).unwrap(), data);
-    no_temp_left(&f.data);
-    let again = recover_hardlinks(
-        &JournalIndex::load(&f.journal_dir()),
-        &journal,
-        &WinHardlinkOps::new(),
-    );
-    assert!(again.is_empty(), "recorded once");
+    let op = index
+        .operations
+        .iter()
+        .find(|o| o.kind == ActionKind::HardlinkReplace)
+        .unwrap()
+        .id
+        .clone();
+    assert!(index.hardlink_undo_candidates(&op).is_empty(), "undone");
 }

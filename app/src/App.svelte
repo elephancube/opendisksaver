@@ -2,6 +2,7 @@
   import AskAiDialog from './components/AskAiDialog.svelte';
   import Header from './components/Header.svelte';
   import StartupNotice from './components/StartupNotice.svelte';
+  import DuplicatesView from './views/DuplicatesView.svelte';
   import HistoryView from './views/HistoryView.svelte';
   import ResultsView from './views/ResultsView.svelte';
   import ScanView from './views/ScanView.svelte';
@@ -27,6 +28,8 @@
     <ScanView />
   {:else if view.value === 'settings'}
     <SettingsView />
+  {:else if view.value === 'duplicates'}
+    <DuplicatesView />
   {:else if view.value === 'history'}
     <HistoryView />
   {:else}

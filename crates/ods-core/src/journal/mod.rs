@@ -159,6 +159,30 @@ pub struct ItemEntry {
     pub hardlink_recovery: Option<RecoveryState>,
 }
 
+impl ItemEntry {
+    /// A hardlink item whose temporary file may still hold the replaced file's original data
+    /// and that nothing resolved yet: recovery left it unresolved, or it has not run on an
+    /// item that ended without a result, whose rollback failed or whose recycle was not
+    /// confirmed. The journal record is then the only place that names the temporary file.
+    pub fn hardlink_needs_attention(&self) -> bool {
+        use crate::hardlink::failure;
+        if self.intent.hardlink.is_none() {
+            return false;
+        }
+        match &self.hardlink_recovery {
+            Some(state) => !state.is_resolved(),
+            None => match &self.outcome {
+                None => true,
+                Some(Outcome::Failed { message, .. }) => matches!(
+                    message.as_deref(),
+                    Some(failure::ROLLBACK | failure::RECYCLE_UNCONFIRMED)
+                ),
+                Some(_) => false,
+            },
+        }
+    }
+}
+
 /// One operation as read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationEntry {

@@ -1,12 +1,19 @@
 <script lang="ts">
   import { api, type ItemResult, type ResultFilter } from '../lib/api';
+  import { hardlinkSkipMessage } from '../lib/duplicates';
   import { failureMessage } from '../lib/history';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { codeMessage, PAGE_SIZE } from '../lib/preview';
   import ErrorBanner from './ErrorBanner.svelte';
 
-  /** Paged, filterable item results of a finished execution (Recycle Bin or online-only). */
-  let { previewId, kind = 'recycle' }: { previewId: number; kind?: 'recycle' | 'unpin' } = $props();
+  /**
+   * Paged, filterable item results of a finished execution (Recycle Bin, online-only or
+   * hardlink replacement).
+   */
+  let {
+    previewId,
+    kind = 'recycle',
+  }: { previewId: number; kind?: 'recycle' | 'unpin' | 'hardlink' } = $props();
 
   const FILTERS: ResultFilter[] = ['all', 'skipped', 'failed', 'notRun'];
 
@@ -21,7 +28,12 @@
     const gen = reset ? ++generation : generation;
     loading = true;
     try {
-      const fetch = kind === 'unpin' ? api.unpinResultItems : api.actionResultItems;
+      const fetch =
+        kind === 'unpin'
+          ? api.unpinResultItems
+          : kind === 'hardlink'
+            ? api.hardlinkResultItems
+            : api.actionResultItems;
       const page = await fetch(previewId, filter, reset ? 0 : rows.length, PAGE_SIZE);
       if (gen !== generation) return;
       rows = reset ? page.items : [...rows, ...page.items];
@@ -43,6 +55,7 @@
     const o = r.outcome;
     switch (o.status) {
       case 'succeeded':
+        if (r.action === 'hardlinkReplace') return t('duplicates.result.replacedItem');
         if (r.action === 'unpin')
           return o.unpin?.unexpectedFile
             ? t('online.result.unpinnedUnexpectedItem')
@@ -53,7 +66,10 @@
       case 'simulated':
         return t('actions.result.simulatedItem');
       case 'skipped': {
-        const m = codeMessage('actions.skip', o.reason);
+        const m =
+          kind === 'hardlink'
+            ? hardlinkSkipMessage(o.reason)
+            : codeMessage('actions.skip', o.reason);
         return t(m.key, m.params);
       }
       case 'failed': {
