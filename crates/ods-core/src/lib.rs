@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod denylist;
 pub mod journal;
 pub mod model;
+pub mod online_only;
 pub mod pipeline;
 pub mod query;
 pub mod recycle;

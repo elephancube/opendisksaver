@@ -6,6 +6,7 @@
 
 pub mod canon;
 pub mod cloud;
+pub mod cloudfiles;
 pub mod elevation;
 pub mod mft_pipe;
 pub mod mft_scanner;
