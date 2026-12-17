@@ -3,7 +3,9 @@
 
 mod actions;
 mod commands;
+mod duplicates;
 mod execution;
+mod hardlink_actions;
 mod history;
 mod journal_service;
 mod logging;
@@ -44,6 +46,8 @@ fn main() {
     );
 
     tauri::Builder::default()
+        // Opens "Ask AI" URLs in the default browser; the capability allows https:// only.
+        .plugin(tauri_plugin_opener::init())
         .manage(scan_service::ScanService::new(std::sync::Arc::new(
             verdicts::PlatformEnv,
         )))
@@ -57,6 +61,8 @@ fn main() {
         .manage(history::HistoryService::default())
         .manage(actions::ActionService::default())
         .manage(online_actions::OnlineActionService::default())
+        .manage(hardlink_actions::HardlinkActionService::default())
+        .manage(duplicates::DuplicateService::default())
         .manage(execution::ExecutionGate::default())
         .setup(|app| {
             history::spawn_startup(app.handle());
@@ -99,6 +105,19 @@ fn main() {
             online_actions::unpin_result_items,
             online_actions::unpin_follow_up_items,
             online_actions::unpin_follow_up_cancel,
+            hardlink_actions::hardlink_preview,
+            hardlink_actions::hardlink_preview_items,
+            hardlink_actions::hardlink_preview_excluded,
+            hardlink_actions::hardlink_execute,
+            hardlink_actions::hardlink_cancel,
+            hardlink_actions::hardlink_result_items,
+            hardlink_actions::hardlink_recover,
+            hardlink_actions::history_hardlink_undo,
+            duplicates::duplicates_start,
+            duplicates::duplicates_cancel,
+            duplicates::duplicates_summary,
+            duplicates::duplicates_groups,
+            duplicates::duplicates_group_files,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenDiskSaver")

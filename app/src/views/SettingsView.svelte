@@ -1,7 +1,8 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import ErrorBanner from '../components/ErrorBanner.svelte';
-  import { t } from '../lib/i18n/index.svelte';
+  import { defaultTemplates, MAX_TEMPLATES, validateTemplates } from '../lib/askai/providers';
+  import { locale, t, type MessageKey } from '../lib/i18n/index.svelte';
   import {
     RANGES,
     fromForm,
@@ -21,7 +22,10 @@
 
   const forced = $derived(settings.view?.dryRunForced ?? false);
   const errors = $derived(form ? validate(form) : {});
-  const valid = $derived(Object.keys(errors).length === 0);
+  const templateErrors = $derived(form ? validateTemplates(form.aiTemplates) : []);
+  const valid = $derived(
+    Object.keys(errors).length === 0 && templateErrors.every((e) => e === null),
+  );
 
   function reload() {
     form = settings.value ? toForm(settings.value) : null;
@@ -62,6 +66,20 @@
     const defaults = await api.getDefaultSettings();
     form = toForm(defaults.settings);
     saved = false;
+  }
+
+  function addTemplate() {
+    if (form && form.aiTemplates.length < MAX_TEMPLATES) {
+      form.aiTemplates.push({ name: '', url: 'https://' });
+    }
+  }
+
+  function removeTemplate(index: number) {
+    form?.aiTemplates.splice(index, 1);
+  }
+
+  function restoreTemplates() {
+    if (form) form.aiTemplates = defaultTemplates(locale.value);
   }
 
   function cancel() {
@@ -199,6 +217,46 @@
         {/if}
       </fieldset>
 
+      <fieldset>
+        <legend>{t('settings.ai.heading')}</legend>
+        <label class="check">
+          <input type="checkbox" bind:checked={form.aiFileNameOnly} />
+          <span>{t('settings.ai.fileNameOnly')}</span>
+        </label>
+        <p class="hint">{t('settings.ai.hint')}</p>
+        {#each form.aiTemplates as tpl, i (i)}
+          <div class="template">
+            <input
+              type="text"
+              class="tpl-name"
+              aria-label={t('settings.ai.name')}
+              placeholder={t('settings.ai.name')}
+              bind:value={tpl.name}
+            />
+            <input
+              type="text"
+              class="tpl-url"
+              aria-label={t('settings.ai.url')}
+              placeholder="https://example.com/?q={'{query}'}"
+              spellcheck="false"
+              bind:value={tpl.url}
+            />
+            <button type="button" onclick={() => removeTemplate(i)}>
+              {t('settings.ai.remove')}
+            </button>
+          </div>
+          {#if templateErrors[i]}
+            <p class="error" role="alert">
+              {t(`settings.ai.error.${templateErrors[i]}` as MessageKey)}
+            </p>
+          {/if}
+        {/each}
+        <div class="actions">
+          <button type="button" onclick={addTemplate}>{t('settings.ai.add')}</button>
+          <button type="button" onclick={restoreTemplates}>{t('settings.ai.restore')}</button>
+        </div>
+      </fieldset>
+
       <div class="actions">
         <button type="submit" class="primary" disabled={!valid || busy}>
           {t('settings.save')}
@@ -254,6 +312,17 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 0.2rem 0.4rem;
+  }
+  .template {
+    display: flex;
+    gap: 0.5rem;
+  }
+  .tpl-name {
+    width: 9rem;
+  }
+  .tpl-url {
+    flex: 1;
+    min-width: 0;
   }
   .unit {
     min-width: 3.5rem;

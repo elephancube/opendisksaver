@@ -19,9 +19,10 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use ods_core::hardlink::{HardlinkStep, RecoveryState};
 use ods_core::journal::{
-    ActionKind, EndStatus, IntentItem, Journal, JournalError, OperationHandle, Outcome,
-    PendingBatch,
+    ActionKind, EndStatus, IntentItem, Journal, JournalError, OperationHandle, OperationId,
+    Outcome, PendingBatch,
 };
 use ods_core::pipeline::{
     ActionJournal, Excluded, ExecProgress, ExecuteOptions, ExecutionReport, ExecutionSummary,
@@ -183,7 +184,7 @@ impl ActionService {
 
 /// The journal service as the pipeline's [`ActionJournal`]: every call takes the journal lock
 /// briefly, so undo and other writers interleave between batches.
-struct ServiceJournal<'a>(&'a JournalService);
+pub(crate) struct ServiceJournal<'a>(pub(crate) &'a JournalService);
 
 impl ServiceJournal<'_> {
     fn with<T>(
@@ -221,6 +222,24 @@ impl ActionJournal for ServiceJournal<'_> {
 
     fn end(&self, op: OperationHandle, status: EndStatus) -> Result<(), JournalError> {
         self.with(|j| j.end_operation(op, status))
+    }
+
+    fn hardlink_step(
+        &self,
+        op: &OperationHandle,
+        item: u32,
+        step: HardlinkStep,
+    ) -> Result<(), JournalError> {
+        self.with(|j| j.record_hardlink_step(op, item, step))
+    }
+
+    fn hardlink_recovery(
+        &self,
+        op: &OperationId,
+        item: u32,
+        state: &RecoveryState,
+    ) -> Result<(), JournalError> {
+        self.with(|j| j.record_hardlink_recovery(op, item, state))
     }
 }
 

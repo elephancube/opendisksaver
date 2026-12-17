@@ -39,6 +39,15 @@ dry_run: boolean,
  */
 ai_templates: Array<AiTemplate>, 
 /**
+ * The user has accepted the first-use notice that "Ask AI" sends file information to
+ * the chosen AI service (spec 11).
+ */
+ai_consent: boolean, 
+/**
+ * "Ask AI" sends only the file name instead of the full path (spec 11).
+ */
+ai_file_name_only: boolean, 
+/**
  * Journal entries older than this many days may be deleted (spec 10.4).
  */
 journal_retention_days: number, 

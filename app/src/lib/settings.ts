@@ -1,3 +1,4 @@
+import type { AiTemplate } from './bindings/AiTemplate';
 import type { Settings } from './bindings/Settings';
 
 export const MIB = 1024 ** 2;
@@ -14,9 +15,14 @@ export interface SettingsForm {
   dryRun: boolean;
   journalRetentionDays: number;
   followUpMinutes: number;
+  aiTemplates: AiTemplate[];
+  aiFileNameOnly: boolean;
 }
 
-export type FormField = Exclude<keyof SettingsForm, 'language' | 'dryRun'>;
+export type FormField = Exclude<
+  keyof SettingsForm,
+  'language' | 'dryRun' | 'aiTemplates' | 'aiFileNameOnly'
+>;
 
 /** Inclusive ranges mirroring `Settings::sanitize` (the backend clamps; the UI rejects). */
 export const RANGES: Record<FormField, { min: number; max: number; integer: boolean }> = {
@@ -42,6 +48,8 @@ export function toForm(s: Settings): SettingsForm {
     dryRun: s.dry_run,
     journalRetentionDays: s.journal_retention_days,
     followUpMinutes: s.online_only_follow_up_minutes,
+    aiTemplates: s.ai_templates.map((t) => ({ ...t })),
+    aiFileNameOnly: s.ai_file_name_only,
   };
 }
 
@@ -59,6 +67,8 @@ export function fromForm(form: SettingsForm, base: Settings): Settings {
     dry_run: form.dryRun,
     journal_retention_days: form.journalRetentionDays,
     online_only_follow_up_minutes: form.followUpMinutes,
+    ai_templates: form.aiTemplates.map((t) => ({ name: t.name.trim(), url: t.url.trim() })),
+    ai_file_name_only: form.aiFileNameOnly,
   };
 }
 

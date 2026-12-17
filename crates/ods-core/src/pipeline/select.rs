@@ -316,7 +316,7 @@ pub(super) fn has_ancestor_in(table: &NodeTable, id: NodeId, set: &HashSet<NodeI
 }
 
 /// `true` if every name from the root down to `id` is valid UTF-8.
-pub(super) fn representable(table: &NodeTable, mut id: NodeId) -> bool {
+pub(crate) fn representable(table: &NodeTable, mut id: NodeId) -> bool {
     loop {
         if std::str::from_utf8(table.name_bytes(id)).is_err() {
             return false;
@@ -330,7 +330,7 @@ pub(super) fn representable(table: &NodeTable, mut id: NodeId) -> bool {
 
 /// `true` if a name from the scan root (exclusive: its name is the mount path) down to `id`
 /// would be altered by Win32 path normalization or the shell.
-pub(super) fn has_unsupported_name(table: &NodeTable, mut id: NodeId) -> bool {
+pub(crate) fn has_unsupported_name(table: &NodeTable, mut id: NodeId) -> bool {
     while table.parent(id).is_some() {
         if win32_alters_name(&table.display_name(id)) {
             return true;

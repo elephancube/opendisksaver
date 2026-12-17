@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::hardlink::{HardlinkRecord, HardlinkStep, RecoveryState};
 use crate::model::FsId;
 use crate::online_only::{DehydrationStatus, PinRecord};
 
@@ -41,8 +42,13 @@ pub enum ActionKind {
     PermanentDelete,
     /// Make online-only (unpin, `CfSetPinState`).
     Unpin,
-    /// Replace a duplicate with a hardlink (§8.3).
+    /// Replace a duplicate with a hardlink (§8.3). The intent carries the
+    /// [`HardlinkRecord`] (kept file, temporary name, identities).
     HardlinkReplace,
+    /// Undo of `hardlinkReplace`: restore the replaced file as an independent file again
+    /// (`related` = `<op>#<item>` of the replacement; the intent carries a copy of its
+    /// [`HardlinkRecord`]).
+    HardlinkUndo,
     /// Undo: restore an item from the Recycle Bin.
     Restore,
     /// Undo of `unpin`: restore the recorded pin state (`related` = `<op>#<item>` of the
@@ -232,6 +238,9 @@ pub struct IntentItem {
     /// file or a pin state other than `UNPINNED`, so an item that was never unpinned is left
     /// alone.
     pub unpin: Option<PinRecord>,
+    /// `hardlinkReplace` / `hardlinkUndo` items: everything needed to recover an interrupted
+    /// replacement from the file system state alone, and to undo it (§8.3, §10.4).
+    pub hardlink: Option<HardlinkRecord>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -251,11 +260,16 @@ pub(crate) struct Line {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Record {
     OpStart(OpStartLine),
-    Intent(IntentLine),
+    Intent(Box<IntentLine>),
     Result(ResultLine),
     OpEnd(OpEndLine),
     Ack(AckLine),
     FollowUp(FollowUpLine),
+    /// A hardlink replacement (or its undo) is about to take a step (write-ahead, §8.3).
+    HardlinkStep(HardlinkStepLine),
+    /// The startup recovery of an interrupted hardlink replacement / undo found (and left)
+    /// this state.
+    HardlinkRecovery(HardlinkRecoveryLine),
     /// A record type written by a newer version; ignored.
     #[serde(other)]
     Unknown,
@@ -293,6 +307,9 @@ pub(crate) struct IntentLine {
     /// See [`IntentItem::unpin`]. Older readers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpin: Option<PinRecord>,
+    /// See [`IntentItem::hardlink`]. Older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardlink: Option<HardlinkRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +349,26 @@ pub(crate) struct FollowUpLine {
     pub status: DehydrationStatus,
 }
 
+/// A hardlink item is about to take `step` (written and flushed before the step runs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HardlinkStepLine {
+    pub op: OperationId,
+    pub item: u32,
+    pub ts: i64,
+    pub step: HardlinkStep,
+}
+
+/// What the recovery of an interrupted hardlink item did (written after it acted).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HardlinkRecoveryLine {
+    pub op: OperationId,
+    pub item: u32,
+    pub ts: i64,
+    pub state: RecoveryState,
+}
+
 impl IntentLine {
     pub(crate) fn new(op: &OperationId, batch: u32, item: u32, ts: i64, it: &IntentItem) -> Self {
         Self {
@@ -350,6 +387,7 @@ impl IntentLine {
             volume_serial: it.volume_serial.map(|s| format!("{s:016x}")),
             related: it.related.clone(),
             unpin: it.unpin,
+            hardlink: it.hardlink.clone(),
         }
     }
 
@@ -372,6 +410,7 @@ impl IntentLine {
                 .and_then(|h| u64::from_str_radix(h, 16).ok()),
             related: self.related.clone(),
             unpin: self.unpin,
+            hardlink: self.hardlink.clone(),
         }
     }
 }
@@ -405,9 +444,12 @@ mod tests {
             volume_serial: Some(0xABCD_1234),
             related: None,
             unpin: None,
+            hardlink: None,
         };
         let op = OperationId("op".into());
-        let line = Line::new(Record::Intent(IntentLine::new(&op, 0, 7, 5, &item)));
+        let line = Line::new(Record::Intent(Box::new(IntentLine::new(
+            &op, 0, 7, 5, &item,
+        ))));
         let s = serde_json::to_string(&line).unwrap();
         assert!(s.starts_with(r#"{"schemaVersion":1,"type":"intent","op":"op","batch":0"#));
         assert!(s.contains(r#""fsId":"00000000000000000001000000001234""#));
@@ -504,11 +546,12 @@ mod tests {
             volume_serial: Some(7),
             related: None,
             unpin: Some(rec),
+            hardlink: None,
         };
         let op = OperationId("o".into());
-        let s = serde_json::to_string(&Line::new(Record::Intent(IntentLine::new(
+        let s = serde_json::to_string(&Line::new(Record::Intent(Box::new(IntentLine::new(
             &op, 0, 0, 0, &item,
-        ))))
+        )))))
         .unwrap();
         assert!(s.contains(r#""unpin":{"previous":"pinned""#), "{s}");
         let Record::Intent(back) = serde_json::from_str::<Line>(&s).unwrap().record else {
@@ -534,6 +577,7 @@ mod tests {
             volume_serial: None,
             related: None,
             unpin: None,
+            hardlink: None,
         };
         let l = IntentLine::new(&OperationId("o".into()), 0, 0, 0, &item);
         assert!(l.fs_id.is_none());

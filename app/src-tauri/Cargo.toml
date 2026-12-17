@@ -22,6 +22,7 @@ ts-rs.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
+tauri-plugin-opener = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

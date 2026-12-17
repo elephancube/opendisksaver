@@ -55,11 +55,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::hardlink::{HardlinkStep, RecoveryState};
 use crate::online_only::DehydrationStatus;
 
 pub use history::{
-    FollowUpTally, HistoryItem, OperationSummary, OutcomeTally, RepinCandidate, RestoreCandidate,
-    SKIP_NOT_IN_RECYCLE_BIN, SKIP_REPIN_FINAL, repin_ref,
+    FollowUpTally, HardlinkRecoveryCandidate, HardlinkUndoCandidate, HistoryItem, OperationSummary,
+    OutcomeTally, RepinCandidate, RestoreCandidate, SKIP_HARDLINK_UNDO_FINAL,
+    SKIP_NOT_IN_RECYCLE_BIN, SKIP_REPIN_FINAL, item_ref, repin_ref,
 };
 pub use record::{
     ActionKind, EndStatus, IntentItem, NotRunReason, OperationId, Outcome, SCHEMA_VERSION,
@@ -151,6 +153,10 @@ pub struct ItemEntry {
     pub outcome: Option<Outcome>,
     /// `unpin` items: the state found by the dehydration follow-up (§9.3), if recorded.
     pub follow_up: Option<DehydrationStatus>,
+    /// Hardlink items: the last step announced before it ran (write-ahead), if any.
+    pub hardlink_step: Option<HardlinkStep>,
+    /// Hardlink items: what the recovery of an interrupted item found, if it ran.
+    pub hardlink_recovery: Option<RecoveryState>,
 }
 
 /// One operation as read back.
@@ -236,6 +242,8 @@ struct OpBuild {
     items: BTreeMap<u32, ItemEntry>,
     results: Vec<(u64, String, u32, Outcome)>,
     follow_ups: Vec<(u32, DehydrationStatus)>,
+    steps: Vec<(u32, HardlinkStep)>,
+    recoveries: Vec<(u32, RecoveryState)>,
 }
 
 impl JournalIndex {
@@ -304,6 +312,16 @@ impl JournalIndex {
             for (item, status) in b.follow_ups {
                 if let Some(it) = b.items.get_mut(&item) {
                     it.follow_up = Some(status);
+                }
+            }
+            for (item, step) in b.steps {
+                if let Some(it) = b.items.get_mut(&item) {
+                    it.hardlink_step = Some(step);
+                }
+            }
+            for (item, state) in b.recoveries {
+                if let Some(it) = b.items.get_mut(&item) {
+                    it.hardlink_recovery = Some(state);
                 }
             }
             entry.items = b.items.into_values().collect();
@@ -385,6 +403,8 @@ impl JournalIndex {
                                 intent: l.to_item(),
                                 outcome: None,
                                 follow_up: None,
+                                hardlink_step: None,
+                                hardlink_recovery: None,
                             });
                         }
                     },
@@ -407,6 +427,14 @@ impl JournalIndex {
                 }
                 Record::FollowUp(f) => match ops.get_mut(&f.op) {
                     Some(b) if b.entry.is_some() => b.follow_ups.push((f.item, f.status)),
+                    _ => self.warn(name, Some(line_no), WarningKind::Orphan),
+                },
+                Record::HardlinkStep(l) => match ops.get_mut(&l.op) {
+                    Some(b) if b.entry.is_some() => b.steps.push((l.item, l.step)),
+                    _ => self.warn(name, Some(line_no), WarningKind::Orphan),
+                },
+                Record::HardlinkRecovery(l) => match ops.get_mut(&l.op) {
+                    Some(b) if b.entry.is_some() => b.recoveries.push((l.item, l.state)),
                     _ => self.warn(name, Some(line_no), WarningKind::Orphan),
                 },
                 Record::Unknown => {}

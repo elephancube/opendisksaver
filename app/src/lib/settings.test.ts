@@ -10,6 +10,8 @@ const base: Settings = {
   duplicate_min_size_bytes: MIB,
   dry_run: false,
   ai_templates: [{ name: 'X', url: 'https://x.test/?q={query}' }],
+  ai_consent: false,
+  ai_file_name_only: false,
   journal_retention_days: 90,
   online_only_follow_up_minutes: 5,
 };

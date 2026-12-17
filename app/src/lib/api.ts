@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import type { AppInfo } from './bindings/AppInfo';
 import type { CloudCaches } from './bindings/CloudCaches';
 import type { Crumb } from './bindings/Crumb';
@@ -146,6 +147,11 @@ export interface Api {
   getDefaultSettings(): Promise<SettingsView>;
   /** Validates (clamps) and saves; resolves with the stored values. */
   updateSettings(settings: Settings): Promise<SettingsView>;
+  /**
+   * Opens an https: URL in the default browser ("Ask AI"). The capability allows https only;
+   * other schemes are rejected here as well.
+   */
+  openExternalUrl(url: string): Promise<void>;
   /** Operations of earlier launches interrupted by an abnormal termination (not yet shown). */
   historyStartupReport(): Promise<StartupReport>;
   /** Marks interrupted operations as shown so they are not reported again. */
@@ -270,6 +276,11 @@ export const tauriApi: Api = {
   getSettings: () => invoke<SettingsView>('get_settings'),
   getDefaultSettings: () => invoke<SettingsView>('get_default_settings'),
   updateSettings: (settings) => invoke<SettingsView>('update_settings', { settings }),
+  openExternalUrl: (url) => {
+    if (!/^https:\/\//i.test(url))
+      return Promise.reject(new Error('only https URLs can be opened'));
+    return openUrl(url);
+  },
   historyStartupReport: () => invoke<StartupReport>('history_startup_report'),
   historyAcknowledge: (ids) => invoke<void>('history_acknowledge', { ids }),
   historyList: (offset, limit) => invoke<Page<OperationSummary>>('history_list', { offset, limit }),

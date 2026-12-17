@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AskAiDialog from './components/AskAiDialog.svelte';
   import Header from './components/Header.svelte';
   import StartupNotice from './components/StartupNotice.svelte';
   import HistoryView from './views/HistoryView.svelte';
@@ -32,6 +33,7 @@
     <ResultsView />
   {/if}
 </main>
+<AskAiDialog />
 
 <style>
   main {

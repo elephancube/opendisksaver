@@ -7,7 +7,9 @@
 pub mod canon;
 pub mod cloud;
 pub mod cloudfiles;
+pub mod duplicates;
 pub mod elevation;
+pub mod hardlink;
 pub mod mft_pipe;
 pub mod mft_scanner;
 pub mod path_vars;

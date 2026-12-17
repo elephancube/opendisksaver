@@ -71,6 +71,10 @@ export function reasonMessage(outcome: Outcome | null): Message | null {
       // Re-validation codes share the action screen's texts.
       const skip = `actions.skip.${outcome.reason}`;
       if (known(skip)) return { key: skip };
+      // Hardlink replacement safeguards and undo refusals.
+      for (const k of [`hardlink.refusal.${outcome.reason}`, `hardlink.undo.${outcome.reason}`]) {
+        if (known(k)) return { key: k };
+      }
       return { key: 'history.reason.other', params: { code: outcome.reason } };
     }
     case 'failed':

@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::record::{ActionKind, EndStatus, OperationId, Outcome};
 use super::time::rfc3339;
 use super::{ItemEntry, JournalIndex, OperationEntry};
+use crate::hardlink::{HardlinkRecord, RecoveryState};
 use crate::online_only::{DehydrationStatus, PinRecord, PinState};
 use crate::query::Page;
 
@@ -78,6 +79,10 @@ pub struct OperationSummary {
     /// `unpin` operations: the states recorded by the dehydration follow-up (`None` if no
     /// follow-up was recorded, e.g. a dry run or the app ended first).
     pub follow_up: Option<FollowUpTally>,
+    /// `hardlinkReplace` operations: replaced files that can still be made independent again
+    /// (their temporary copy was recycled and not restored yet; undo needs it to still be in
+    /// the Recycle Bin).
+    pub hardlink_undoable: u32,
 }
 
 /// Items of an `unpin` operation by the state the dehydration follow-up found (§9.3).
@@ -142,7 +147,56 @@ impl RepinCandidate {
 
 /// The `related` value of a `repin` item: which unpin item it undoes.
 pub fn repin_ref(op: &OperationId, index: u32) -> String {
+    item_ref(op, index)
+}
+
+/// `<operation>#<item>`: the `related` value of undo items (`repin`, `hardlinkUndo`) naming
+/// the item they undo.
+pub fn item_ref(op: &OperationId, index: u32) -> String {
     format!("{}#{index}", op.0)
+}
+
+/// Skip reasons of `hardlinkUndo` items after which the replacement is not offered for undo
+/// again: the temporary copy is gone from the Recycle Bin, or the replaced name no longer
+/// leads to the kept file (deleted, replaced by another file).
+pub const SKIP_HARDLINK_UNDO_FINAL: &[&str] =
+    &[SKIP_NOT_IN_RECYCLE_BIN, "missing", "replaceChanged"];
+
+/// Data to undo one hardlink replacement (§10.4): restore the temporary copy from the Recycle
+/// Bin and put it back under the replaced name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardlinkUndoCandidate {
+    /// Operation the item belongs to.
+    pub op: OperationId,
+    /// Item index.
+    pub index: u32,
+    /// The replaced file's display path.
+    pub path: String,
+    /// Its canonical path, if recorded.
+    pub canonical: Option<String>,
+    /// Size at scan time.
+    pub size: u64,
+    /// Recycle Bin identity of the temporary copy.
+    pub recycle_id: String,
+    /// The replacement's record.
+    pub record: HardlinkRecord,
+}
+
+/// A hardlink item (replacement or undo) of a real run that may have been interrupted between
+/// its steps: its intent has no result, or its result is a failure (a failed step's rollback
+/// may itself have failed), and no recovery has been recorded for it yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardlinkRecoveryCandidate {
+    /// Operation the item belongs to.
+    pub op: OperationId,
+    /// Item index.
+    pub index: u32,
+    /// `hardlinkReplace` or `hardlinkUndo`.
+    pub action: ActionKind,
+    /// The replaced file's display path.
+    pub path: String,
+    /// The record (temporary name, identities).
+    pub record: HardlinkRecord,
 }
 
 /// Skip reasons of `repin` items after which the item is not offered for undo again: the file
@@ -164,7 +218,8 @@ pub struct RestoreCandidate {
     pub op: OperationId,
     /// Item index.
     pub index: u32,
-    /// Original action (`recycle` or `hardlinkReplace`).
+    /// Original action (`recycle`; hardlink replacements are undone through
+    /// [`JournalIndex::hardlink_undo_candidates`]).
     pub action: ActionKind,
     /// Original display path.
     pub path: String,
@@ -267,27 +322,122 @@ impl JournalIndex {
             Some(Outcome::Succeeded {
                 recycle_id: Some(id),
                 ..
-            }) if matches!(
-                i.intent.action,
-                ActionKind::Recycle | ActionKind::HardlinkReplace
-            ) && !restored.contains(id.as_str()) =>
-            {
+            }) if i.intent.action == ActionKind::Recycle && !restored.contains(id.as_str()) => {
                 Some((i, id.as_str()))
             }
             _ => None,
         })
     }
 
+    /// Hardlink replacements that were undone (or found final by an undo attempt), as
+    /// [`item_ref`]s.
+    fn hardlink_undone_refs(&self) -> HashSet<&str> {
+        self.operations
+            .iter()
+            .flat_map(|o| o.items.iter())
+            .filter(|i| {
+                i.intent.action == ActionKind::HardlinkUndo
+                    && match (&i.outcome, &i.hardlink_recovery) {
+                        (Some(Outcome::Succeeded { .. }), _) => true,
+                        (Some(Outcome::Skipped { reason }), _) => {
+                            SKIP_HARDLINK_UNDO_FINAL.contains(&reason.as_str())
+                        }
+                        // An interrupted undo that the recovery completed.
+                        (_, Some(RecoveryState::RenamedBack | RecoveryState::RolledBack)) => true,
+                        _ => false,
+                    }
+            })
+            .filter_map(|i| i.intent.related.as_deref())
+            .collect()
+    }
+
+    fn hardlink_undoable_in<'a>(
+        op: &'a OperationEntry,
+        done: &'a HashSet<&str>,
+    ) -> impl Iterator<Item = (&'a ItemEntry, &'a str, &'a HardlinkRecord)> + 'a {
+        op.items
+            .iter()
+            .filter_map(move |i| match (&i.outcome, &i.intent.hardlink) {
+                (
+                    Some(Outcome::Succeeded {
+                        recycle_id: Some(id),
+                        ..
+                    }),
+                    Some(rec),
+                ) if !op.dry_run
+                    && op.kind == ActionKind::HardlinkReplace
+                    && i.intent.action == ActionKind::HardlinkReplace
+                    && !done.contains(item_ref(&op.id, i.index).as_str()) =>
+                {
+                    Some((i, id.as_str(), rec))
+                }
+                _ => None,
+            })
+    }
+
+    /// Replaced items of a `hardlinkReplace` operation that were not undone yet.
+    pub fn hardlink_undo_candidates(&self, id: &OperationId) -> Vec<HardlinkUndoCandidate> {
+        let done = self.hardlink_undone_refs();
+        let Some(op) = self.operation(id) else {
+            return Vec::new();
+        };
+        Self::hardlink_undoable_in(op, &done)
+            .map(|(i, rid, rec)| HardlinkUndoCandidate {
+                op: op.id.clone(),
+                index: i.index,
+                path: i.intent.path.clone(),
+                canonical: i.intent.canonical.clone(),
+                size: i.intent.size,
+                recycle_id: rid.to_owned(),
+                record: rec.clone(),
+            })
+            .collect()
+    }
+
+    /// Hardlink items of real runs (any launch) that may have been interrupted between
+    /// steps and have no recovery recorded yet; see [`HardlinkRecoveryCandidate`]. Oldest
+    /// first.
+    pub fn hardlink_recovery_candidates(&self) -> Vec<HardlinkRecoveryCandidate> {
+        let mut out: Vec<HardlinkRecoveryCandidate> = self
+            .operations
+            .iter()
+            .rev()
+            .filter(|o| !o.dry_run)
+            .flat_map(|o| {
+                o.items.iter().filter_map(move |i| {
+                    let rec = i.intent.hardlink.as_ref()?;
+                    let action = i.intent.action;
+                    let interrupted = matches!(i.outcome, None | Some(Outcome::Failed { .. }));
+                    (matches!(
+                        action,
+                        ActionKind::HardlinkReplace | ActionKind::HardlinkUndo
+                    ) && interrupted
+                        && i.hardlink_recovery.is_none())
+                    .then(|| HardlinkRecoveryCandidate {
+                        op: o.id.clone(),
+                        index: i.index,
+                        action,
+                        path: i.intent.path.clone(),
+                        record: rec.clone(),
+                    })
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.op.cmp(&b.op).then(a.index.cmp(&b.index)));
+        out
+    }
+
     /// History list, newest first.
     pub fn list_operations(&self, offset: u32, limit: u32) -> Page<OperationSummary> {
         let restored = self.restored_ids();
         let repinned = self.repinned_refs();
+        let undone = self.hardlink_undone_refs();
         let items = self
             .operations
             .iter()
             .skip(offset as usize)
             .take(limit as usize)
-            .map(|o| summarize(o, &restored, &repinned))
+            .map(|o| summarize(o, &restored, &repinned, &undone))
             .collect();
         Page {
             items,
@@ -300,8 +450,9 @@ impl JournalIndex {
     pub fn summary(&self, id: &OperationId) -> Option<OperationSummary> {
         let restored = self.restored_ids();
         let repinned = self.repinned_refs();
+        let undone = self.hardlink_undone_refs();
         self.operation(id)
-            .map(|o| summarize(o, &restored, &repinned))
+            .map(|o| summarize(o, &restored, &repinned, &undone))
     }
 
     /// Items of one operation in index order. `None` if the operation is unknown.
@@ -477,6 +628,7 @@ fn summarize(
     o: &OperationEntry,
     restored: &HashSet<&str>,
     repinned: &HashSet<&str>,
+    undone: &HashSet<&str>,
 ) -> OperationSummary {
     let mut s = OperationSummary {
         id: o.id.clone(),
@@ -498,6 +650,7 @@ fn summarize(
         repinnable: 0,
         repin_downloads: OutcomeTally::default(),
         follow_up: None,
+        hardlink_undoable: 0,
     };
     for i in &o.items {
         let size = i.intent.size;
@@ -529,6 +682,8 @@ fn summarize(
     }
     s.restorable =
         u32::try_from(JournalIndex::restorable_in(o, restored).count()).unwrap_or(u32::MAX);
+    s.hardlink_undoable =
+        u32::try_from(JournalIndex::hardlink_undoable_in(o, undone).count()).unwrap_or(u32::MAX);
     for (i, r) in JournalIndex::repinnable_in(o, repinned) {
         s.repinnable = s.repinnable.saturating_add(1);
         if r.previous == PinState::Pinned {

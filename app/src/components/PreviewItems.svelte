@@ -2,6 +2,7 @@
   import { api, type PreviewFilter, type PreviewRow } from '../lib/api';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { notRecyclableMessage, PAGE_SIZE } from '../lib/preview';
+  import AskAiButton from './AskAiButton.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
 
   /** Paged, filterable list of the accepted items of a preview. */
@@ -87,6 +88,9 @@
                   {t('actions.verdictTag', { verdict: t(`verdict.${r.verdict}` as MessageKey) })}
                 </span>
               {/if}
+              <AskAiButton
+                item={{ path: r.path, isDir: r.isDir, sizeBytes: r.logical, verdict: r.verdict }}
+              />
             </td>
             <td class="num">{fmt.bytes(r.logical)}</td>
           </tr>

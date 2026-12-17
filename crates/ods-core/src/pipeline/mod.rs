@@ -124,6 +124,7 @@
 
 mod execute;
 pub mod follow_up;
+pub mod hardlink;
 pub mod mock;
 pub mod online;
 #[cfg(test)]
@@ -141,9 +142,10 @@ use crate::aggregate::AggregatedTree;
 use crate::canon::CanonicalPath;
 use crate::cloud::SyncRoots;
 use crate::denylist::Denylist;
+use crate::hardlink::{HardlinkStep, RecoveryState};
 use crate::journal::{
-    ActionKind, EndStatus, IntentItem, Journal, JournalError, OperationHandle, Outcome,
-    PendingBatch,
+    ActionKind, EndStatus, IntentItem, Journal, JournalError, OperationHandle, OperationId,
+    Outcome, PendingBatch,
 };
 use crate::verdict::Classification;
 
@@ -154,6 +156,13 @@ pub use execute::{
     execute,
 };
 pub use follow_up::{FollowUp, FollowUpCount, FollowUpFilter, FollowUpProgress, FollowUpRow};
+pub use hardlink::{
+    HardlinkExclude, HardlinkExcludeCount, HardlinkExcluded, HardlinkGroup, HardlinkItem,
+    HardlinkPlatform, HardlinkPreview, HardlinkRecoveryResult, HardlinkRow, HardlinkSelection,
+    HardlinkSummary, HardlinkUndoError, HardlinkUndoItem, HardlinkUndoReport, HardlinkUndoStatus,
+    HardlinkWarning, UndoGuards, check_execute_hardlink, execute_hardlink, preview_hardlink,
+    recover_hardlinks, select_hardlink, undo_hardlinks,
+};
 pub use online::{
     FileTally, FollowUpItem, OnlineOnlyExecution, OnlineOnlyItem, OnlineOnlyOptions,
     OnlineOnlyPreview, OnlineOnlyRoot, OnlineOnlyRow, OnlineOnlySelection, OnlineOnlySummary,
@@ -172,6 +181,7 @@ pub use revalidate::{
 pub use select::{
     ActionItem, Blocker, ExcludeReason, Excluded, Expected, Selection, SelectionOutcome, select,
 };
+pub(crate) use select::{has_unsupported_name, representable};
 
 /// Most items in one batch.
 ///
@@ -224,6 +234,33 @@ pub trait ActionJournal {
     ) -> Result<(), JournalError>;
     /// [`Journal::end_operation`].
     fn end(&self, op: OperationHandle, status: EndStatus) -> Result<(), JournalError>;
+
+    /// [`Journal::record_hardlink_step`]. Journals that do not support it refuse, so no
+    /// hardlink step can run without its write-ahead line.
+    fn hardlink_step(
+        &self,
+        op: &OperationHandle,
+        item: u32,
+        step: HardlinkStep,
+    ) -> Result<(), JournalError> {
+        let _ = (op, item, step);
+        Err(JournalError::Io(std::io::Error::other(
+            "hardlink steps are not supported by this journal",
+        )))
+    }
+
+    /// [`Journal::record_hardlink_recovery`].
+    fn hardlink_recovery(
+        &self,
+        op: &OperationId,
+        item: u32,
+        state: &RecoveryState,
+    ) -> Result<(), JournalError> {
+        let _ = (op, item, state);
+        Err(JournalError::Io(std::io::Error::other(
+            "hardlink recovery records are not supported by this journal",
+        )))
+    }
 }
 
 fn lock(m: &Mutex<Journal>) -> Result<std::sync::MutexGuard<'_, Journal>, JournalError> {
@@ -255,5 +292,23 @@ impl ActionJournal for Mutex<Journal> {
 
     fn end(&self, op: OperationHandle, status: EndStatus) -> Result<(), JournalError> {
         lock(self)?.end_operation(op, status)
+    }
+
+    fn hardlink_step(
+        &self,
+        op: &OperationHandle,
+        item: u32,
+        step: HardlinkStep,
+    ) -> Result<(), JournalError> {
+        lock(self)?.record_hardlink_step(op, item, step)
+    }
+
+    fn hardlink_recovery(
+        &self,
+        op: &OperationId,
+        item: u32,
+        state: &RecoveryState,
+    ) -> Result<(), JournalError> {
+        lock(self)?.record_hardlink_recovery(op, item, state)
     }
 }

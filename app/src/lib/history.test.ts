@@ -38,6 +38,7 @@ const op = (over: Partial<OperationSummary> = {}): OperationSummary => ({
   deletedNotRecycled: zero,
   repinnable: 0,
   repinDownloads: zero,
+  hardlinkUndoable: 0,
   followUp: null,
   ...over,
 });
@@ -64,6 +65,17 @@ describe('failures and permanent deletions', () => {
     );
     expect(reasonMessage({ status: 'skipped', reason: 'pathChanged' })?.key).toBe(
       'history.reason.pathChanged',
+    );
+  });
+  it('explains hardlink safeguards and undo refusals', () => {
+    expect(reasonMessage({ status: 'skipped', reason: 'contentDiffers' })?.key).toBe(
+      'hardlink.refusal.contentDiffers',
+    );
+    expect(reasonMessage({ status: 'skipped', reason: 'linkedFileChanged' })?.key).toBe(
+      'hardlink.undo.linkedFileChanged',
+    );
+    expect(reasonMessage({ status: 'failed', code: 5, message: 'hardlinkLinkFailed' })?.key).toBe(
+      'failure.hardlinkLinkFailed',
     );
   });
   it('shows permanent deletions inside other operations', () => {

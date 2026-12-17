@@ -824,6 +824,7 @@ fn repinned_items_are_not_offered_again() {
         volume_serial: rec.volume_serial,
         related: None,
         unpin: None,
+        hardlink: None,
     };
     let mut op = j.begin_operation(ActionKind::Unpin, false).unwrap();
     let b = j
@@ -846,6 +847,7 @@ fn repinned_items_are_not_offered_again() {
         action: ActionKind::Repin,
         related: Some(repin_ref(&unpin_op, idx)),
         unpin: None,
+        hardlink: None,
         ..item("x")
     };
     let b = j
@@ -886,6 +888,7 @@ fn an_interrupted_unpin_batch_is_reported_at_startup() {
                     volume_serial: None,
                     related: None,
                     unpin: None,
+                    hardlink: None,
                 }],
             )
             .unwrap();

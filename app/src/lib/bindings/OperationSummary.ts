@@ -87,4 +87,10 @@ repinDownloads: OutcomeTally,
  * `unpin` operations: the states recorded by the dehydration follow-up (`None` if no
  * follow-up was recorded, e.g. a dry run or the app ended first).
  */
-followUp: FollowUpTally | null, };
+followUp: FollowUpTally | null, 
+/**
+ * `hardlinkReplace` operations: replaced files that can still be made independent again
+ * (their temporary copy was recycled and not restored yet; undo needs it to still be in
+ * the Recycle Bin).
+ */
+hardlinkUndoable: number, };

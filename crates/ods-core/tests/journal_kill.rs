@@ -28,6 +28,7 @@ fn item(n: usize) -> IntentItem {
         volume_serial: Some(0xDEAD_BEEF),
         related: None,
         unpin: None,
+        hardlink: None,
     }
 }
 

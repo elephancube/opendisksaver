@@ -28,6 +28,7 @@ fn intent(action: ActionKind, path: &str) -> IntentItem {
         volume_serial: None,
         related: None,
         unpin: None,
+        hardlink: None,
     }
 }
 
@@ -340,7 +341,8 @@ fn selection_reports_unsupported_and_unrestorable_items() {
     let bin = MockRecycleBin::new();
     bin.script("C:/locked.txt", MockAction::Fail(32));
     let op = recycle_op(&js, &bin, &["C:/a.txt", "C:/locked.txt"]);
-    // A hardlink replacement whose temp file went to the bin (undo is M5).
+    // A hardlink replacement whose temp file went to the bin: undone only through
+    // `history_hardlink_undo` (and only with its journaled record), never by a plain restore.
     let hl = js
         .with(|j| {
             let mut op = j.begin_operation(ActionKind::HardlinkReplace, false)?;
@@ -361,12 +363,13 @@ fn selection_reports_unsupported_and_unrestorable_items() {
         ]
     );
     let r = restore(&js, Some(&bin), &hl, None, false, &guards()).unwrap();
-    assert_eq!(statuses(&r), vec![(0, RestoreStatus::NotSupported)]);
+    assert!(statuses(&r).is_empty());
     assert!(r.restore_operation.is_none(), "nothing journaled");
     assert_eq!(restore_calls(&bin), 1);
 
     let rows = items(&js, &hl, 0, 10).unwrap();
-    assert!(!rows.items[0].restorable && rows.items[0].undo_unsupported);
+    let row = &rows.items[0];
+    assert!(!row.restorable && !row.undo_unsupported && !row.hardlink_undoable);
     assert_eq!(
         restore(
             &js,

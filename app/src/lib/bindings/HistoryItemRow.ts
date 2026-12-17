@@ -33,10 +33,14 @@ outcome: Outcome | null,
  */
 restorable: boolean, 
 /**
- * The item is in the Recycle Bin but undo for its action is not available yet
- * (hardlink replacement, M5).
+ * The item is in the Recycle Bin but undo for its action is not available.
  */
 undoUnsupported: boolean, 
+/**
+ * `hardlinkReplace` item that can be turned back into an independent file
+ * (`history_hardlink_undo`).
+ */
+hardlinkUndoable: boolean, 
 /**
  * `unpin` item that can be pinned again ("pin again").
  */

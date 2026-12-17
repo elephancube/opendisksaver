@@ -17,6 +17,8 @@ thiserror = "2"
 # TypeScript bindings for IPC types (MIT). `serde-compat` mirrors serde renames/tags.
 ts-rs = { version = "12", default-features = false, features = ["serde-compat", "no-serde-warnings"] }
 rayon = "1"
+# Duplicate detection hashes (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception).
+blake3 = "1"
 # Rule DB: glob matching (Unlicense OR MIT) and TOML parsing (MIT OR Apache-2.0).
 globset = "0.4"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }

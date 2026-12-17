@@ -348,6 +348,8 @@ pub enum JournalFault {
     Results(usize),
     /// `end`.
     End,
+    /// The `nth` (0-based) `hardlink_step` call.
+    HardlinkStep(usize),
 }
 
 /// A real [`Journal`] that fails at chosen steps.
@@ -356,6 +358,7 @@ pub struct FaultyJournal {
     faults: Mutex<Vec<JournalFault>>,
     intents: AtomicUsize,
     results: AtomicUsize,
+    steps: AtomicUsize,
 }
 
 impl FaultyJournal {
@@ -366,6 +369,7 @@ impl FaultyJournal {
             faults: Mutex::new(Vec::new()),
             intents: AtomicUsize::new(0),
             results: AtomicUsize::new(0),
+            steps: AtomicUsize::new(0),
         }
     }
 
@@ -418,6 +422,26 @@ impl ActionJournal for FaultyJournal {
     fn end(&self, op: OperationHandle, status: EndStatus) -> Result<(), JournalError> {
         self.faulty(JournalFault::End)?;
         guard(&self.inner).end_operation(op, status)
+    }
+
+    fn hardlink_step(
+        &self,
+        op: &OperationHandle,
+        item: u32,
+        step: crate::hardlink::HardlinkStep,
+    ) -> Result<(), JournalError> {
+        let n = self.steps.fetch_add(1, Ordering::SeqCst);
+        self.faulty(JournalFault::HardlinkStep(n))?;
+        guard(&self.inner).record_hardlink_step(op, item, step)
+    }
+
+    fn hardlink_recovery(
+        &self,
+        op: &crate::journal::OperationId,
+        item: u32,
+        state: &crate::hardlink::RecoveryState,
+    ) -> Result<(), JournalError> {
+        guard(&self.inner).record_hardlink_recovery(op, item, state)
     }
 }
 

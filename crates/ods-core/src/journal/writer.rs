@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::record::{
-    AckLine, ActionKind, EndStatus, FollowUpLine, IntentItem, IntentLine, Line, OpEndLine,
-    OpStartLine, OperationId, Outcome, Record, ResultLine,
+    AckLine, ActionKind, EndStatus, FollowUpLine, HardlinkRecoveryLine, HardlinkStepLine,
+    IntentItem, IntentLine, Line, OpEndLine, OpStartLine, OperationId, Outcome, Record, ResultLine,
 };
 use super::time::{file_stamp, unix_millis};
 use super::{FILE_PREFIX, FILE_SUFFIX, JournalError, JournalIndex, PruneReport, StartupReport};
+use crate::hardlink::{HardlinkStep, RecoveryState};
 use crate::online_only::DehydrationStatus;
 
 /// The journal of this app launch: one JSON Lines file in the journal directory.
@@ -204,7 +205,7 @@ impl Journal {
         let records: Vec<Record> = items
             .iter()
             .zip(first_item..)
-            .map(|(it, n)| Record::Intent(IntentLine::new(&op.id, batch, n, ts, it)))
+            .map(|(it, n)| Record::Intent(Box::new(IntentLine::new(&op.id, batch, n, ts, it))))
             .collect();
         self.append(records)?;
         op.next_item = end;
@@ -332,6 +333,44 @@ impl Journal {
             })
             .collect();
         self.append(records)
+    }
+
+    /// Write-ahead marker of a hardlink item (§8.3): item `item` of the batch awaiting its
+    /// results is about to take `step`. Written and flushed **before** the step runs; if this
+    /// fails the step must not run.
+    ///
+    /// Fails without writing if no batch is outstanding or `item` is not one of its items.
+    pub fn record_hardlink_step(
+        &mut self,
+        op: &OperationHandle,
+        item: u32,
+        step: HardlinkStep,
+    ) -> Result<(), JournalError> {
+        if op.outstanding.is_none() || item >= op.next_item {
+            return Err(JournalError::ForeignBatch);
+        }
+        self.append(vec![Record::HardlinkStep(HardlinkStepLine {
+            op: op.id.clone(),
+            item,
+            ts: now_ms(),
+            step,
+        })])
+    }
+
+    /// Records what the recovery of an interrupted hardlink item (of any launch) found and
+    /// did. Flushed. The last line for an item wins when read.
+    pub fn record_hardlink_recovery(
+        &mut self,
+        op: &OperationId,
+        item: u32,
+        state: &RecoveryState,
+    ) -> Result<(), JournalError> {
+        self.append(vec![Record::HardlinkRecovery(HardlinkRecoveryLine {
+            op: op.clone(),
+            item,
+            ts: now_ms(),
+            state: state.clone(),
+        })])
     }
 
     /// Reads all journal files (including this launch's).

@@ -558,6 +558,7 @@ pub fn execute(
                         volume_serial: Some(serial),
                         related: None,
                         unpin: None,
+                        hardlink: None,
                     }
                 })
                 .collect()
@@ -857,6 +858,17 @@ pub(super) fn finish_items(
                 if r.action == ActionKind::Unpin {
                     continue;
                 }
+                if r.action == ActionKind::HardlinkReplace {
+                    // The name stays (now a link): not a removed node. The temporary copy is
+                    // in the Recycle Bin unless the OS deleted it outright.
+                    if r.outcome.is_deleted_not_recycled() {
+                        s.deleted_permanently.add(r);
+                        s.deleted_not_recycled.add(r);
+                    } else {
+                        s.recycled_needs_emptying = true;
+                    }
+                    continue;
+                }
                 if r.outcome.is_deleted_not_recycled() {
                     s.deleted_permanently.add(r);
                     s.deleted_not_recycled.add(r);
@@ -869,7 +881,7 @@ pub(super) fn finish_items(
             }
             Outcome::Simulated => {
                 s.simulated.add(r);
-                if r.action == ActionKind::Recycle {
+                if matches!(r.action, ActionKind::Recycle | ActionKind::HardlinkReplace) {
                     s.recycled_needs_emptying = true;
                 }
             }

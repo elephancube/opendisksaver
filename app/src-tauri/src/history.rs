@@ -10,7 +10,8 @@
 //! - **Undo**: [`restore`] puts recycled items back from the Recycle Bin with the same
 //!   write-ahead protocol as every other action: a `restore` operation, one intent per item
 //!   (`related` = Recycle Bin id) flushed before anything is moved, then the results. Dry runs
-//!   journal `simulated` and move nothing. Restoring hardlink replacements is M5.
+//!   journal `simulated` and move nothing. Hardlink replacements are undone separately
+//!   (`hardlink_actions::history_hardlink_undo`).
 //!   Where an item would land is checked first ([`RestoreCheck`]): it must resolve to the
 //!   canonical path recorded in the journal and must not be inside the system denylist or a
 //!   sync folder. Undo holds the [`ExecutionGate`] shared with action executions, so it never
@@ -102,9 +103,11 @@ pub struct HistoryItemRow {
     pub outcome: Option<Outcome>,
     /// The item is in the Recycle Bin (unless the bin was emptied) and can be restored.
     pub restorable: bool,
-    /// The item is in the Recycle Bin but undo for its action is not available yet
-    /// (hardlink replacement, M5).
+    /// The item is in the Recycle Bin but undo for its action is not available.
     pub undo_unsupported: bool,
+    /// `hardlinkReplace` item that can be turned back into an independent file
+    /// (`history_hardlink_undo`).
+    pub hardlink_undoable: bool,
     /// `unpin` item that can be pinned again ("pin again").
     pub repinnable: bool,
     /// The state undo would restore (`unpin` items): `pinned` downloads the file again.
@@ -268,6 +271,8 @@ pub fn spawn_startup(app: &AppHandle) {
             let days = app.state::<SettingsStore>().get().journal_retention_days;
             app.state::<HistoryService>()
                 .startup_report(&app.state::<JournalService>(), days);
+            // Interrupted hardlink replacements are rolled back before anything else runs.
+            crate::hardlink_actions::recover_at_startup(&app);
         });
     if let Err(e) = spawned {
         // The first UI request runs the same work instead.
@@ -306,6 +311,11 @@ pub fn items(
         .ok_or_else(|| err("history.unknownOperation"))?;
     let candidates: Vec<RestoreCandidate> = index.restore_candidates(op);
     let repins: Vec<RepinCandidate> = index.repin_candidates(op);
+    let hardlinks: Vec<u32> = index
+        .hardlink_undo_candidates(op)
+        .into_iter()
+        .map(|c| c.index)
+        .collect();
     let items = page
         .items
         .into_iter()
@@ -325,6 +335,7 @@ pub fn items(
                 outcome: i.outcome,
                 restorable: supported,
                 undo_unsupported: c.is_some() && !supported,
+                hardlink_undoable: hardlinks.contains(&i.index),
                 repinnable: repins.iter().any(|r| r.index == i.index),
                 previous_pin,
                 follow_up: i.follow_up,
@@ -566,6 +577,7 @@ pub fn restore(
                     volume_serial: None,
                     related: Some(c.recycle_id.clone()),
                     unpin: None,
+                    hardlink: None,
                 })
                 .collect();
             let batch = match journal.with(|j| j.write_intents(&mut handle, intents)) {
@@ -787,6 +799,7 @@ pub fn repin(
                     volume_serial: c.record.volume_serial,
                     related: Some(repin_ref(&c.op, c.index)),
                     unpin: None,
+                    hardlink: None,
                 })
                 .collect();
             let batch = match journal.with(|j| j.write_intents(&mut handle, intents)) {

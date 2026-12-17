@@ -7,4 +7,4 @@
  * `permanentDelete` items when the user explicitly allowed it for non-recyclable files
  * (§10.2).
  */
-export type ActionKind = "recycle" | "permanentDelete" | "unpin" | "hardlinkReplace" | "restore" | "repin" | "unknown";
+export type ActionKind = "recycle" | "permanentDelete" | "unpin" | "hardlinkReplace" | "hardlinkUndo" | "restore" | "repin" | "unknown";

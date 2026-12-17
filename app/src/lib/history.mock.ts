@@ -43,6 +43,7 @@ interface MockOp {
     | 'deletedNotRecycled'
     | 'repinnable'
     | 'repinDownloads'
+    | 'hardlinkUndoable'
     | 'followUp'
   >;
   items: MockItem[];
@@ -63,7 +64,8 @@ const item = (
     size,
     outcome,
     restorable: recycled && action === 'recycle',
-    undoUnsupported: recycled && action !== 'recycle',
+    undoUnsupported: recycled && action !== 'recycle' && action !== 'hardlinkReplace',
+    hardlinkUndoable: recycled && action === 'hardlinkReplace',
     repinnable: outcome?.status === 'succeeded' && !!outcome.unpin,
     previousPin: outcome?.status === 'succeeded' ? (outcome.unpin?.previous ?? null) : null,
     followUp: null,
@@ -219,6 +221,7 @@ function summarize(op: MockOp): OperationSummary {
     deletedNotRecycled: zero(),
     repinnable: 0,
     repinDownloads: zero(),
+    hardlinkUndoable: 0,
     followUp: null,
   };
   for (const it of op.items) {
@@ -229,6 +232,7 @@ function summarize(op: MockOp): OperationSummary {
     add(s.total);
     add(it.outcome ? s[it.outcome.status] : s.pending);
     if (it.restorable) s.restorable++;
+    if (it.hardlinkUndoable) s.hardlinkUndoable++;
     if (it.repinnable) {
       s.repinnable++;
       if (it.previousPin === 'pinned') add(s.repinDownloads);

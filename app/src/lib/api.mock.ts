@@ -170,6 +170,8 @@ const defaultSettings: Settings = {
     { name: 'Claude', url: 'https://claude.ai/new?q={query}' },
     { name: 'Google AI Mode', url: 'https://www.google.com/search?udm=50&q={query}' },
   ],
+  ai_consent: false,
+  ai_file_name_only: false,
   journal_retention_days: 90,
   online_only_follow_up_minutes: 5,
 };
@@ -182,6 +184,9 @@ const settingsView = (settings: Settings): SettingsView => ({
 
 /** Test hook: when set, fast scans report this fallback reason and run as standard scans. */
 export const mockControl: { fallbackReason: string | null } = { fallbackReason: null };
+
+/** URLs the mock "opened" (nothing is opened in a browser or in tests). */
+export const openedUrls: string[] = [];
 
 export const mockApi: Api = {
   ...historyMock,
@@ -265,6 +270,10 @@ export const mockApi: Api = {
     storedSettings = structuredClone(settings);
     actionMockControl.dryRun = settings.dry_run;
     return Promise.resolve(settingsView(storedSettings));
+  },
+  openExternalUrl(url) {
+    openedUrls.push(url);
+    return Promise.resolve();
   },
   getVerdictSummary: () => Promise.resolve(structuredClone(verdictSummary)),
   getRuleGroups: () => Promise.resolve(structuredClone(ruleGroups)),

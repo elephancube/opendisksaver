@@ -9,6 +9,8 @@ pub mod attrs;
 pub mod canon;
 pub mod cloud;
 pub mod denylist;
+pub mod duplicates;
+pub mod hardlink;
 pub mod journal;
 pub mod model;
 pub mod online_only;

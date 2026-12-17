@@ -2,6 +2,7 @@
   import { api, type RuleFolder, type RuleGroup } from '../lib/api';
   import type { SizeTally } from '../lib/bindings/SizeTally';
   import { fmt, locale, t, type MessageKey } from '../lib/i18n/index.svelte';
+  import AskAiButton from './AskAiButton.svelte';
   import { results } from '../lib/stores/results.svelte';
   import { selection } from '../lib/stores/selection.svelte';
 
@@ -97,6 +98,15 @@
                 {f.path}
               </button>
               <span class="num">{fmt.bytes(size(f.tally))}</span>
+              <AskAiButton
+                item={{
+                  path: f.path,
+                  isDir: true,
+                  sizeBytes: size(f.tally),
+                  verdict: g.verdict,
+                  reason: description(g),
+                }}
+              />
             </li>
           {/each}
           {#if loaded.items.length < loaded.total}

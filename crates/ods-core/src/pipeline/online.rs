@@ -1144,6 +1144,7 @@ pub fn execute_online_only(
                 volume_serial: Some(serial),
                 related: None,
                 unpin: check.as_ref().ok().map(|r| r.record),
+                hardlink: None,
             })
             .collect();
         let pending = match journal.write_intents(&mut op, intents) {

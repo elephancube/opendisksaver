@@ -128,6 +128,11 @@ pub struct Settings {
     pub dry_run: bool,
     /// "Ask AI" templates. A missing field gets the spec defaults; an explicit list is kept.
     pub ai_templates: Vec<AiTemplate>,
+    /// The user has accepted the first-use notice that "Ask AI" sends file information to
+    /// the chosen AI service (spec 11).
+    pub ai_consent: bool,
+    /// "Ask AI" sends only the file name instead of the full path (spec 11).
+    pub ai_file_name_only: bool,
     /// Journal entries older than this many days may be deleted (spec 10.4).
     pub journal_retention_days: u32,
     /// After "make online-only", how long (minutes) the app follows whether the cloud
@@ -145,6 +150,8 @@ impl Default for Settings {
             duplicate_min_size_bytes: MIB,
             dry_run: false,
             ai_templates: default_ai_templates(),
+            ai_consent: false,
+            ai_file_name_only: false,
             journal_retention_days: 90,
             online_only_follow_up_minutes: 5,
         }
@@ -214,7 +221,7 @@ impl Settings {
                 && tpl.name.chars().count() <= MAX_AI_NAME_CHARS
                 && tpl.url.chars().count() <= MAX_AI_URL_CHARS
                 && tpl.url.contains(AI_QUERY_PLACEHOLDER)
-                && (tpl.url.starts_with("https://") || tpl.url.starts_with("http://"));
+                && tpl.url.starts_with("https://");
             if ok && kept.len() < MAX_AI_TEMPLATES {
                 kept.push(tpl);
             }
@@ -358,12 +365,22 @@ mod tests {
                 {"name":"ok","url":"https://x.test/?q={query}"},
                 {"name":"","url":"https://x.test/?q={query}"},
                 {"name":"no placeholder","url":"https://x.test/"},
-                {"name":"js","url":"javascript:{query}"}
+                {"name":"js","url":"javascript:{query}"},
+                {"name":"plain http","url":"http://x.test/?q={query}"}
             ]}"#,
         )
         .unwrap();
         assert_eq!(s.ai_templates.len(), 1);
         assert_eq!(s.ai_templates[0].name, "ok");
+    }
+
+    #[test]
+    fn ask_ai_consent_is_off_by_default_and_persists() {
+        assert!(!Settings::default().ai_consent);
+        assert!(!Settings::default().ai_file_name_only);
+        let s = Settings::from_json_str(r#"{"ai_consent":true,"ai_file_name_only":true}"#).unwrap();
+        assert!(s.ai_consent && s.ai_file_name_only);
+        assert_eq!(Settings::from_json_str(&s.to_json_string()).unwrap(), s);
     }
 
     #[test]
