@@ -37,27 +37,45 @@
 //! ```text
 //! cargo test --profile profiling -p ods-win --test mft_real walk_folder_summary -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! Cloud state inside the registered sync roots, MFT vs walk vs Cloud Files API (ONE UAC
+//! prompt; strictly read-only; prints aggregate counts only, see `cloud_state_mft_vs_walk`;
+//! panics if a file is freeable per the MFT but excluded / not in sync / pinned per the walk
+//! or the API):
+//!
+//! ```text
+//! cargo build --profile profiling -p ods-mft-helper
+//! cargo test --profile profiling -p ods-win --test mft_real cloud_state_mft_vs_walk -- --ignored --exact --nocapture --test-threads=1
+//! ```
 #![cfg(windows)]
 #![allow(unsafe_code, clippy::print_stdout)]
 
 mod common;
 
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ods_core::aggregate::aggregate;
-use ods_core::model::{FsKind, VolumeInfo};
+use ods_core::aggregate::{AggregatedTree, SizeMode, aggregate};
+use ods_core::attrs::{FileAttrs, ReparseTag};
+use ods_core::canon::fold;
+use ods_core::cloud::{CloudFileState, CloudState, SyncRoots, cloud_file_state, placeholder_state};
+use ods_core::model::{FsId, FsKind, NodeFlags, NodeId, VolumeInfo};
+use ods_core::online_only::{OnlineOnlyOps, PinState, PlaceholderStatus, UnpinPolicy};
 use ods_core::scan::{
     BuildLimits, CancelToken, DirBatch, RawEntry, ScanError, ScanOutcome, ScanProgress, ScanRoot,
     ScanSink, Scanner, run_scan_with,
 };
 use ods_core::volume::{VolumeEntry, VolumeProvider};
 use ods_ipc::{ScanOptions, ServerMsg, VolumeSpec, WireName, WireRecord};
-use ods_mft::make_frn;
-use ods_win::mft_pipe::{ClientConfig, HelperLauncher, MftSession, default_helper_path};
+use ods_mft::{MftEntry, MftReader, MftStats, make_frn};
+use ods_win::cloud::WinCloudState;
+use ods_win::cloudfiles::WinOnlineOnly;
+use ods_win::mft_pipe::{ClientConfig, HelperLauncher, MftSession, RawVolume, default_helper_path};
 use ods_win::mft_scanner::diag::{DropAnalysis, PathMask};
 use ods_win::mft_scanner::{MftScanner, RecordStreamScanner};
 use ods_win::volume::WinVolumeProvider;
@@ -620,4 +638,474 @@ fn walk_folder_summary() {
     let sum = common::folder_summary(&walk, &mask, user.as_deref());
     common::print_summary("Walk", &sum);
     common::print_totals("Walk", common::root_stats(&walk), used_space(&mount));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cloud state inside registered sync roots: MFT vs Walk vs Cloud Files API (read-only)
+// ---------------------------------------------------------------------------------------------
+
+/// One node at or below a sync root, as one scan saw it.
+#[derive(Clone)]
+struct CloudRec {
+    /// Path below the sync root in the scan's own case (`\`-separated; empty for the root).
+    rel: String,
+    is_dir: bool,
+    attrs: FileAttrs,
+    tag: ReparseTag,
+    fs_id: Option<FsId>,
+}
+
+impl CloudRec {
+    fn state(&self) -> CloudFileState {
+        cloud_file_state(self.attrs, self.tag)
+    }
+}
+
+/// Folded relative path -> node, for `start` and every node below it.
+fn cloud_records(agg: &AggregatedTree, start: NodeId) -> HashMap<String, CloudRec> {
+    let t = agg.table();
+    let mut out = HashMap::new();
+    let mut stack = vec![(start, String::new())];
+    while let Some((id, rel)) = stack.pop() {
+        let is_dir = t.flags(id).contains(NodeFlags::IS_DIR);
+        if is_dir {
+            for &c in agg.children(id, SizeMode::Logical) {
+                let name = t.display_name(c);
+                let child = if rel.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!(r"{rel}\{name}")
+                };
+                stack.push((c, child));
+            }
+        }
+        out.insert(
+            fold(&rel),
+            CloudRec {
+                rel,
+                is_dir,
+                attrs: t.attrs(id),
+                tag: t.reparse_tag(id),
+                fs_id: t.fs_id(id),
+            },
+        );
+    }
+    out
+}
+
+/// Records of `mount` and, when this process itself is elevated, the parser statistics (then
+/// the volume is parsed in-process with the helper's parser and record mapping, no UAC
+/// prompt; otherwise through the elevated helper, which does not send its statistics).
+fn records_with_stats(mount: &str) -> (Vec<WireRecord>, Option<MftStats>) {
+    if !ods_win::elevation::is_elevated() {
+        return (collect_records(mount), None);
+    }
+    let spec = VolumeSpec::parse(mount).expect("volume spec");
+    let volume = RawVolume::open(&spec).expect("open volume (read-only)");
+    let mut reader = MftReader::open(volume).expect("open $MFT");
+    let mut records = Vec::new();
+    let mut sink = |e: MftEntry| {
+        if let Some(w) = common::entry_to_wire(e) {
+            records.push(w);
+        }
+        ControlFlow::Continue(())
+    };
+    let stats = reader.scan(&mut sink).expect("parse $MFT");
+    (records, Some(stats))
+}
+
+fn kind(is_dir: bool) -> &'static str {
+    if is_dir { "dir" } else { "file" }
+}
+
+/// Hard disagreement: the other side says the user or the provider wants the file kept.
+fn says_keep(s: CloudFileState) -> bool {
+    matches!(
+        s,
+        CloudFileState::Excluded | CloudFileState::NotInSync | CloudFileState::Pinned
+    )
+}
+
+/// Evenly spread pick of at most `n` items (deterministic).
+fn spread(v: &[String], n: usize) -> Vec<String> {
+    if v.len() <= n {
+        return v.to_vec();
+    }
+    (0..n).map(|i| v[i * v.len() / n].clone()).collect()
+}
+
+/// Aggregate counts of one sync root (no paths or names).
+#[derive(Default)]
+struct CloudTally {
+    /// (kind, MFT state, Walk state) -> nodes seen by both scans.
+    pairs: BTreeMap<(&'static str, String, String), u64>,
+    /// (kind, MFT state) -> nodes the walk did not see (e.g. below folders it did not enter).
+    mft_only: BTreeMap<(&'static str, String), u64>,
+    /// (kind, Walk state) -> nodes missing from the MFT tree.
+    walk_only: BTreeMap<(&'static str, String), u64>,
+    /// (kind, attribute bit) -> (set only in MFT, set only in Walk).
+    attr_bits: BTreeMap<(&'static str, u32), (u64, u64)>,
+    attr_diff_nodes: u64,
+    /// (MFT tag, Walk tag) -> nodes whose tags differ.
+    tag_pairs: BTreeMap<(u32, u32), u64>,
+    tag_diff_nodes: u64,
+    /// Tags differing only in the cloud state nibble (0xF000).
+    tag_diff_nibble_only: u64,
+    placeholder_state_diff: u64,
+    fs_id_diff: u64,
+    /// MFT: freeable, Walk: Excluded / NotInSync / Pinned (dangerous).
+    danger_walk: u64,
+    /// MFT: freeable, Walk: another non-freeable state (Unknown / OnlineOnly).
+    mft_freeable_walk_other: u64,
+    /// Walk: freeable, MFT: not (safe direction).
+    walk_freeable_mft_not: u64,
+    /// MFT: freeable, not seen by the walk.
+    mft_only_freeable: u64,
+    /// Freeable on both sides.
+    both_freeable: u64,
+}
+
+/// Aggregate counts of the API check of one sample.
+#[derive(Default)]
+struct ApiTally {
+    checked: u64,
+    /// Error while opening or reading -> files.
+    errors: BTreeMap<String, u64>,
+    /// (MFT state == API state, Walk state == API state) -> files.
+    agree: BTreeMap<(bool, bool), u64>,
+    /// (MFT state, Walk state, API state) -> files.
+    triples: BTreeMap<(String, String, String), u64>,
+    /// (MFT tag == API tag, Walk tag == API tag) -> files.
+    tag_agree: BTreeMap<(bool, bool), u64>,
+    /// (MFT attrs == API attrs, Walk attrs == API attrs) -> files.
+    attr_agree: BTreeMap<(bool, bool), u64>,
+    /// `unpin_refusal(default policy)` -> files.
+    refusals: BTreeMap<String, u64>,
+    /// MFT: freeable, API: Excluded / NotInSync / Pinned, pin state Pinned / Excluded, or not
+    /// in sync (dangerous).
+    danger: u64,
+}
+
+impl ApiTally {
+    /// Attribute-only open (`FILE_READ_ATTRIBUTES`, `OPEN_REPARSE_POINT | BACKUP_SEMANTICS`,
+    /// placeholders exposed) + `CfGetPlaceholderInfo` on the same handle; reads no data.
+    fn check(&mut self, mft: &CloudRec, walk: Option<&CloudRec>, root: &Path) {
+        let path = root.join(&mft.rel);
+        let c = match WinOnlineOnly::new().check(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                *self.errors.entry(format!("{e:?}")).or_default() += 1;
+                return;
+            }
+        };
+        self.checked += 1;
+        let api_state = cloud_file_state(c.observed.attrs, c.observed.reparse_tag);
+        let mft_state = mft.state();
+        let walk_state = walk.map(CloudRec::state);
+        *self
+            .agree
+            .entry((mft_state == api_state, walk_state == Some(api_state)))
+            .or_default() += 1;
+        *self
+            .triples
+            .entry((
+                format!("{mft_state:?}"),
+                walk_state.map_or_else(|| "-".into(), |s| format!("{s:?}")),
+                format!("{api_state:?}"),
+            ))
+            .or_default() += 1;
+        *self
+            .tag_agree
+            .entry((
+                mft.tag == c.observed.reparse_tag,
+                walk.is_some_and(|w| w.tag == c.observed.reparse_tag),
+            ))
+            .or_default() += 1;
+        *self
+            .attr_agree
+            .entry((
+                mft.attrs == c.observed.attrs,
+                walk.is_some_and(|w| w.attrs == c.observed.attrs),
+            ))
+            .or_default() += 1;
+        let refusal = c.unpin_refusal(UnpinPolicy::default());
+        *self
+            .refusals
+            .entry(refusal.map_or_else(|| "none (would unpin)".into(), |r| format!("{r:?}")))
+            .or_default() += 1;
+        let info_keep = match c.placeholder {
+            PlaceholderStatus::Placeholder(i) => {
+                !i.in_sync || matches!(i.pin, PinState::Pinned | PinState::Excluded)
+            }
+            _ => false,
+        };
+        if mft_state.is_freeable() && (says_keep(api_state) || info_keep) {
+            self.danger += 1;
+        }
+    }
+
+    fn print(&self, label: &str) {
+        println!(
+            "  API sample '{label}': checked {}, errors {:?}",
+            self.checked, self.errors
+        );
+        println!("    (mft==api, walk==api) states: {:?}", self.agree);
+        println!("    (mft==api, walk==api) tags:   {:?}", self.tag_agree);
+        println!("    (mft==api, walk==api) attrs:  {:?}", self.attr_agree);
+        println!("    (mft, walk, api) states:");
+        for (k, n) in &self.triples {
+            println!("      {k:?}: {n}");
+        }
+        println!("    unpin_refusal: {:?}", self.refusals);
+        println!(
+            "    DANGER (MFT freeable, API says excluded / not in sync / pinned): {}",
+            self.danger
+        );
+    }
+}
+
+/// Compares the per-file cloud state classification derives from the fast MFT scan with the
+/// Walk scan (EXPOSE mode) for every node inside the registered sync roots on
+/// `ODS_MFT_VOLUME` (default `C:`), and checks samples against `CfGetPlaceholderInfo`.
+///
+/// Strictly read-only: no writes, no pin or attribute changes, no file data, no hydration
+/// (the walk never enters `RECALL_ON_OPEN` folders; the API check opens only files the walk
+/// listed, with `FILE_READ_ATTRIBUTES`). Prints aggregate counts only (no paths, names or
+/// accounts). Panics at the end if a file is freeable per the MFT but excluded, not in sync
+/// or pinned per the walk or the API.
+///
+/// From an elevated terminal the MFT is parsed in-process instead of through the helper (no
+/// UAC prompt), which also prints the parser's `nonresident_reparse` count.
+/// `ODS_CLOUD_SAMPLE` sets the size of each API sample (default and maximum 200).
+#[test]
+#[ignore = "diagnostics; shows a UAC prompt, reads the real MFT and walks the registered sync roots"]
+fn cloud_state_mft_vs_walk() {
+    let sample: usize = std::env::var("ODS_CLOUD_SAMPLE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+        .min(200);
+    let (mount, vol) = test_volume();
+    let mount_root = format!(r"{mount}\");
+    let vol_key = ods_win::canon::canonicalize(Path::new(&mount_root))
+        .expect("canonical volume root")
+        .volume()
+        .to_owned();
+
+    let discovery = WinCloudState.discover_sync_roots();
+    let merged = SyncRoots::new(discovery.roots);
+    let roots: Vec<_> = merged
+        .roots()
+        .iter()
+        .filter(|r| r.registered && r.path.volume() == vol_key)
+        .cloned()
+        .collect();
+    println!(
+        "sync roots: {} after merging, {} registered on {mount}, discovery warnings {}",
+        merged.roots().len(),
+        roots.len(),
+        discovery.warnings.len()
+    );
+    if roots.is_empty() {
+        println!("no registered sync root on {mount}; nothing to compare");
+        return;
+    }
+
+    let elevated = ods_win::elevation::is_elevated();
+    let t = Instant::now();
+    let (records, stats) = records_with_stats(&mount);
+    println!(
+        "=== MFT {mount}: {} records in {:.1} s ({})",
+        records.len(),
+        t.elapsed().as_secs_f64(),
+        if elevated {
+            "in-process, elevated"
+        } else {
+            "elevated helper"
+        }
+    );
+    match stats {
+        Some(s) => println!(
+            "parser stats (whole volume): entries {}, nonresident_reparse {} (tag from $FILE_NAME), incomplete_entries {}",
+            s.entries, s.nonresident_reparse, s.incomplete_entries
+        ),
+        None => println!(
+            "parser stats: n/a through the helper (run from an elevated terminal for nonresident_reparse)"
+        ),
+    }
+    let mft = common::agg(common::scan_records(
+        vol.info.clone(),
+        Arc::new(records),
+        &mount_root,
+    ));
+
+    let mut danger_total = 0u64;
+    for (idx, root) in roots.iter().enumerate() {
+        let comps: Vec<&str> = root.path.components().collect();
+        let win_root = PathBuf::from(format!(r"{mount}\{}", comps.join(r"\")));
+        println!(
+            "\n=== root #{idx}: service {:?}, depth {}",
+            root.service(),
+            comps.len()
+        );
+        let Some(mft_root) = common::lookup(&mft, &comps) else {
+            println!("  not found in the MFT tree; skipped");
+            continue;
+        };
+        let root_tag = mft.table().reparse_tag(mft_root);
+        if root_tag != ReparseTag::NONE && !root_tag.is_cloud() {
+            println!("  root is a non-cloud reparse point (link); skipped");
+            continue;
+        }
+        let mft_recs = cloud_records(&mft, mft_root);
+
+        let t = Instant::now();
+        let walk = common::agg(common::walk_tree(
+            vol.info.clone(),
+            &win_root.to_string_lossy(),
+        ));
+        println!(
+            "  walk {:.1} s: skipped {}, unexpanded dirs {}, unknown reparse {}",
+            t.elapsed().as_secs_f64(),
+            walk.outcome().skipped_total(),
+            walk.outcome().unexpanded_dirs,
+            walk.outcome().unknown_reparse
+        );
+        let walk_recs = cloud_records(&walk, walk.root());
+        drop(walk);
+
+        let mut tally = CloudTally::default();
+        let mut mismatched: Vec<String> = Vec::new();
+        let mut freeable: Vec<String> = Vec::new();
+        for (key, m) in &mft_recs {
+            let ms = m.state();
+            let Some(w) = walk_recs.get(key) else {
+                *tally
+                    .mft_only
+                    .entry((kind(m.is_dir), format!("{ms:?}")))
+                    .or_default() += 1;
+                if ms.is_freeable() {
+                    tally.mft_only_freeable += 1;
+                }
+                continue;
+            };
+            let ws = w.state();
+            *tally
+                .pairs
+                .entry((kind(m.is_dir), format!("{ms:?}"), format!("{ws:?}")))
+                .or_default() += 1;
+            let diff = m.attrs.0 ^ w.attrs.0;
+            if diff != 0 {
+                tally.attr_diff_nodes += 1;
+                for bit in (0..32).map(|b| 1u32 << b).filter(|b| diff & b != 0) {
+                    let e = tally.attr_bits.entry((kind(m.is_dir), bit)).or_default();
+                    if m.attrs.0 & bit != 0 {
+                        e.0 += 1;
+                    } else {
+                        e.1 += 1;
+                    }
+                }
+            }
+            if m.tag != w.tag {
+                tally.tag_diff_nodes += 1;
+                *tally.tag_pairs.entry((m.tag.0, w.tag.0)).or_default() += 1;
+                if (m.tag.0 ^ w.tag.0) & !0xF000 == 0 {
+                    tally.tag_diff_nibble_only += 1;
+                }
+            }
+            if placeholder_state(m.attrs, m.tag) != placeholder_state(w.attrs, w.tag) {
+                tally.placeholder_state_diff += 1;
+            }
+            if m.fs_id.is_some() && w.fs_id.is_some() && m.fs_id != w.fs_id {
+                tally.fs_id_diff += 1;
+            }
+            match (ms.is_freeable(), ws.is_freeable()) {
+                (true, true) => tally.both_freeable += 1,
+                (true, false) if says_keep(ws) => tally.danger_walk += 1,
+                (true, false) => tally.mft_freeable_walk_other += 1,
+                (false, true) => tally.walk_freeable_mft_not += 1,
+                (false, false) => {}
+            }
+            if !m.is_dir {
+                if ms != ws || diff != 0 || m.tag != w.tag {
+                    mismatched.push(key.clone());
+                }
+                if ms.is_freeable() {
+                    freeable.push(key.clone());
+                }
+            }
+        }
+        for (key, w) in &walk_recs {
+            if !mft_recs.contains_key(key) {
+                *tally
+                    .walk_only
+                    .entry((kind(w.is_dir), format!("{:?}", w.state())))
+                    .or_default() += 1;
+            }
+        }
+
+        println!(
+            "  nodes: MFT {}, Walk {}, matched by path {}",
+            mft_recs.len(),
+            walk_recs.len(),
+            tally.pairs.values().sum::<u64>()
+        );
+        println!("  (kind, MFT state, Walk state):");
+        for (k, n) in &tally.pairs {
+            println!("    {k:?}: {n}");
+        }
+        println!("  MFT only (not walked): {:?}", tally.mft_only);
+        println!("  Walk only (not in MFT tree): {:?}", tally.walk_only);
+        println!(
+            "  attrs differ on {} nodes; per (kind, bit): (set only in MFT, set only in Walk)",
+            tally.attr_diff_nodes
+        );
+        for ((k, bit), (m, w)) in &tally.attr_bits {
+            println!("    {k} 0x{bit:08X}: ({m}, {w})");
+        }
+        println!(
+            "  tags differ on {} nodes ({} only in the cloud nibble 0xF000); top (MFT tag, Walk tag):",
+            tally.tag_diff_nodes, tally.tag_diff_nibble_only
+        );
+        let mut tag_pairs: Vec<_> = tally.tag_pairs.iter().collect();
+        tag_pairs.sort_by(|a, b| b.1.cmp(a.1));
+        for ((m, w), n) in tag_pairs.iter().take(20) {
+            println!("    0x{m:08X} vs 0x{w:08X}: {n}");
+        }
+        println!(
+            "  placeholder_state differs on {}, fs_id differs on {}",
+            tally.placeholder_state_diff, tally.fs_id_diff
+        );
+        println!(
+            "  freeable: both {}, MFT-only node {}, Walk-not-MFT (safe) {}, MFT-not-Walk soft (Unknown/OnlineOnly) {}, DANGER MFT freeable / Walk excluded-not-in-sync-pinned {}",
+            tally.both_freeable,
+            tally.mft_only_freeable,
+            tally.walk_freeable_mft_not,
+            tally.mft_freeable_walk_other,
+            tally.danger_walk
+        );
+
+        // API check: attribute-only opens of files the walk listed (never below folders it
+        // did not enter), at most `sample` per set.
+        mismatched.sort();
+        freeable.sort();
+        for (label, keys) in [
+            ("files that differ", spread(&mismatched, sample)),
+            ("MFT-freeable files", spread(&freeable, sample)),
+        ] {
+            let mut api = ApiTally::default();
+            for key in &keys {
+                api.check(&mft_recs[key], walk_recs.get(key), &win_root);
+            }
+            api.print(label);
+            danger_total += api.danger;
+        }
+        danger_total += tally.danger_walk;
+    }
+
+    if danger_total > 0 {
+        panic!(
+            "{danger_total} files are freeable per the MFT scan but excluded, not in sync or pinned per the walk or the Cloud Files API"
+        );
+    }
 }
