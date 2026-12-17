@@ -1,0 +1,411 @@
+//! History queries over a [`JournalIndex`]: operation summaries, item pages, undo candidates
+//! and CSV export.
+
+use std::collections::HashSet;
+use std::io::{self, Write};
+
+use serde::Serialize;
+
+use super::record::{ActionKind, EndStatus, OperationId, Outcome};
+use super::time::rfc3339;
+use super::{ItemEntry, JournalIndex, OperationEntry};
+use crate::query::Page;
+
+/// Count and bytes of items with one kind of outcome.
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeTally {
+    /// Items.
+    pub count: u32,
+    /// Sum of their sizes at scan time.
+    pub bytes: u64,
+}
+
+impl OutcomeTally {
+    fn add(&mut self, size: u64) {
+        self.count = self.count.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(size);
+    }
+}
+
+/// One row of the history list.
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationSummary {
+    /// Id.
+    pub id: OperationId,
+    /// Kind.
+    pub kind: ActionKind,
+    /// Dry run.
+    pub dry_run: bool,
+    /// Start, Unix milliseconds.
+    pub started: i64,
+    /// End, Unix milliseconds (`None`: still running or ended abnormally).
+    pub ended: Option<i64>,
+    /// How it ended (`None`: still running or ended abnormally).
+    pub end_status: Option<EndStatus>,
+    /// All items.
+    pub total: OutcomeTally,
+    /// Done.
+    pub succeeded: OutcomeTally,
+    /// Dry run: would have been done.
+    pub simulated: OutcomeTally,
+    /// Skipped.
+    pub skipped: OutcomeTally,
+    /// Failed.
+    pub failed: OutcomeTally,
+    /// Not run (cancelled / aborted).
+    pub not_run: OutcomeTally,
+    /// Intent without result (state unknown).
+    pub pending: OutcomeTally,
+    /// Items that can still be restored from the Recycle Bin (if the bin was not emptied).
+    pub restorable: u32,
+}
+
+/// One row of an operation's item list.
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryItem {
+    /// Index within the operation.
+    pub index: u32,
+    /// Batch number.
+    pub batch: u32,
+    /// Action.
+    pub action: ActionKind,
+    /// Display path.
+    pub path: String,
+    /// Size at scan time.
+    pub size: u64,
+    /// Result (`None`: intent without result).
+    pub outcome: Option<Outcome>,
+}
+
+/// Data to undo one recycled item (M3-08).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreCandidate {
+    /// Operation the item belongs to.
+    pub op: OperationId,
+    /// Item index.
+    pub index: u32,
+    /// Original action (`recycle` or `hardlinkReplace`).
+    pub action: ActionKind,
+    /// Original display path.
+    pub path: String,
+    /// Original canonical path, if recorded.
+    pub canonical: Option<String>,
+    /// Size at scan time.
+    pub size: u64,
+    /// Opaque Recycle Bin identity from `PostDeleteItem`.
+    pub recycle_id: String,
+}
+
+impl JournalIndex {
+    /// Recycle Bin identities already restored by a successful `restore` operation.
+    fn restored_ids(&self) -> HashSet<&str> {
+        self.operations
+            .iter()
+            .flat_map(|o| o.items.iter())
+            .filter(|i| {
+                i.intent.action == ActionKind::Restore
+                    && matches!(i.outcome, Some(Outcome::Succeeded { .. }))
+            })
+            .filter_map(|i| i.intent.related.as_deref())
+            .collect()
+    }
+
+    fn restorable_in<'a>(
+        op: &'a OperationEntry,
+        restored: &'a HashSet<&str>,
+    ) -> impl Iterator<Item = (&'a ItemEntry, &'a str)> + 'a {
+        op.items.iter().filter_map(move |i| match &i.outcome {
+            Some(Outcome::Succeeded {
+                recycle_id: Some(id),
+            }) if matches!(
+                i.intent.action,
+                ActionKind::Recycle | ActionKind::HardlinkReplace
+            ) && !restored.contains(id.as_str()) =>
+            {
+                Some((i, id.as_str()))
+            }
+            _ => None,
+        })
+    }
+
+    /// History list, newest first.
+    pub fn list_operations(&self, offset: u32, limit: u32) -> Page<OperationSummary> {
+        let restored = self.restored_ids();
+        let items = self
+            .operations
+            .iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|o| summarize(o, &restored))
+            .collect();
+        Page {
+            items,
+            total: u32::try_from(self.operations.len()).unwrap_or(u32::MAX),
+            offset,
+        }
+    }
+
+    /// Summary of one operation.
+    pub fn summary(&self, id: &OperationId) -> Option<OperationSummary> {
+        let restored = self.restored_ids();
+        self.operation(id).map(|o| summarize(o, &restored))
+    }
+
+    /// Items of one operation in index order. `None` if the operation is unknown.
+    pub fn operation_items(
+        &self,
+        id: &OperationId,
+        offset: u32,
+        limit: u32,
+    ) -> Option<Page<HistoryItem>> {
+        let op = self.operation(id)?;
+        let items = op
+            .items
+            .iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|i| HistoryItem {
+                index: i.index,
+                batch: i.batch,
+                action: i.intent.action,
+                path: i.intent.path.clone(),
+                size: i.intent.size,
+                outcome: i.outcome.clone(),
+            })
+            .collect();
+        Some(Page {
+            items,
+            total: u32::try_from(op.items.len()).unwrap_or(u32::MAX),
+            offset,
+        })
+    }
+
+    /// Items of an operation that went to the Recycle Bin and were not restored yet.
+    pub fn restore_candidates(&self, id: &OperationId) -> Vec<RestoreCandidate> {
+        let restored = self.restored_ids();
+        let Some(op) = self.operation(id) else {
+            return Vec::new();
+        };
+        Self::restorable_in(op, &restored)
+            .map(|(i, rid)| RestoreCandidate {
+                op: op.id.clone(),
+                index: i.index,
+                action: i.intent.action,
+                path: i.intent.path.clone(),
+                canonical: i.intent.canonical.clone(),
+                size: i.intent.size,
+                recycle_id: rid.to_owned(),
+            })
+            .collect()
+    }
+
+    /// Writes one operation (`Some`) or all operations (`None`, newest first) as CSV.
+    ///
+    /// RFC 4180 (CRLF, fields quoted when needed, quotes doubled), UTF-8 with a BOM: Excel —
+    /// the tool most users open CSV with on Windows — reads BOM-less CSV in the ANSI code page
+    /// and garbles non-ASCII (e.g. Japanese) paths; other common readers accept or strip the
+    /// BOM. Text cells that start with `=`, `+`, `-`, `@`, tab or CR get a leading `'` so
+    /// spreadsheet apps do not evaluate file names as formulas (CSV injection).
+    pub fn write_csv<W: Write>(&self, op: Option<&OperationId>, mut out: W) -> io::Result<()> {
+        out.write_all("\u{feff}".as_bytes())?;
+        write_row(
+            &mut out,
+            &[
+                "operation_id",
+                "operation_kind",
+                "dry_run",
+                "operation_started_utc",
+                "operation_end",
+                "batch",
+                "item",
+                "action",
+                "path",
+                "canonical_path",
+                "size_bytes",
+                "fs_id",
+                "volume_serial",
+                "outcome",
+                "detail",
+                "recycle_id",
+            ],
+        )?;
+        let ops: Vec<&OperationEntry> = match op {
+            Some(id) => self.operation(id).into_iter().collect(),
+            None => self.operations.iter().collect(),
+        };
+        for o in ops {
+            let started = rfc3339(o.started);
+            let end = match o.end {
+                Some((_, s)) => enum_name(&s),
+                None => "unfinished".to_owned(),
+            };
+            for i in &o.items {
+                let (outcome, detail, recycle) = match &i.outcome {
+                    None => ("pending".to_owned(), String::new(), String::new()),
+                    Some(oc) => {
+                        let (detail, recycle) = match oc {
+                            Outcome::Succeeded { recycle_id } => {
+                                (String::new(), recycle_id.clone().unwrap_or_default())
+                            }
+                            Outcome::Simulated => (String::new(), String::new()),
+                            Outcome::Skipped { reason } => (reason.clone(), String::new()),
+                            Outcome::Failed { code, message } => (
+                                match message {
+                                    Some(m) => format!("0x{code:08X} {m}"),
+                                    None => format!("0x{code:08X}"),
+                                },
+                                String::new(),
+                            ),
+                            Outcome::NotRun { reason } => (enum_name(reason), String::new()),
+                        };
+                        (outcome_name(oc).to_owned(), detail, recycle)
+                    }
+                };
+                let it = &i.intent;
+                write_row(
+                    &mut out,
+                    &[
+                        &o.id.0,
+                        &enum_name(&o.kind),
+                        if o.dry_run { "true" } else { "false" },
+                        &started,
+                        &end,
+                        &i.batch.to_string(),
+                        &i.index.to_string(),
+                        &enum_name(&it.action),
+                        &it.path,
+                        it.canonical.as_deref().unwrap_or(""),
+                        &it.size.to_string(),
+                        &it.fs_id
+                            .map(|f| format!("{:032x}", f.0))
+                            .unwrap_or_default(),
+                        &it.volume_serial
+                            .map(|s| format!("{s:016x}"))
+                            .unwrap_or_default(),
+                        &outcome,
+                        &detail,
+                        &recycle,
+                    ],
+                )?;
+            }
+        }
+        out.flush()
+    }
+}
+
+fn summarize(o: &OperationEntry, restored: &HashSet<&str>) -> OperationSummary {
+    let mut s = OperationSummary {
+        id: o.id.clone(),
+        kind: o.kind,
+        dry_run: o.dry_run,
+        started: o.started,
+        ended: o.end.map(|(t, _)| t),
+        end_status: o.end.map(|(_, s)| s),
+        total: OutcomeTally::default(),
+        succeeded: OutcomeTally::default(),
+        simulated: OutcomeTally::default(),
+        skipped: OutcomeTally::default(),
+        failed: OutcomeTally::default(),
+        not_run: OutcomeTally::default(),
+        pending: OutcomeTally::default(),
+        restorable: 0,
+    };
+    for i in &o.items {
+        let size = i.intent.size;
+        s.total.add(size);
+        match &i.outcome {
+            None => s.pending.add(size),
+            Some(Outcome::Succeeded { .. }) => s.succeeded.add(size),
+            Some(Outcome::Simulated) => s.simulated.add(size),
+            Some(Outcome::Skipped { .. }) => s.skipped.add(size),
+            Some(Outcome::Failed { .. }) => s.failed.add(size),
+            Some(Outcome::NotRun { .. }) => s.not_run.add(size),
+        }
+    }
+    s.restorable =
+        u32::try_from(JournalIndex::restorable_in(o, restored).count()).unwrap_or(u32::MAX);
+    s
+}
+
+fn outcome_name(o: &Outcome) -> &'static str {
+    match o {
+        Outcome::Succeeded { .. } => "succeeded",
+        Outcome::Simulated => "simulated",
+        Outcome::Skipped { .. } => "skipped",
+        Outcome::Failed { .. } => "failed",
+        Outcome::NotRun { .. } => "notRun",
+    }
+}
+
+/// The serde name of a unit enum value (same spelling as in the journal).
+fn enum_name<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+fn write_row<W: Write>(out: &mut W, fields: &[&str]) -> io::Result<()> {
+    let mut line = String::new();
+    for (n, f) in fields.iter().enumerate() {
+        if n > 0 {
+            line.push(',');
+        }
+        push_field(&mut line, f);
+    }
+    line.push_str("\r\n");
+    out.write_all(line.as_bytes())
+}
+
+fn push_field(line: &mut String, f: &str) {
+    let guard = f.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let quote =
+        guard || f.contains([',', '"', '\r', '\n']) || f.starts_with(' ') || f.ends_with(' ');
+    if quote {
+        line.push('"');
+    }
+    if guard {
+        line.push('\'');
+    }
+    for c in f.chars() {
+        if c == '"' {
+            line.push('"');
+        }
+        line.push(c);
+    }
+    if quote {
+        line.push('"');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(f: &str) -> String {
+        let mut s = String::new();
+        push_field(&mut s, f);
+        s
+    }
+
+    #[test]
+    fn csv_quoting() {
+        assert_eq!(field("plain"), "plain");
+        assert_eq!(field(r"C:\a,b"), r#""C:\a,b""#);
+        assert_eq!(field(r#"say "hi""#), r#""say ""hi""""#);
+        assert_eq!(field("two\nlines"), "\"two\nlines\"");
+        assert_eq!(field("=cmd()"), r#""'=cmd()""#);
+        assert_eq!(field("-1"), r#""'-1""#);
+        assert_eq!(field(" lead"), r#"" lead""#);
+        assert_eq!(field("日本語"), "日本語");
+    }
+}
