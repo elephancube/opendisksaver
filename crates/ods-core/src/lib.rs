@@ -1,5 +1,5 @@
-//! OS-independent core: data model, `Scanner`/`CloudState` traits, aggregation and query API
-//! (later: rules, verdicts, action pipeline, journal, settings).
+//! OS-independent core: data model, `Scanner`/`CloudState` traits, aggregation, query API,
+//! rules, verdicts, journal and settings (later: action pipeline).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -11,6 +11,7 @@ pub mod denylist;
 pub mod journal;
 pub mod model;
 pub mod query;
+pub mod recycle;
 pub mod rules;
 pub mod scan;
 pub mod settings;

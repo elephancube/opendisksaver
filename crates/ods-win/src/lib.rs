@@ -9,6 +9,7 @@ pub mod elevation;
 pub mod mft_pipe;
 pub mod mft_scanner;
 pub mod pipe;
+pub mod recycle;
 pub mod rng;
 pub mod single_instance;
 pub mod volume;

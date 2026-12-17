@@ -43,7 +43,7 @@ fn fs_id_stable_for(drive_type: DriveType, fs_kind: &FsKind, locked: bool, subst
 
 /// `true` if the drive letter is a `subst` alias: its DOS device target is `\??\<path>`
 /// rather than a `\Device\...` volume.
-fn is_subst(letter: char) -> bool {
+pub(crate) fn is_subst(letter: char) -> bool {
     let dev = HSTRING::from(format!("{letter}:").as_str());
     let mut buf = [0u16; 1024];
     // SAFETY: `dev` is a valid NUL-terminated wide string; `buf` is writable and its length is

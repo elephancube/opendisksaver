@@ -24,6 +24,8 @@ tempfile = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Length-prefixed IPC frames between the MFT helper and the UI (MIT OR Apache-2.0).
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+# Needed by name by `#[windows::core::implement]` (COM interface implementations).
+windows-core = "0.101"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",

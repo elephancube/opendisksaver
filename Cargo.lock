@@ -2109,9 +2109,11 @@ dependencies = [
  "ods-ipc",
  "ods-mft",
  "rayon",
+ "serde_json",
  "tempfile",
  "tracing",
  "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
