@@ -6,6 +6,8 @@ import type { NodeRow } from './bindings/NodeRow';
 import type { Page } from './bindings/Page';
 import type { ProgressEvent } from './bindings/ProgressEvent';
 import type { ScanId } from './bindings/ScanId';
+import type { Settings } from './bindings/Settings';
+import type { SettingsView } from './bindings/SettingsView';
 import type { SizeMode } from './bindings/SizeMode';
 import type { SortKey } from './bindings/SortKey';
 import type { TreemapNode } from './bindings/TreemapNode';
@@ -20,6 +22,8 @@ export type {
   Page,
   ProgressEvent,
   ScanId,
+  Settings,
+  SettingsView,
   SizeMode,
   SortKey,
   TreemapNode,
@@ -63,6 +67,10 @@ export interface Api {
   ): Promise<TreemapNode>;
   getNode(scanId: ScanId, node: number): Promise<NodeDetails>;
   getBreadcrumbs(scanId: ScanId, node: number): Promise<Crumb[]>;
+  getSettings(): Promise<SettingsView>;
+  getDefaultSettings(): Promise<SettingsView>;
+  /** Validates (clamps) and saves; resolves with the stored values. */
+  updateSettings(settings: Settings): Promise<SettingsView>;
 }
 
 /** Implementation backed by the Tauri commands. */
@@ -81,6 +89,9 @@ export const tauriApi: Api = {
     invoke<TreemapNode>('get_treemap', { scanId, node, mode, maxDepth, maxItems }),
   getNode: (scanId, node) => invoke<NodeDetails>('get_node', { scanId, node }),
   getBreadcrumbs: (scanId, node) => invoke<Crumb[]>('get_breadcrumbs', { scanId, node }),
+  getSettings: () => invoke<SettingsView>('get_settings'),
+  getDefaultSettings: () => invoke<SettingsView>('get_default_settings'),
+  updateSettings: (settings) => invoke<SettingsView>('update_settings', { settings }),
 };
 
 /** `true` when running inside the Tauri webview (not a plain browser tab or a test). */

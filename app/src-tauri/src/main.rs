@@ -5,6 +5,7 @@ mod commands;
 mod logging;
 mod platform;
 mod scan_service;
+mod settings;
 
 fn main() {
     // Held for the lifetime of `main` so the single-instance mutex stays owned.
@@ -37,6 +38,9 @@ fn main() {
 
     tauri::Builder::default()
         .manage(scan_service::ScanService::new())
+        .manage(settings::SettingsStore::load(
+            &settings::default_settings_dir(),
+        ))
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::list_volumes,
@@ -46,6 +50,9 @@ fn main() {
             commands::get_treemap,
             commands::get_node,
             commands::get_breadcrumbs,
+            settings::get_settings,
+            settings::get_default_settings,
+            settings::update_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDiskSaver");

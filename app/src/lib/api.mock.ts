@@ -1,4 +1,4 @@
-import type { Api, NodeRow, TreemapNode, VolumeEntry } from './api';
+import type { Api, NodeRow, Settings, SettingsView, TreemapNode, VolumeEntry } from './api';
 
 const GB = 1024 ** 3;
 
@@ -51,6 +51,27 @@ const rows: NodeRow[] = [
 }));
 
 const SCAN_ID = 1;
+
+const defaultSettings: Settings = {
+  schema_version: 1,
+  language: 'system',
+  review: { min_age_days: 365, min_size_bytes: GB },
+  bulk: { count: 1000, bytes: 10 * GB },
+  duplicate_min_size_bytes: 1024 ** 2,
+  dry_run: false,
+  ai_templates: [
+    { name: 'ChatGPT', url: 'https://chatgpt.com/?q={query}' },
+    { name: 'Claude', url: 'https://claude.ai/new?q={query}' },
+    { name: 'Google AI Mode', url: 'https://www.google.com/search?udm=50&q={query}' },
+  ],
+  journal_retention_days: 90,
+};
+let storedSettings = structuredClone(defaultSettings);
+const settingsView = (settings: Settings): SettingsView => ({
+  settings: structuredClone(settings),
+  dryRunForced: false,
+  effectiveDryRun: settings.dry_run,
+});
 
 /** Test hook: when set, fast scans report this fallback reason and run as standard scans. */
 export const mockControl: { fallbackReason: string | null } = { fallbackReason: null };
@@ -126,6 +147,12 @@ export const mockApi: Api = {
       accessed: null,
       linkCount: null,
     });
+  },
+  getSettings: () => Promise.resolve(settingsView(storedSettings)),
+  getDefaultSettings: () => Promise.resolve(settingsView(defaultSettings)),
+  updateSettings(settings) {
+    storedSettings = structuredClone(settings);
+    return Promise.resolve(settingsView(storedSettings));
   },
   getBreadcrumbs: (_scanId, node) =>
     Promise.resolve([

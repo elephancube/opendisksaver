@@ -13,6 +13,7 @@ pub mod model;
 pub mod query;
 pub mod rules;
 pub mod scan;
+pub mod settings;
 pub mod traversal;
 pub mod volume;
 pub mod wtf8;
