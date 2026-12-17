@@ -93,6 +93,9 @@ pub enum ExcludeReason {
     Hardlinked,
     /// Make online-only: a folder with no file that can be made online-only.
     NoCandidates,
+    /// Make online-only: used more recently than the age the user asked for (§9.2), or with
+    /// no known time.
+    TooRecent,
 }
 
 /// The first node below a rejected folder that blocked it.

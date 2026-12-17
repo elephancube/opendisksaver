@@ -83,6 +83,7 @@ pub use code::{CloudReason, MAX_RULES, Reason, VerdictCode};
 pub use summary::{
     AgeBuckets, CloudRootTally, KeepBreakdown, RuleFolder, RuleFolderHit, RuleGroup, RuleGroups,
     SizeTally, SyncRootSummary, VerdictSummary, VerdictTotals, rule_groups, summarize,
+    unused_for_days,
 };
 
 /// The verdict of a node (§7).

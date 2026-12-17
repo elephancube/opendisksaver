@@ -110,6 +110,13 @@ const ONE_YEAR_DAYS: i64 = 365;
 const NINETY_DAYS: i64 = 90;
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
+/// `true` if the file was last used at least `days` days before `now` (the later of the write
+/// and access times, like [`AgeBuckets`]). A file with no known time never qualifies.
+pub fn unused_for_days(times: Times, now: FileTime, days: u32) -> bool {
+    let last = times.modified.max(times.accessed);
+    last > 0 && now.saturating_sub(last) >= i64::from(days).saturating_mul(TICKS_PER_DAY)
+}
+
 impl AgeBuckets {
     fn bucket(&mut self, times: Times, now: FileTime) -> &mut SizeTally {
         let last = times.modified.max(times.accessed);

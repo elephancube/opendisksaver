@@ -1,6 +1,7 @@
 //! Tests of "make online-only" through the pipeline ([`super::online`]) and its follow-up
 //! ([`super::follow_up`]) with the mocks.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use crate::cloud::{DiscoveryWarning, SyncRoot, SyncRootSource};
 use crate::journal::{
     ActionKind, EndStatus, IntentItem, Journal, JournalIndex, Outcome, repin_ref,
 };
+use crate::model::Times;
 use crate::online_only::mock::MockOnlineOnly;
 use crate::online_only::{
     DehydrationStatus, DirEntry, FailReason, OnlineOnlyError, OnlineOnlyOps, PendingReason,
@@ -105,7 +107,10 @@ fn od(name: &str) -> PathBuf {
 }
 
 fn options(allow_pinned: bool) -> OnlineOnlyOptions {
-    OnlineOnlyOptions { allow_pinned }
+    OnlineOnlyOptions {
+        allow_pinned,
+        min_age_days: None,
+    }
 }
 
 struct Run {
@@ -889,4 +894,129 @@ fn every_non_candidate_is_refused_before_unpin_file() {
             Outcome::Skipped { .. }
         ));
     }
+}
+
+const DAY: i64 = 864_000_000_000;
+
+fn used(days_ago: i64) -> Times {
+    let t = super::mock::TEST_NOW - days_ago * DAY;
+    Times {
+        created: t,
+        modified: t,
+        accessed: t,
+    }
+}
+
+/// Like [`tree`], with last-use times on the OneDrive files.
+fn aged_scan() -> TestScan {
+    let mut root = tree();
+    for (name, days) in [
+        ("a.doc", 800),
+        ("b.doc", 120),
+        ("pinned.doc", 800),
+        ("c.doc", 10),
+    ] {
+        assert!(root.set_times(name, used(days)));
+    }
+    TestScan::with(root, true, sync(), super::mock::TEST_RULES)
+}
+
+fn aged(allow_pinned: bool, days: Option<u32>) -> OnlineOnlyOptions {
+    OnlineOnlyOptions {
+        allow_pinned,
+        min_age_days: days,
+    }
+}
+
+#[test]
+fn an_age_bucket_selects_only_candidates_not_used_for_that_long() {
+    let t = aged_scan();
+    let ctx = t.ctx();
+    let sel = pick(&t, &["Users/Me/OneDrive"]);
+    let names = |p: &OnlineOnlyPreview| -> Vec<String> {
+        p.items
+            .iter()
+            .map(|i| i.path.rsplit('\\').next().unwrap().to_string())
+            .collect()
+    };
+    let year = preview_online_only(&ctx, &sel, aged(false, Some(365)), &unlimited(), false);
+    assert_eq!(
+        names(&year),
+        ["a.doc"],
+        "pinned.doc is old but needs the opt-in"
+    );
+    assert_eq!(year.summary.expected_freed, 100);
+    assert_eq!(
+        year.summary.pinned_available.files, 1,
+        "what the opt-in would add"
+    );
+    assert!(year.summary.pinned_included.files == 0);
+    let left: BTreeMap<_, _> = year
+        .summary
+        .left_below
+        .iter()
+        .map(|c| (c.reason, c.items))
+        .collect();
+    assert_eq!(
+        left.get(&ExcludeReason::TooRecent),
+        Some(&2),
+        "b.doc and c.doc"
+    );
+
+    let d90 = preview_online_only(&ctx, &sel, aged(false, Some(90)), &unlimited(), false);
+    assert_eq!(names(&d90), ["a.doc", "b.doc"]);
+    assert_eq!(d90.summary.expected_freed, 300);
+
+    // Files without any known time never qualify for an age selection.
+    let unknown = preview_online_only(&ctx, &sel, aged(false, Some(0)), &unlimited(), false);
+    assert_eq!(names(&unknown), ["a.doc", "b.doc", "c.doc"]);
+    let all = preview_online_only(&ctx, &sel, aged(false, None), &unlimited(), false);
+    assert_eq!(all.items.len(), 3);
+}
+
+#[test]
+fn an_age_bucket_adds_pinned_files_only_with_the_opt_in() {
+    let t = aged_scan();
+    let ctx = t.ctx();
+    let sel = pick(&t, &["Users/Me/OneDrive"]);
+    let with = preview_online_only(&ctx, &sel, aged(true, Some(365)), &unlimited(), false);
+    let paths: Vec<_> = with
+        .items
+        .iter()
+        .map(|i| (i.path.as_str(), i.pinned))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (r"Users\Me\OneDrive\a.doc", false),
+            (r"Users\Me\OneDrive\pinned.doc", true)
+        ]
+    );
+    // A pinned file that is too recent stays out even with the opt-in.
+    let recent = preview_online_only(&ctx, &sel, aged(true, Some(1000)), &unlimited(), false);
+    assert!(recent.items.is_empty());
+    assert_eq!(recent.excluded.len(), 1);
+    assert_eq!(recent.excluded[0].reason, ExcludeReason::NoCandidates);
+}
+
+#[test]
+fn an_age_bucket_still_goes_through_the_other_gates_on_single_picks() {
+    let t = aged_scan();
+    let ctx = t.ctx();
+    let sel = pick(
+        &t,
+        &[
+            "Users/Me/OneDrive/b.doc",
+            "Users/Me/Legacy/d",
+            "Users/Me/OneDrive/plain",
+        ],
+    );
+    let p = preview_online_only(&ctx, &sel, aged(false, Some(365)), &unlimited(), false);
+    assert!(p.items.is_empty());
+    let r = |q: &str| t_reason(&p, t.find(q).0);
+    assert_eq!(r("Users/Me/OneDrive/b.doc"), ExcludeReason::TooRecent);
+    assert_eq!(
+        r("Users/Me/Legacy/d"),
+        ExcludeReason::UnregisteredSyncFolder
+    );
 }

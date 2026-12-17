@@ -195,12 +195,14 @@ export interface Api {
   ): Promise<Page<ItemResult>>;
   /**
    * "Make online-only": computes the preview of a selection (online-only candidates and
-   * folders in supported sync folders). Pinned files only with `allowPinned`.
+   * folders in supported sync folders). Pinned files only with `allowPinned`; with `minAgeDays` only files not used for that
+   * many days.
    */
   unpinPreview(
     scanId: ScanId,
     selection: Selection,
     allowPinned: boolean,
+    minAgeDays: number | null,
   ): Promise<UnpinPreviewHandle>;
   /** A page of the files of a "make online-only" preview. */
   unpinPreviewItems(previewId: number, offset: number, limit: number): Promise<Page<OnlineOnlyRow>>;
@@ -287,8 +289,8 @@ export const tauriApi: Api = {
   actionCancel: () => invoke<void>('action_cancel'),
   actionResultItems: (previewId, filter, offset, limit) =>
     invoke<Page<ItemResult>>('action_result_items', { previewId, filter, offset, limit }),
-  unpinPreview: (scanId, selection, allowPinned) =>
-    invoke<UnpinPreviewHandle>('unpin_preview', { scanId, selection, allowPinned }),
+  unpinPreview: (scanId, selection, allowPinned, minAgeDays) =>
+    invoke<UnpinPreviewHandle>('unpin_preview', { scanId, selection, allowPinned, minAgeDays }),
   unpinPreviewItems: (previewId, offset, limit) =>
     invoke<Page<OnlineOnlyRow>>('unpin_preview_items', { previewId, offset, limit }),
   unpinPreviewExcluded: (previewId, offset, limit) =>

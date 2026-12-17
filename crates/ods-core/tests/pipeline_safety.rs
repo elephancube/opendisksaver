@@ -2502,6 +2502,7 @@ mod online {
             &sel,
             OnlineOnlyOptions {
                 allow_pinned: c.allow_pinned,
+                min_age_days: None,
             },
             &bulk,
             c.preview_dry,

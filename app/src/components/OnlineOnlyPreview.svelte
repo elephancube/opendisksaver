@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     api,
     type ExecProgress,
@@ -30,14 +31,26 @@
    * 10.1). `nodes` are the picked nodes (a sync folder or files in it). The backend decides
    * what is eligible and re-checks every file right before acting; this view only shows it.
    */
-  let { nodes, onclose }: { nodes: number[]; onclose: () => void } = $props();
+  let {
+    nodes,
+    minAgeDays = null,
+    initialAllowPinned = false,
+    onclose,
+  }: {
+    nodes: number[];
+    /** Only files not used for at least this many days (the proposal's age selection). */
+    minAgeDays?: number | null;
+    /** Start with the pinned opt-in checked (explicit "Unpin to free N more"). */
+    initialAllowPinned?: boolean;
+    onclose: () => void;
+  } = $props();
 
   type Phase = 'loading' | 'preview' | 'running' | 'done';
   let phase = $state<Phase>('loading');
   let handle = $state.raw<UnpinPreviewHandle | null>(null);
   let error = $state<unknown>(null);
   /** Per-operation opt-in: never persisted, off for every new preview. */
-  let allowPinned = $state(false);
+  let allowPinned = $state(untrack(() => initialAllowPinned));
   let typed = $state('');
   let progress = $state.raw<ExecProgress | null>(null);
   let outcome = $state.raw<ExecutionSummary | null>(null);
@@ -67,7 +80,7 @@
     files = [];
     showFiles = false;
     showExcluded = false;
-    api.unpinPreview(scanId, { nodes, rules: [] }, pinned).then(
+    api.unpinPreview(scanId, { nodes, rules: [] }, pinned, minAgeDays).then(
       (h) => {
         if (stale) return;
         handle = h;
@@ -188,6 +201,9 @@
       </div>
     {:else if phase === 'preview' && summary && handle}
       <p class="muted">{t('online.intro')}</p>
+      {#if minAgeDays !== null}
+        <p class="muted">{t('online.minAge', { days: fmt.number(minAgeDays) })}</p>
+      {/if}
 
       <div class="hero">
         <span class="hero-label">{t('online.expected')}</span>

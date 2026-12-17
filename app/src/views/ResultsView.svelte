@@ -7,6 +7,9 @@
   import ScanSummary from '../components/ScanSummary.svelte';
   import Treemap from '../components/Treemap.svelte';
   import VerdictPanel from '../components/VerdictPanel.svelte';
+  import OnlineOnlyPreview from '../components/OnlineOnlyPreview.svelte';
+  import { api } from '../lib/api';
+  import { onlineActionOffered } from '../lib/online';
   import { formatElapsed } from '../lib/scan';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
@@ -15,8 +18,38 @@
   let open = $state(false);
   let verdictsOpen = $state(true);
   let actionOpen = $state(false);
+  let onlineNodes = $state.raw<number[] | null>(null);
+  let onlineOffered = $state(false);
   const picked = $derived(results.scanId === null ? 0 : selection.toSelection(results.scanId));
+  /** Picked nodes (not rules) the online-only entry point would take. */
+  const pickedNodes = $derived(picked === 0 ? [] : picked.nodes);
   const pickedCount = $derived(picked === 0 ? 0 : picked.nodes.length + picked.rules.length);
+
+  // Offer "Make online-only…" for picked files and folders inside a sync folder the scan found
+  // (any folder or file below it, not only the whole sync folder). The backend decides.
+  $effect(() => {
+    const scanId = results.scanId;
+    const nodes = pickedNodes.slice(0, 50);
+    onlineOffered = false;
+    if (scanId === null || nodes.length === 0) return;
+    let stale = false;
+    Promise.all([
+      api.getVerdictSummary(scanId),
+      Promise.all(nodes.map((n) => api.getNode(scanId, n))),
+    ]).then(
+      ([s, details]) => {
+        if (!stale)
+          onlineOffered = onlineActionOffered(
+            details.map((d) => d.path),
+            s.syncRoots,
+          );
+      },
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  });
 </script>
 
 <section class="results">
@@ -79,12 +112,20 @@
       <button type="button" disabled={pickedCount === 0} onclick={() => (actionOpen = true)}>
         {t('actions.open')}
       </button>
+      {#if onlineOffered}
+        <button type="button" onclick={() => (onlineNodes = pickedNodes)}>
+          {t('actions.makeOnline')}
+        </button>
+      {/if}
       <button type="button" disabled={pickedCount === 0} onclick={() => selection.clear()}>
         {t('actions.clearSelection')}
       </button>
     </div>
     {#if actionOpen}
       <ActionPreview onclose={() => (actionOpen = false)} />
+    {/if}
+    {#if onlineNodes !== null}
+      <OnlineOnlyPreview nodes={onlineNodes} onclose={() => (onlineNodes = null)} />
     {/if}
     <div class="panes">
       <div class="tree-pane"><FolderTree /></div>

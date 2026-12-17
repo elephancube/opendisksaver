@@ -10,8 +10,17 @@ import type {
 import { actionMockControl } from './actions.mock';
 import { mockApi } from './api.mock';
 import { resetMockHistory } from './history.mock';
+import type { SyncRootSummary } from './api';
 import {
+  ageChoices,
+  canLaunchPinned,
+  canLaunchRoot,
   canExecuteOnline,
+  groupRoots,
+  launchRoot,
+  onlineActionOffered,
+  pathInRoot,
+  totalFreeable,
   canRepin,
   followUpHeadline,
   followUpStatusMessage,
@@ -179,11 +188,11 @@ describe('mock flow', () => {
   });
 
   it('includes pinned files only with the opt-in and follows a real run', async () => {
-    const off = await mockApi.unpinPreview(1, { nodes: [30, 5], rules: [] }, false);
+    const off = await mockApi.unpinPreview(1, { nodes: [30, 5], rules: [] }, false, null);
     expect(off.summary.files).toBe(2);
     expect(off.summary.pinnedAvailable.files).toBe(1);
     expect(off.summary.excluded).toBe(1);
-    const on = await mockApi.unpinPreview(1, { nodes: [30], rules: [] }, true);
+    const on = await mockApi.unpinPreview(1, { nodes: [30], rules: [] }, true, null);
     expect(on.summary.files).toBe(3);
     expect(on.summary.pinnedIncluded.files).toBe(1);
 
@@ -223,5 +232,98 @@ describe('mock flow', () => {
     expect(repinStatusMessage({ kind: 'failed', code: 5 }).params).toEqual({
       code: '0x00000005',
     });
+  });
+});
+
+const t3 = (files: number, allocated = files * 10) => ({ files, logical: allocated, allocated });
+
+function root(over: Partial<SyncRootSummary> = {}): SyncRootSummary {
+  return {
+    name: 'OneDrive',
+    provider: 'OneDrive',
+    path: 'C:\\Users\\Me\\OneDrive',
+    registered: true,
+    source: 'cloudFiles',
+    service: 'oneDrive',
+    onlineOnlySupported: true,
+    advice: 'onlineOnlyHere',
+    foundInScan: true,
+    node: 30,
+    tally: t3(10),
+    cloud: {
+      candidates: t3(8, 80),
+      candidatesByAge: {
+        overOneYear: t3(3, 30),
+        over90Days: t3(2, 20),
+        recent: t3(3, 30),
+        unknown: t3(0),
+      },
+      pinned: t3(2, 20),
+      onlineOnly: t3(5, 0),
+      notInSync: t3(0),
+      excluded: t3(0),
+      unknown: t3(0),
+      providerNotSupported: t3(0),
+    },
+    ...over,
+  };
+}
+
+describe('proposal helpers', () => {
+  it('offers the year and 90-day choices, the latter including the former', () => {
+    const c = ageChoices(root());
+    expect(c.map((x) => [x.days, x.tally.allocated])).toEqual([
+      [365, 30],
+      [90, 50],
+    ]);
+    const none = root();
+    none.cloud.candidatesByAge.over90Days = t3(0);
+    none.cloud.candidatesByAge.overOneYear = t3(0);
+    expect(ageChoices(none)).toEqual([]);
+  });
+
+  it('groups sync folders and ignores those outside the scan', () => {
+    const g = groupRoots([
+      root(),
+      root({ name: 'Box', onlineOnlySupported: false, advice: 'useServiceSettings' }),
+      root({ name: 'Dropbox', registered: false, advice: 'dropboxLegacy' }),
+      root({ name: 'Elsewhere', foundInScan: false }),
+    ]);
+    expect(g.offered.map((r) => r.name)).toEqual(['OneDrive']);
+    expect(g.infoOnly.map((r) => r.name)).toEqual(['Box']);
+    expect(g.untouched.map((r) => r.name)).toEqual(['Dropbox']);
+    expect(totalFreeable(g.offered)).toBe(80);
+  });
+
+  it('launches a root with the age and the pinned opt-in only when asked', () => {
+    expect(launchRoot(root(), { minAgeDays: 365 })).toEqual({
+      nodes: [30],
+      minAgeDays: 365,
+      allowPinned: false,
+    });
+    expect(launchRoot(root(), { allowPinned: true })?.allowPinned).toBe(true);
+    expect(launchRoot(root())?.allowPinned).toBe(false);
+    expect(launchRoot(root({ node: null }))).toBeNull();
+    expect(canLaunchRoot(root({ node: null }))).toBe(false);
+    expect(canLaunchPinned(root())).toBe(true);
+  });
+
+  it('decides when "Make online-only" is offered for picked paths', () => {
+    const roots = [root(), root({ name: 'Dropbox', path: 'C:\\Dropbox', registered: false })];
+    expect(pathInRoot('Users\\Me\\OneDrive\\Test\\a.txt', 'C:\\Users\\Me\\OneDrive')).toBe(true);
+    expect(pathInRoot('C:\\users\\me\\onedrive', 'C:\\Users\\Me\\OneDrive')).toBe(true);
+    expect(pathInRoot('Users\\Me\\OneDrive2\\a', 'C:\\Users\\Me\\OneDrive')).toBe(false);
+    expect(onlineActionOffered(['Users\\Me\\OneDrive\\OpenDiskSaver-test'], roots)).toBe(true);
+    expect(onlineActionOffered(['Users\\Me\\Documents'], roots)).toBe(false);
+    expect(onlineActionOffered(['Dropbox\\x'], roots)).toBe(false);
+    expect(onlineActionOffered([], roots)).toBe(false);
+  });
+
+  it('the mock applies the age selection', async () => {
+    const r = await mockApi.unpinPreview(1, { nodes: [30], rules: [] }, false, 365);
+    expect(r.summary.files).toBe(1);
+    expect(r.summary.pinnedAvailable.files).toBe(1);
+    const p = await mockApi.unpinPreview(1, { nodes: [30], rules: [] }, true, 365);
+    expect(p.summary.files).toBe(2);
   });
 });

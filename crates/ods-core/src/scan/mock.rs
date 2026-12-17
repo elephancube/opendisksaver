@@ -165,6 +165,16 @@ impl MockNode {
         self
     }
 
+    /// Sets the timestamps of the first node called `name` below (or at) this one. Returns
+    /// whether one was found.
+    pub fn set_times(&mut self, name: &str, t: Times) -> bool {
+        if self.name == name.as_bytes() {
+            self.entry.times = t;
+            return true;
+        }
+        self.children.iter_mut().any(|c| c.set_times(name, t))
+    }
+
     /// Simulates an error: a skipped file is not reported at all; a skipped directory is
     /// reported but its enumeration fails (empty, `INCOMPLETE`). Either way one skip is counted.
     pub fn skip(mut self, reason: SkipReason) -> Self {

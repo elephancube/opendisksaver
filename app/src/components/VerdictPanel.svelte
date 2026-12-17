@@ -3,10 +3,12 @@
   import type { SizeTally } from '../lib/bindings/SizeTally';
   import type { KeepBreakdown } from '../lib/bindings/KeepBreakdown';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
-  import { groupsOf, syncFolderBytes } from '../lib/preview';
+  import { groupsOf } from '../lib/preview';
   import { results } from '../lib/stores/results.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
   import OnlineOnlyPreview from './OnlineOnlyPreview.svelte';
+  import OnlineProposal from './OnlineProposal.svelte';
+  import type { OnlineLaunch } from '../lib/online';
   import RuleGroupList from './RuleGroupList.svelte';
 
   /**
@@ -33,8 +35,8 @@
   let error = $state<unknown>(null);
   let open = $state({ onlineOnly: false, safeToDelete: true, review: false });
   let caches = $state.raw<CloudCaches | null>(null);
-  /** The sync folder whose "make online-only" preview is open. */
-  let onlineNode = $state<number | null>(null);
+  /** The selection whose "make online-only" preview is open. */
+  let launch = $state.raw<OnlineLaunch | null>(null);
 
   // Cloud caches outside sync folders (Google Drive streaming): information only, once.
   $effect(() => {
@@ -82,16 +84,17 @@
 
   const safe = $derived(totalOf('safeToDelete'));
   const review = $derived(totalOf('review'));
-  const online = $derived(totalOf('onlineOnlyCandidate'));
-  const cloudRoots = $derived(
-    summary?.syncRoots.filter((r) => r.foundInScan && r.registered) ?? [],
-  );
   const safeGroups = $derived(groupsOf(groups, 'safeToDelete'));
   const reviewGroups = $derived(groupsOf(groups, 'review'));
 </script>
 
-{#if onlineNode !== null}
-  <OnlineOnlyPreview nodes={[onlineNode]} onclose={() => (onlineNode = null)} />
+{#if launch !== null}
+  <OnlineOnlyPreview
+    nodes={launch.nodes}
+    minAgeDays={launch.minAgeDays}
+    initialAllowPinned={launch.allowPinned}
+    onclose={() => (launch = null)}
+  />
 {/if}
 
 <section class="summary" aria-label={t('summary.heading')}>
@@ -108,6 +111,8 @@
       <p class="warning" role="status">{t('verdicts.warnings')}</p>
     {/if}
 
+    <OnlineProposal {summary} {caches} onlaunch={(l) => (launch = l)} />
+
     <div class="hero">
       <span class="hero-label">{t('summary.hero.label')}</span>
       {#if safe && safe.files > 0}
@@ -117,74 +122,6 @@
         <span class="muted">{t('summary.hero.none')}</span>
       {/if}
     </div>
-
-    <!-- 1. Online-only (cloud) -->
-    <section class="cat v-onlineOnlyCandidate" aria-labelledby="cat-online">
-      <header>
-        <h3 id="cat-online">{t('summary.online.title')}</h3>
-      </header>
-      <p class="body">{t('summary.online.body')}</p>
-      <p class="muted">
-        {t('summary.online.syncSize', { size: fmt.bytes(syncFolderBytes(summary)) })}
-      </p>
-      {#if online && online.files > 0}
-        <p class="muted">
-          {t('summary.online.candidates', {
-            count: online.files,
-            size: fmt.bytes(online.allocated),
-          })}
-        </p>
-      {/if}
-      {#if cloudRoots.length > 0}
-        <ul class="sync">
-          {#each cloudRoots as root (root.path + root.provider)}
-            <li>
-              <span class="strong">{root.name}</span>
-              {#if root.onlineOnlySupported}
-                <span class="num">
-                  {t('summary.online.root', {
-                    size: fmt.bytes(root.cloud.candidates.allocated),
-                    old: fmt.bytes(root.cloud.candidatesByAge.overOneYear.allocated),
-                  })}
-                </span>
-                {#if root.cloud.pinned.files > 0}
-                  <span class="muted">
-                    {t('summary.online.pinned', { size: fmt.bytes(root.cloud.pinned.allocated) })}
-                  </span>
-                {/if}
-                {#if root.node !== null && root.cloud.candidates.files + root.cloud.pinned.files > 0}
-                  {@const node = root.node}
-                  <button type="button" class="act" onclick={() => (onlineNode = node)}>
-                    {t('summary.online.make')}
-                  </button>
-                {/if}
-              {:else}
-                <span class="muted">{t('verdicts.syncRoots.advice.useServiceSettings')}</span>
-              {/if}
-              {#if root.cloud.onlineOnly.files > 0}
-                <span class="muted">
-                  {t('summary.online.alreadyOnline', {
-                    count: fmt.number(root.cloud.onlineOnly.files),
-                  })}
-                </span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      {#each caches?.caches ?? [] as cache, i (i)}
-        {#if cache.bytes !== null}
-          <p class="muted">
-            {t('summary.cache.googleDrive', { size: fmt.bytes(cache.bytes) })}
-          </p>
-        {/if}
-        {#if cache.virtualDrives.length > 0}
-          <p class="muted">
-            {t('summary.cache.virtualDrive', { drives: cache.virtualDrives.join(', ') })}
-          </p>
-        {/if}
-      {/each}
-    </section>
 
     <!-- 2. Safe to delete -->
     <section class="cat v-safeToDelete" aria-labelledby="cat-safe">
@@ -365,9 +302,6 @@
   .later {
     opacity: 0.8;
   }
-  .act {
-    font-size: 0.85rem;
-  }
   .toggle {
     padding: 0.1rem 0;
     border: 0;
@@ -423,9 +357,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .v-onlineOnlyCandidate {
-    --verdict-color: #3b82f6;
   }
   .v-safeToDelete {
     --verdict-color: #16a34a;

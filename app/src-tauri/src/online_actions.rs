@@ -314,13 +314,15 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Computes the "make online-only" preview of `selection` on scan `scan_id`. Pinned files
-/// are included only with `allow_pinned`.
+/// are included only with `allow_pinned`; with `min_age_days` only files not used (write or
+/// access time) for that many days.
 #[tauri::command]
 pub async fn unpin_preview(
     app: AppHandle,
     scan_id: u64,
     selection: Selection,
     allow_pinned: bool,
+    min_age_days: Option<u32>,
 ) -> Result<UnpinPreviewHandle, ErrorPayload> {
     blocking(app, move |app| {
         let r = scan_result(app, scan_id)?;
@@ -330,7 +332,10 @@ pub async fn unpin_preview(
         let p = preview_online_only(
             &ctx,
             &selection,
-            OnlineOnlyOptions { allow_pinned },
+            OnlineOnlyOptions {
+                allow_pinned,
+                min_age_days,
+            },
             &settings.bulk,
             effective_dry_run(app),
         );

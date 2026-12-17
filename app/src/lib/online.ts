@@ -8,6 +8,8 @@ import type {
   RepinReport,
   RepinStatus,
 } from './api';
+import type { SizeTally } from './bindings/SizeTally';
+import type { SyncRootSummary } from './bindings/SyncRootSummary';
 import { hexCode, type Message } from './history';
 import { codeMessage } from './preview';
 
@@ -81,4 +83,126 @@ export function repinTally(report: RepinReport): { total: number; done: number }
     (i) => i.status.kind === 'repinned' || i.status.kind === 'simulated',
   ).length;
   return { total: report.items.length, done };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Proposal screen (spec 9.2, 9.4, 9.5)
+// ---------------------------------------------------------------------------------------------
+
+/** Days of the age selections offered by the proposal. */
+export const AGE_DAYS_YEAR = 365;
+export const AGE_DAYS_QUARTER = 90;
+
+/** What the proposal opens the (unchanged) preview with. */
+export interface OnlineLaunch {
+  nodes: number[];
+  /** Only files not used for at least this many days. */
+  minAgeDays: number | null;
+  /** The pinned opt-in starts checked (the user pressed "Unpin to free N more"). */
+  allowPinned: boolean;
+}
+
+/** One-click age selection of a sync folder. */
+export interface AgeChoice {
+  days: number;
+  tally: SizeTally;
+}
+
+export function addTally(a: SizeTally, b: SizeTally): SizeTally {
+  return {
+    files: a.files + b.files,
+    logical: a.logical + b.logical,
+    allocated: a.allocated + b.allocated,
+  };
+}
+
+/**
+ * The "free only what has not been used for N days" choices of a root, longest first. The
+ * 90-day choice includes the files over a year; it is left out when it would not differ from
+ * the one-year choice, and both are left out when empty.
+ */
+export function ageChoices(root: SyncRootSummary): AgeChoice[] {
+  const by = root.cloud.candidatesByAge;
+  const year = by.overOneYear;
+  const quarter = addTally(by.over90Days, year);
+  const out: AgeChoice[] = [];
+  if (year.files > 0) out.push({ days: AGE_DAYS_YEAR, tally: year });
+  if (by.over90Days.files > 0) out.push({ days: AGE_DAYS_QUARTER, tally: quarter });
+  return out;
+}
+
+/** Sync folders of the scan by what the proposal does with them. */
+export interface RootGroups {
+  /** Registered, supported: proposed. */
+  offered: SyncRootSummary[];
+  /** Registered but online-only is not offered for the service: information only. */
+  infoOnly: SyncRootSummary[];
+  /** Not registered with the Cloud Files API: never touched (§9.5). */
+  untouched: SyncRootSummary[];
+}
+
+export function groupRoots(roots: SyncRootSummary[]): RootGroups {
+  const g: RootGroups = { offered: [], infoOnly: [], untouched: [] };
+  for (const r of roots) {
+    if (!r.foundInScan) continue;
+    if (!r.registered) g.untouched.push(r);
+    else if (r.onlineOnlySupported) g.offered.push(r);
+    else g.infoOnly.push(r);
+  }
+  return g;
+}
+
+/** A folder can be launched when the scan has its node and something to free. */
+export function canLaunchRoot(root: SyncRootSummary): boolean {
+  return root.node !== null && root.cloud.candidates.files > 0;
+}
+
+/** The pinned box ("Unpin to free N GB more") is shown when pinned files exist. */
+export function canLaunchPinned(root: SyncRootSummary): boolean {
+  return root.node !== null && root.cloud.pinned.files > 0;
+}
+
+export function launchRoot(
+  root: SyncRootSummary,
+  opts: { minAgeDays?: number; allowPinned?: boolean } = {},
+): OnlineLaunch | null {
+  if (root.node === null) return null;
+  return {
+    nodes: [root.node],
+    minAgeDays: opts.minAgeDays ?? null,
+    allowPinned: opts.allowPinned ?? false,
+  };
+}
+
+/** Total of what the offered folders could free (allocated bytes). */
+export function totalFreeable(roots: SyncRootSummary[]): number {
+  return roots.reduce((s, r) => s + r.cloud.candidates.allocated, 0);
+}
+
+function normalizePath(p: string): string {
+  return p
+    .replace(/\//g, '\\')
+    .replace(/^\\\\\?\\/, '')
+    .replace(/^[A-Za-z]:/, '')
+    .replace(/^\\+/, '')
+    .replace(/\\+$/, '')
+    .toLowerCase();
+}
+
+/** `path` is `root` or lies below it (case-insensitive, drive prefix ignored). */
+export function pathInRoot(path: string, root: string): boolean {
+  const p = normalizePath(path);
+  const r = normalizePath(root);
+  if (r === '') return false;
+  return p === r || p.startsWith(`${r}\\`);
+}
+
+/**
+ * Whether "Make online-only…" is offered for the picked nodes (their display paths): at
+ * least one lies in a registered sync folder whose service supports it. Only a hint for the
+ * button; the backend still applies every gate to every file and reports what it left out.
+ */
+export function onlineActionOffered(paths: string[], roots: SyncRootSummary[]): boolean {
+  const offered = groupRoots(roots).offered;
+  return paths.some((p) => offered.some((r) => pathInRoot(p, r.path)));
 }

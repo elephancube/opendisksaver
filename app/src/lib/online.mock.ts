@@ -72,6 +72,13 @@ const FILES: OnlineOnlyRow[] = [
   },
 ];
 
+/** Days since each mock file was last used. */
+const AGE_DAYS = new Map<number, number>([
+  [31, 40],
+  [32, 800],
+  [33, 500],
+]);
+
 function page<T>(all: T[], offset: number, limit: number) {
   return { items: all.slice(offset, offset + limit), total: all.length, offset };
 }
@@ -165,14 +172,17 @@ function progressOf(p: MockPreview, finished: boolean): FollowUpProgress {
 }
 
 export const onlineMock: OnlineApi = {
-  unpinPreview(_scanId, selection, allowPinned) {
+  unpinPreview(_scanId, selection, allowPinned, minAgeDays) {
     const excluded: Excluded[] = [];
     let rows: OnlineOnlyRow[] = [];
     let pinnedAvailable: OnlineOnlyRow[] = [];
     for (const node of selection.nodes) {
       if (node === ROOT) {
-        rows = FILES.filter((f) => allowPinned || !f.pinned);
-        pinnedAvailable = allowPinned ? [] : FILES.filter((f) => f.pinned);
+        const old = FILES.filter(
+          (f) => minAgeDays === null || (AGE_DAYS.get(f.node) ?? 0) >= minAgeDays,
+        );
+        rows = old.filter((f) => allowPinned || !f.pinned);
+        pinnedAvailable = allowPinned ? [] : old.filter((f) => f.pinned);
       } else {
         excluded.push({
           node,

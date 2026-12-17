@@ -90,13 +90,18 @@ use crate::pipeline::ObserveError;
 use crate::query::{Page, path_of};
 use crate::scan::CancelToken;
 use crate::settings::BulkThresholds;
-use crate::verdict::{CloudReason, Reason, Verdict};
+use crate::verdict::{CloudReason, Reason, Verdict, unused_for_days};
 
 /// Options of a "make online-only" preview.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OnlineOnlyOptions {
     /// Also take pinned files (§9.2: a separate, explicit opt-in; off by default).
     pub allow_pinned: bool,
+    /// Only files not used (later of write and access time) for at least this many days
+    /// (§9.2 "free only what has not been used for over a year"). Files with no known time
+    /// never qualify. The other gates are unchanged; the re-validation at execution does not
+    /// depend on it.
+    pub min_age_days: Option<u32>,
 }
 
 /// One file to make online-only.
@@ -411,6 +416,15 @@ impl Selector<'_, '_> {
         let tree = self.ctx.tree;
         let logical = tree.size(id, SizeMode::Logical);
         let allocated = tree.size(id, SizeMode::Allocated);
+        if let Some(days) = self.opts.min_age_days
+            && !unused_for_days(
+                self.ctx.tree.table().times(id),
+                self.ctx.classification.now(),
+                days,
+            )
+        {
+            return Err(ExcludeReason::TooRecent);
+        }
         if a.pinned && !self.opts.allow_pinned {
             self.out.pinned_available.add(logical, allocated);
             return Err(ExcludeReason::Pinned);
