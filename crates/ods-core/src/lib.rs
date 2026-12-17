@@ -6,6 +6,8 @@
 
 pub mod aggregate;
 pub mod attrs;
+pub mod canon;
+pub mod denylist;
 pub mod model;
 pub mod query;
 pub mod scan;

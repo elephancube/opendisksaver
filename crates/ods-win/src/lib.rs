@@ -4,6 +4,7 @@
 
 #![cfg(windows)]
 
+pub mod canon;
 pub mod elevation;
 pub mod mft_pipe;
 pub mod mft_scanner;

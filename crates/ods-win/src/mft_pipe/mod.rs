@@ -47,7 +47,7 @@
 mod args;
 mod client;
 mod location;
-mod process;
+pub(crate) mod process;
 mod server;
 mod volume;
 
