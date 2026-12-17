@@ -179,6 +179,19 @@ impl Worker<'_> {
             || flags.contains(NodeFlags::UNEXPANDED)
     }
 
+    /// `true` if `dir` or a directory above it carries cloud markers.
+    fn cloud_at_or_above(&self, dir: NodeId) -> bool {
+        let t = self.input.tree.table();
+        let mut cur = dir;
+        while cur.is_some() {
+            if self.is_cloud(cur) {
+                return true;
+            }
+            cur = t.parent(cur);
+        }
+        false
+    }
+
     fn review(&self, id: NodeId) -> bool {
         let t = self.input.tree.table();
         review_matches(
@@ -234,6 +247,9 @@ impl Worker<'_> {
         if let DenyDecision::Denied(r) = input.denylist.decide_folded(f) {
             let child = if is_dir && input.denylist.subtree_denied(f).is_some() {
                 Ctx::Denied(r)
+            } else if is_dir && ctx == Ctx::Normal && self.is_cloud(id) {
+                // Denied only as an entry: its contents still inherit the cloud fail-safe.
+                Ctx::Cloud
             } else {
                 ctx
             };
@@ -387,7 +403,7 @@ impl Worker<'_> {
     }
 
     /// Classification of one extra hardlink name at folded path `f` (no review condition).
-    fn name_code(&self, owner: NodeId, parent_code: VerdictCode, f: &str) -> VerdictCode {
+    fn name_code(&self, owner: NodeId, parent: NodeId, f: &str) -> VerdictCode {
         let input = self.input;
         if let DenyDecision::Denied(r) = input.denylist.decide_folded(f) {
             return VerdictCode::denied(r);
@@ -399,7 +415,8 @@ impl Worker<'_> {
                 VerdictCode::unregistered_sync(i)
             };
         }
-        if self.is_cloud(owner) || parent_code == VerdictCode::CLOUD_PLACEHOLDER {
+        // Not the parent's verdict: a folder denied as an entry hides its cloud markers.
+        if self.is_cloud(owner) || self.cloud_at_or_above(parent) {
             return VerdictCode::CLOUD_PLACEHOLDER;
         }
         self.rule_code(f).unwrap_or(VerdictCode::UNCLASSIFIED)
@@ -423,7 +440,7 @@ impl Worker<'_> {
             for e in group {
                 let mut f = node_path(t, self.input.root, e.parent).folded();
                 push_folded(&mut f, &t.names().display(e.name));
-                let c = self.name_code(owner, codes[e.parent.index()], &f);
+                let c = self.name_code(owner, e.parent, &f);
                 if let Some(r) = c.keep_rank()
                     && keep.is_none_or(|(k, _)| r < k)
                 {
