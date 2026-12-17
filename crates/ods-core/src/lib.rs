@@ -7,6 +7,7 @@
 pub mod aggregate;
 pub mod attrs;
 pub mod canon;
+pub mod cloud;
 pub mod denylist;
 pub mod journal;
 pub mod model;
@@ -16,5 +17,6 @@ pub mod rules;
 pub mod scan;
 pub mod settings;
 pub mod traversal;
+pub mod verdict;
 pub mod volume;
 pub mod wtf8;

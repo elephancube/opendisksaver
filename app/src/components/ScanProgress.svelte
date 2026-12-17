@@ -11,6 +11,7 @@
     cancelling = false,
     fast = false,
     fallbackReason = null,
+    classifying = false,
     oncancel,
   }: {
     label: string;
@@ -21,6 +22,8 @@
     fast?: boolean;
     /** Set when the fast scan was replaced by the standard scan. */
     fallbackReason?: string | null;
+    /** The scan finished and verdicts are being computed. */
+    classifying?: boolean;
     oncancel: () => void;
   } = $props();
 </script>
@@ -31,6 +34,9 @@
     <FallbackNotice reason={fallbackReason} />
   {:else if fast}
     <p class="hint">{t('scan.progress.fastNote')}</p>
+  {/if}
+  {#if classifying}
+    <p class="hint">{t('scan.progress.classifying')}</p>
   {/if}
   <dl>
     <dt>{t('scan.progress.files')}</dt>

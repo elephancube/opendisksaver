@@ -17,6 +17,8 @@ export interface ScanState {
   fast: boolean;
   /** Why the requested fast scan was replaced by the standard scan (reason code), if it was. */
   fallbackReason: string | null;
+  /** The scan itself finished and verdicts are being computed. */
+  classifying: boolean;
 }
 
 export const EMPTY_SNAPSHOT: ProgressSnapshot = {
@@ -36,6 +38,7 @@ export function initialScanState(): ScanState {
     error: null,
     fast: false,
     fallbackReason: null,
+    classifying: false,
   };
 }
 
@@ -61,10 +64,13 @@ export function applyEvent(state: ScanState, event: ProgressEvent): ScanState {
     case 'fallback':
       // The standard scan restarts from zero under the same scan id.
       return { ...state, scanId, fallbackReason: event.reason, snapshot: EMPTY_SNAPSHOT };
+    case 'classifying':
+      return { ...state, scanId, classifying: true };
     case 'completed':
       return {
         ...state,
         phase: 'done',
+        classifying: false,
         scanId,
         summary: event.summary,
         snapshot: event.summary.totals,

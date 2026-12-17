@@ -1,4 +1,13 @@
-import type { Api, NodeRow, Settings, SettingsView, TreemapNode, VolumeEntry } from './api';
+import type {
+  Api,
+  NodeRow,
+  RuleGroup,
+  Settings,
+  SettingsView,
+  TreemapNode,
+  VerdictSummary,
+  VolumeEntry,
+} from './api';
 
 const GB = 1024 ** 3;
 
@@ -34,9 +43,9 @@ const volumes: VolumeEntry[] = [
 ];
 
 const rows: NodeRow[] = [
-  { id: 1, name: 'Users', size: 30 * GB },
-  { id: 2, name: 'Windows', size: 20 * GB },
-].map(({ id, name, size }) => ({
+  { id: 1, name: 'Users', size: 30 * GB, verdict: 'unclassified' as const },
+  { id: 2, name: 'Windows', size: 20 * GB, verdict: 'keep' as const },
+].map(({ id, name, size, verdict }) => ({
   id,
   name,
   kind: 'dir',
@@ -48,7 +57,53 @@ const rows: NodeRow[] = [
   cloud: false,
   onlineOnly: false,
   hasChildren: false,
+  verdict,
 }));
+
+const tally = (files: number, bytes: number) => ({ files, logical: bytes, allocated: bytes });
+const verdictSummary: VerdictSummary = {
+  totals: [
+    { verdict: 'onlineOnlyCandidate', tally: tally(0, 0) },
+    { verdict: 'safeToDelete', tally: tally(1200, 3 * GB) },
+    { verdict: 'review', tally: tally(4, 6 * GB) },
+    { verdict: 'keep', tally: tally(90000, 40 * GB) },
+    { verdict: 'unclassified', tally: tally(5000, 1 * GB) },
+  ],
+  reviewCondition: tally(2, 4 * GB),
+  keep: {
+    denied: tally(80000, 30 * GB),
+    unregisteredSyncFolder: tally(0, 0),
+    syncFolder: tally(10000, 10 * GB),
+    cloudPlaceholder: tally(0, 0),
+    notIndividuallyScanned: tally(0, 0),
+  },
+  syncRoots: [
+    {
+      name: 'OneDrive - Personal',
+      provider: 'OneDrive',
+      path: 'C:\\Users\\Me\\OneDrive',
+      registered: true,
+      source: 'cloudFiles',
+      foundInScan: true,
+      tally: tally(10000, 10 * GB),
+    },
+  ],
+  discoveryWarnings: [],
+  disabledRules: 0,
+  folderOnly: false,
+};
+const ruleGroups: RuleGroup[] = [
+  {
+    ruleId: 'dev.node_modules',
+    verdict: 'safeToDelete',
+    risk: 'low',
+    regenerable: true,
+    descriptionEn: 'npm packages (reinstalled by npm install)',
+    descriptionJa: 'npm のパッケージ（npm install で再取得）',
+    tally: tally(1200, 3 * GB),
+    folderCount: 2,
+  },
+];
 
 const SCAN_ID = 1;
 
@@ -146,6 +201,7 @@ export const mockApi: Api = {
       modified: null,
       accessed: null,
       linkCount: null,
+      verdict: null,
     });
   },
   getSettings: () => Promise.resolve(settingsView(storedSettings)),
@@ -153,6 +209,15 @@ export const mockApi: Api = {
   updateSettings(settings) {
     storedSettings = structuredClone(settings);
     return Promise.resolve(settingsView(storedSettings));
+  },
+  getVerdictSummary: () => Promise.resolve(structuredClone(verdictSummary)),
+  getRuleGroups: () => Promise.resolve(structuredClone(ruleGroups)),
+  getRuleFolders: (_scanId, _ruleId, offset, limit) => {
+    const items = [
+      { node: 1, path: 'C:\\Users\\Me\\a\\node_modules', tally: tally(800, 2 * GB) },
+      { node: 2, path: 'C:\\Users\\Me\\b\\node_modules', tally: tally(400, 1 * GB) },
+    ];
+    return Promise.resolve({ items: items.slice(offset, offset + limit), total: 2, offset });
   },
   getBreadcrumbs: (_scanId, node) =>
     Promise.resolve([

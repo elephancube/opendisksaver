@@ -51,6 +51,7 @@
       {cancelling}
       fast={scan.state.fast}
       fallbackReason={scan.state.fallbackReason}
+      classifying={scan.state.classifying}
       oncancel={cancel}
     />
   {:else}

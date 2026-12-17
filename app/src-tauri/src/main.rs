@@ -6,6 +6,7 @@ mod logging;
 mod platform;
 mod scan_service;
 mod settings;
+mod verdicts;
 
 fn main() {
     // Held for the lifetime of `main` so the single-instance mutex stays owned.
@@ -37,7 +38,9 @@ fn main() {
     );
 
     tauri::Builder::default()
-        .manage(scan_service::ScanService::new())
+        .manage(scan_service::ScanService::new(std::sync::Arc::new(
+            verdicts::PlatformEnv,
+        )))
         .manage(settings::SettingsStore::load(
             &settings::default_settings_dir(),
         ))
@@ -50,6 +53,9 @@ fn main() {
             commands::get_treemap,
             commands::get_node,
             commands::get_breadcrumbs,
+            commands::get_verdict_summary,
+            commands::get_rule_groups,
+            commands::get_rule_folders,
             settings::get_settings,
             settings::get_default_settings,
             settings::update_settings,

@@ -5,11 +5,13 @@
   import SizeModeToggle from '../components/SizeModeToggle.svelte';
   import ScanSummary from '../components/ScanSummary.svelte';
   import Treemap from '../components/Treemap.svelte';
+  import VerdictPanel from '../components/VerdictPanel.svelte';
   import { formatElapsed } from '../lib/scan';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
 
   let open = $state(false);
+  let verdictsOpen = $state(true);
 </script>
 
 <section class="results">
@@ -52,6 +54,21 @@
         {/if}
       </div>
     {/if}
+    <div class="strip">
+      <button
+        type="button"
+        class="strip-toggle"
+        aria-expanded={verdictsOpen}
+        aria-controls="verdict-details"
+        onclick={() => (verdictsOpen = !verdictsOpen)}
+      >
+        <span aria-hidden="true">{verdictsOpen ? '▾' : '▸'}</span>
+        <span class="strip-title">{t('verdicts.heading')}</span>
+      </button>
+      {#if verdictsOpen}
+        <div id="verdict-details" class="strip-body"><VerdictPanel /></div>
+      {/if}
+    </div>
     <div class="panes">
       <div class="tree-pane"><FolderTree /></div>
       <div class="map-pane" aria-label={t('results.treemapLabel')}>

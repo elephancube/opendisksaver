@@ -5,9 +5,11 @@
 #![cfg(windows)]
 
 pub mod canon;
+pub mod cloud;
 pub mod elevation;
 pub mod mft_pipe;
 pub mod mft_scanner;
+pub mod path_vars;
 pub mod pipe;
 pub mod recycle;
 pub mod rng;

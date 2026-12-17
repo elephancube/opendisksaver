@@ -5,12 +5,16 @@ import type { NodeDetails } from './bindings/NodeDetails';
 import type { NodeRow } from './bindings/NodeRow';
 import type { Page } from './bindings/Page';
 import type { ProgressEvent } from './bindings/ProgressEvent';
+import type { RuleFolder } from './bindings/RuleFolder';
+import type { RuleGroup } from './bindings/RuleGroup';
 import type { ScanId } from './bindings/ScanId';
 import type { Settings } from './bindings/Settings';
 import type { SettingsView } from './bindings/SettingsView';
 import type { SizeMode } from './bindings/SizeMode';
 import type { SortKey } from './bindings/SortKey';
 import type { TreemapNode } from './bindings/TreemapNode';
+import type { Verdict } from './bindings/Verdict';
+import type { VerdictSummary } from './bindings/VerdictSummary';
 import type { VolumeEntry } from './bindings/VolumeEntry';
 import { mockApi } from './api.mock';
 
@@ -21,12 +25,16 @@ export type {
   NodeRow,
   Page,
   ProgressEvent,
+  RuleFolder,
+  RuleGroup,
   ScanId,
   Settings,
   SettingsView,
   SizeMode,
   SortKey,
   TreemapNode,
+  Verdict,
+  VerdictSummary,
   VolumeEntry,
 };
 export type { VolumeInfo } from './bindings/VolumeInfo';
@@ -67,6 +75,17 @@ export interface Api {
   ): Promise<TreemapNode>;
   getNode(scanId: ScanId, node: number): Promise<NodeDetails>;
   getBreadcrumbs(scanId: ScanId, node: number): Promise<Crumb[]>;
+  /** Verdict totals of a completed scan; rejects with `verdicts.unavailable` if not classified. */
+  getVerdictSummary(scanId: ScanId): Promise<VerdictSummary>;
+  /** Rules that decided files in the scan, largest first. */
+  getRuleGroups(scanId: ScanId): Promise<RuleGroup[]>;
+  /** A page of the folders where `ruleId` decided files, largest first. */
+  getRuleFolders(
+    scanId: ScanId,
+    ruleId: string,
+    offset: number,
+    limit: number,
+  ): Promise<Page<RuleFolder>>;
   getSettings(): Promise<SettingsView>;
   getDefaultSettings(): Promise<SettingsView>;
   /** Validates (clamps) and saves; resolves with the stored values. */
@@ -89,6 +108,10 @@ export const tauriApi: Api = {
     invoke<TreemapNode>('get_treemap', { scanId, node, mode, maxDepth, maxItems }),
   getNode: (scanId, node) => invoke<NodeDetails>('get_node', { scanId, node }),
   getBreadcrumbs: (scanId, node) => invoke<Crumb[]>('get_breadcrumbs', { scanId, node }),
+  getVerdictSummary: (scanId) => invoke<VerdictSummary>('get_verdict_summary', { scanId }),
+  getRuleGroups: (scanId) => invoke<RuleGroup[]>('get_rule_groups', { scanId }),
+  getRuleFolders: (scanId, ruleId, offset, limit) =>
+    invoke<Page<RuleFolder>>('get_rule_folders', { scanId, ruleId, offset, limit }),
   getSettings: () => invoke<SettingsView>('get_settings'),
   getDefaultSettings: () => invoke<SettingsView>('get_default_settings'),
   updateSettings: (settings) => invoke<SettingsView>('update_settings', { settings }),

@@ -58,6 +58,8 @@ pub enum RuleCategory {
 }
 
 /// How bad a wrong deletion would be. Ordered `Low < Medium < High`.
+#[derive(ts_rs::TS)]
+#[ts(export)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Risk {

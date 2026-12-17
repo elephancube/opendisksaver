@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use ods_core::aggregate::SizeMode;
 use ods_core::model::{FsKind, NodeId, VolumeInfo};
-use ods_core::query::{self, Crumb, NodeDetails, NodeRow, Page, QueryError, SortKey, TreemapNode};
+use ods_core::query::{
+    self, Crumb, MAX_PAGE, NodeDetails, NodeRow, Page, QueryError, SortKey, TreemapNode,
+};
+use ods_core::verdict::{RuleFolder, RuleGroup, VerdictSummary};
 use ods_core::volume::VolumeEntry;
 use serde::Serialize;
 use tauri::State;
@@ -19,6 +22,8 @@ use crate::platform;
 use crate::scan_service::{
     ErrorPayload, Fallback, ProgressEvent, ScanId, ScanMethod, ScanResult, ScanService,
 };
+use crate::settings::SettingsStore;
+use crate::verdicts::VerdictData;
 
 /// Static information about the running app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -48,6 +53,13 @@ fn result_for(service: &ScanService, id: u64) -> Result<Arc<ScanResult>, ErrorPa
     service
         .result(ScanId(id))
         .ok_or_else(|| ErrorPayload::new("scan.stale", serde_json::json!({})))
+}
+
+/// The verdicts of a stored result, or `verdicts.unavailable` if classification failed.
+fn verdicts_of(r: &ScanResult) -> Result<&VerdictData, ErrorPayload> {
+    r.verdicts
+        .as_ref()
+        .ok_or_else(|| ErrorPayload::new("verdicts.unavailable", serde_json::json!({})))
 }
 
 /// Finds the entry mounted at `mount_path` (case-insensitive: drive letters).
@@ -115,6 +127,7 @@ fn check_fast_scan(volume: &VolumeInfo) -> Result<(), ErrorPayload> {
 pub async fn scan_start(
     window: tauri::WebviewWindow,
     service: State<'_, ScanService>,
+    settings: State<'_, SettingsStore>,
     volume_mount_path: String,
     fast: bool,
     on_progress: Channel<ProgressEvent>,
@@ -154,8 +167,9 @@ pub async fn scan_start(
     } else {
         (walk, ScanMethod::Walk, None)
     };
+    let review = settings.get().review;
     service
-        .start_with_fallback(scanner, method, fallback, mount, move |ev| {
+        .start_with_fallback(scanner, method, fallback, mount, review, move |ev| {
             // The window may be gone; nothing to do then.
             let _ = on_progress.send(ev);
         })
@@ -178,14 +192,13 @@ pub async fn get_children(
     limit: u32,
 ) -> Result<Page<NodeRow>, ErrorPayload> {
     let r = result_for(&service, scan_id)?;
-    Ok(query::children(
-        &r.tree,
-        NodeId(node),
-        mode,
-        sort,
-        offset,
-        limit,
-    )?)
+    let mut page = query::children(&r.tree, NodeId(node), mode, sort, offset, limit)?;
+    if let Some(v) = &r.verdicts {
+        for row in &mut page.items {
+            row.verdict = v.classification.get(NodeId(row.id));
+        }
+    }
+    Ok(page)
 }
 
 #[tauri::command]
@@ -214,7 +227,82 @@ pub async fn get_node(
     node: u32,
 ) -> Result<NodeDetails, ErrorPayload> {
     let r = result_for(&service, scan_id)?;
-    Ok(query::node_details(&r.tree, NodeId(node))?)
+    let mut details = query::node_details(&r.tree, NodeId(node))?;
+    details.row.verdict = r
+        .verdicts
+        .as_ref()
+        .and_then(|v| v.classification.get(NodeId(node)));
+    details.verdict = r
+        .verdicts
+        .as_ref()
+        .and_then(|v| v.classification.info(NodeId(node)));
+    Ok(details)
+}
+
+/// Verdict totals, sync folders and discovery warnings of a scan.
+#[tauri::command]
+pub async fn get_verdict_summary(
+    service: State<'_, ScanService>,
+    scan_id: u64,
+) -> Result<VerdictSummary, ErrorPayload> {
+    let r = result_for(&service, scan_id)?;
+    Ok(verdicts_of(&r)?.summary.clone())
+}
+
+/// Rules that decided files in this scan, largest first.
+#[tauri::command]
+pub async fn get_rule_groups(
+    service: State<'_, ScanService>,
+    scan_id: u64,
+) -> Result<Vec<RuleGroup>, ErrorPayload> {
+    let r = result_for(&service, scan_id)?;
+    Ok(verdicts_of(&r)?.groups.groups().to_vec())
+}
+
+/// A page of the folders in which `rule_id` decided files, largest first.
+#[tauri::command]
+pub async fn get_rule_folders(
+    service: State<'_, ScanService>,
+    scan_id: u64,
+    rule_id: String,
+    offset: u32,
+    limit: u32,
+) -> Result<Page<RuleFolder>, ErrorPayload> {
+    let r = result_for(&service, scan_id)?;
+    rule_folders_page(&r, &rule_id, offset, limit)
+}
+
+fn rule_folders_page(
+    r: &ScanResult,
+    rule_id: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<Page<RuleFolder>, ErrorPayload> {
+    let folders = verdicts_of(r)?.groups.folders(rule_id).ok_or_else(|| {
+        ErrorPayload::new(
+            "verdicts.unknownRule",
+            serde_json::json!({ "rule": rule_id }),
+        )
+    })?;
+    let start = (offset as usize).min(folders.len());
+    let end = start
+        .saturating_add(limit.min(MAX_PAGE) as usize)
+        .min(folders.len());
+    let items = folders[start..end]
+        .iter()
+        .map(|h| {
+            Ok(RuleFolder {
+                node: h.folder.0,
+                path: query::path_of(&r.tree, h.folder)?,
+                tally: h.tally,
+            })
+        })
+        .collect::<Result<Vec<_>, QueryError>>()?;
+    Ok(Page {
+        items,
+        total: folders.len() as u32,
+        offset,
+    })
 }
 
 #[tauri::command]
@@ -272,7 +360,7 @@ mod tests {
 
     #[test]
     fn unknown_scan_id_is_stale() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let e = result_for(&svc, 1).unwrap_err();
         assert_eq!(e.code, "scan.stale");
         assert_eq!(
@@ -301,7 +389,7 @@ mod tests {
         use ods_core::scan::mock::{MockScanner, dir, file, mock_volume};
         use std::sync::mpsc::channel;
         use std::time::Duration;
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let tree = dir("root", [dir("a", [file("x", 10)]), file("y", 5)]);
         let (tx, rx) = channel();
         let id = svc
@@ -313,7 +401,10 @@ mod tests {
             )
             .unwrap();
         while let Ok(e) = rx.recv_timeout(Duration::from_secs(20)) {
-            if !matches!(e, ProgressEvent::Progress { .. }) {
+            if !matches!(
+                e,
+                ProgressEvent::Progress { .. } | ProgressEvent::Classifying { .. }
+            ) {
                 break;
             }
         }
@@ -334,5 +425,58 @@ mod tests {
         let child = NodeId(page.items[0].id);
         assert!(query::path_of(&r.tree, child).unwrap().starts_with("C:\\"));
         assert_eq!(result_for(&svc, id.0 + 1).unwrap_err().code, "scan.stale");
+    }
+
+    #[test]
+    fn rule_folders_are_paged_with_paths() {
+        use ods_core::scan::mock::{MockScanner, dir, file, mock_volume};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
+        let tree = dir(
+            "root",
+            [
+                dir("a", [dir("node_modules", [file("x", 10)])]),
+                dir("b", [dir("node_modules", [file("y", 20)])]),
+            ],
+        );
+        let (tx, rx) = channel();
+        let id = svc
+            .start(
+                Arc::new(MockScanner::new(mock_volume(true), tree)),
+                ScanMethod::Walk,
+                "C:\\",
+                move |e| drop(tx.send(e)),
+            )
+            .unwrap();
+        while let Ok(e) = rx.recv_timeout(Duration::from_secs(20)) {
+            if matches!(e, ProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+        let r = result_for(&svc, id.0).unwrap();
+        let page = rule_folders_page(&r, "t.nm", 0, 1).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].path, "C:\\b\\node_modules");
+        assert_eq!(page.items[0].tally.logical, 20);
+        let page = rule_folders_page(&r, "t.nm", 5, 10).unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(
+            rule_folders_page(&r, "nope", 0, 10).unwrap_err().code,
+            "verdicts.unknownRule"
+        );
+        let v = verdicts_of(&r).unwrap();
+        let x = query::children(
+            &r.tree,
+            r.tree.root(),
+            SizeMode::Logical,
+            SortKey::SizeDesc,
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(x.total, 2);
+        assert_eq!(v.summary.totals.len(), 5);
     }
 }

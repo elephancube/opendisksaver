@@ -3,7 +3,7 @@
   import { untrack } from 'svelte';
   import { api, type NodeRow, type SizeMode } from '../lib/api';
   import { isBackendError } from '../lib/errors';
-  import { fmt, t } from '../lib/i18n/index.svelte';
+  import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
   import {
@@ -360,6 +360,15 @@
                 {#if label}
                   <span class="tag kind">{label}</span>
                 {/if}
+                {#if row.verdict && row.verdict !== 'unclassified'}
+                  {@const verdictLabel = t(`verdict.${row.verdict}` as MessageKey)}
+                  <span
+                    class="tag verdict v-{row.verdict}"
+                    title={t('tree.verdictTitle', { verdict: verdictLabel })}
+                  >
+                    {verdictLabel}
+                  </span>
+                {/if}
                 {#if (row.kind === 'dir' || row.kind === 'folderFiles') && row.fileCount !== null}
                   <span class="count">{t('tree.fileCount', { count: row.fileCount })}</span>
                 {/if}
@@ -449,6 +458,21 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     opacity: 0.85;
+  }
+  .verdict {
+    border-color: var(--verdict-color, var(--border));
+  }
+  .v-onlineOnlyCandidate {
+    --verdict-color: #3b82f6;
+  }
+  .v-safeToDelete {
+    --verdict-color: #16a34a;
+  }
+  .v-review {
+    --verdict-color: #d97706;
+  }
+  .v-keep {
+    --verdict-color: #6b7280;
   }
   .count {
     flex: none;

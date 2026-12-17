@@ -109,6 +109,18 @@ describe('fast scan', () => {
     expect(done.fallbackReason).toBe('uacDeclined');
   });
 
+  it('marks the classification phase and clears it on completion', () => {
+    let s = startScan(initialScanState());
+    s = applyEvent(s, progress);
+    expect(s.classifying).toBe(false);
+    s = applyEvent(s, { kind: 'classifying', scanId: 1 });
+    expect(s.phase).toBe('scanning');
+    expect(s.classifying).toBe(true);
+    const done = applyEvent(s, { kind: 'completed', scanId: 1, summary });
+    expect(done.phase).toBe('done');
+    expect(done.classifying).toBe(false);
+  });
+
   it('ignores a fallback event outside a scan or from another scan', () => {
     const fb = { kind: 'fallback', scanId: 2, reason: 'helperFailed' } as const;
     expect(applyEvent(initialScanState(), fb).fallbackReason).toBeNull();

@@ -1,7 +1,8 @@
 //! Scan service (plan M1-08): runs one scan at a time on a background thread, throttles
 //! progress events, and keeps the latest completed result keyed by a monotonic [`ScanId`].
 //! The scanner is injected by the caller (`commands` picks `WalkScanner` / `StdWalkScanner`).
-//! Finished scans are aggregated (`ods_core::aggregate`) before they are stored.
+//! Finished scans are aggregated (`ods_core::aggregate`) and classified (verdicts, see
+//! [`crate::verdicts`]) before they are stored.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -15,8 +16,12 @@ use ods_core::scan::{
     BuildLimits, CancelToken, DirBatch, ProgressSnapshot, RawEntry, ScanError, ScanOutcome,
     ScanProgress, ScanRoot, ScanSink, Scanner, SkipReason, run_scan_with,
 };
+use ods_core::settings::ReviewCondition;
+use ods_core::verdict::ClassifyError;
 use serde::Serialize;
 use ts_rs::TS;
+
+use crate::verdicts::{ClassifyEnv, VerdictData};
 
 /// Environment variable overriding the folder-only switch-over point (node count); for tests
 /// and diagnostics.
@@ -65,6 +70,8 @@ pub struct ScanResult {
     pub duration_ms: u64,
     /// Final counters of the scan.
     pub totals: ProgressSnapshot,
+    /// Verdicts; `None` only if classification failed (logged).
+    pub verdicts: Option<VerdictData>,
 }
 
 impl ScanResult {
@@ -196,6 +203,9 @@ pub enum ProgressEvent {
     /// under the same scan id (counters restart from zero).
     #[serde(rename_all = "camelCase")]
     Fallback { scan_id: ScanId, reason: String },
+    /// The scan finished; verdicts are being computed (the final event follows).
+    #[serde(rename_all = "camelCase")]
+    Classifying { scan_id: ScanId },
     #[serde(rename_all = "camelCase")]
     Completed {
         scan_id: ScanId,
@@ -245,9 +255,10 @@ struct Inner {
 }
 
 /// Runs scans one at a time and stores the latest result.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ScanService {
     inner: Arc<Mutex<Inner>>,
+    env: Arc<dyn ClassifyEnv>,
 }
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -261,9 +272,12 @@ fn now_ms() -> u64 {
 }
 
 impl ScanService {
-    /// A service with no scan and no result.
-    pub fn new() -> Self {
-        Self::default()
+    /// A service with no scan and no result; `env` provides the classification inputs.
+    pub fn new(env: Arc<dyn ClassifyEnv>) -> Self {
+        Self {
+            inner: Arc::default(),
+            env,
+        }
     }
 
     /// Starts scanning `root` on a background thread. `on_progress` is called from background
@@ -276,18 +290,26 @@ impl ScanService {
         root: impl Into<PathBuf>,
         on_progress: impl Fn(ProgressEvent) + Send + 'static,
     ) -> Result<ScanId, ServiceError> {
-        self.start_with_fallback(scanner, method, None, root, on_progress)
+        self.start_with_fallback(
+            scanner,
+            method,
+            None,
+            root,
+            ReviewCondition::default(),
+            on_progress,
+        )
     }
 
     /// Like [`Self::start`]; if `scanner` fails in a way `fallback.reason_of` recognizes, a
     /// [`ProgressEvent::Fallback`] is emitted and `fallback.scanner` (a walk scan) runs instead.
-    /// User cancellation never falls back.
+    /// User cancellation never falls back. `review` is the review condition for the verdicts.
     pub fn start_with_fallback(
         &self,
         scanner: Arc<dyn Scanner>,
         method: ScanMethod,
         fallback: Option<Fallback>,
         root: impl Into<PathBuf>,
+        review: ReviewCondition,
         on_progress: impl Fn(ProgressEvent) + Send + 'static,
     ) -> Result<ScanId, ServiceError> {
         let cancel = CancelToken::new();
@@ -305,6 +327,7 @@ impl ScanService {
             id
         };
         let inner = Arc::clone(&self.inner);
+        let env = Arc::clone(&self.env);
         let root = root.into();
         let spawned = std::thread::Builder::new()
             .name("ods-scan".into())
@@ -316,6 +339,7 @@ impl ScanService {
                     method,
                     fallback,
                     root,
+                    Classify { env, review },
                     cancel,
                     on_progress,
                 )
@@ -406,6 +430,12 @@ pub struct Fallback {
     pub reason_of: fn(&ScanError) -> Option<&'static str>,
 }
 
+/// What the worker needs to classify the finished tree.
+struct Classify {
+    env: Arc<dyn ClassifyEnv>,
+    review: ReviewCondition,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     inner: Arc<Mutex<Inner>>,
@@ -414,6 +444,7 @@ fn worker(
     method: ScanMethod,
     fallback: Option<Fallback>,
     root: PathBuf,
+    classify: Classify,
     cancel: CancelToken,
     on_progress: impl Fn(ProgressEvent) + Send + 'static,
 ) {
@@ -444,7 +475,7 @@ fn worker(
 
     // Name the root node after the mount path so `query::path_of` yields full paths.
     let root_name = root.to_string_lossy().into_owned();
-    let scan_root = ScanRoot::new(root);
+    let scan_root = ScanRoot::new(root.clone());
     let attempt = |scanner: Arc<dyn Scanner>| {
         let fresh = Arc::new(ScanProgress::new());
         *progress.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
@@ -476,8 +507,32 @@ fn worker(
     let _ = ticker.join();
 
     let event = match outcome {
-        Ok(Ok(tree)) => {
+        Ok(Ok(tree)) => 'done: {
             let tree = aggregate(tree);
+            emit(ProgressEvent::Classifying { scan_id: id });
+            let verdicts = catch_unwind(AssertUnwindSafe(|| {
+                crate::verdicts::run(
+                    classify.env.as_ref(),
+                    &tree,
+                    &root,
+                    classify.review,
+                    &cancel,
+                )
+            }));
+            let verdicts = match verdicts {
+                Ok(Ok(v)) => Some(v),
+                Ok(Err(ClassifyError::Cancelled)) => {
+                    break 'done ProgressEvent::Cancelled { scan_id: id };
+                }
+                Ok(Err(e)) => {
+                    tracing::error!("classification of scan {id:?} failed: {e}");
+                    None
+                }
+                Err(_) => {
+                    tracing::error!("classification of scan {id:?} panicked");
+                    None
+                }
+            };
             let result = Arc::new(ScanResult {
                 scan_id: id,
                 tree,
@@ -488,6 +543,7 @@ fn worker(
                 finished_at_ms: now_ms(),
                 duration_ms: clock.elapsed().as_millis() as u64,
                 totals: final_progress.snapshot(),
+                verdicts,
             });
             let summary = result.summary();
             lock(&inner).latest = Some(result);
@@ -572,7 +628,10 @@ mod tests {
     }
 
     fn is_final(e: &ProgressEvent) -> bool {
-        !matches!(e, ProgressEvent::Progress { .. })
+        !matches!(
+            e,
+            ProgressEvent::Progress { .. } | ProgressEvent::Classifying { .. }
+        )
     }
 
     fn final_event(rx: &Receiver<ProgressEvent>) -> (usize, ProgressEvent) {
@@ -588,7 +647,7 @@ mod tests {
 
     #[test]
     fn completes_with_progress_and_result() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (g, release) = gated();
         let (cb, rx) = collector();
         let id = svc.start(g, ScanMethod::Walk, "C:\\", cb).unwrap();
@@ -613,8 +672,59 @@ mod tests {
     }
 
     #[test]
+    fn completed_scans_are_classified() {
+        use ods_core::verdict::Verdict;
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
+        let tree = dir(
+            "root",
+            [
+                dir("node_modules", [file("x.js", 10)]),
+                dir("Windows", [file("k.dll", 5)]),
+                dir("data", [file("y", 5)]),
+            ],
+        );
+        let (cb, rx) = collector();
+        let id = svc
+            .start(
+                Arc::new(MockScanner::new(mock_volume(true), tree)),
+                ScanMethod::Walk,
+                "C:\\",
+                cb,
+            )
+            .unwrap();
+        let mut saw_classifying = false;
+        let ev = loop {
+            match rx.recv_timeout(WAIT).unwrap() {
+                ProgressEvent::Progress { .. } => {}
+                ProgressEvent::Classifying { scan_id } => {
+                    assert_eq!(scan_id, id);
+                    saw_classifying = true;
+                }
+                other => break other,
+            }
+        };
+        assert!(saw_classifying);
+        assert!(matches!(ev, ProgressEvent::Completed { .. }), "{ev:?}");
+        let r = svc.result(id).unwrap();
+        let v = r.verdicts.as_ref().expect("classified");
+        let get = |verdict| {
+            v.summary
+                .totals
+                .iter()
+                .find(|t| t.verdict == verdict)
+                .unwrap()
+                .tally
+                .files
+        };
+        assert_eq!(get(Verdict::SafeToDelete), 1);
+        assert_eq!(get(Verdict::Keep), 1);
+        assert_eq!(get(Verdict::Unclassified), 1);
+        assert_eq!(v.groups.groups().len(), 1);
+    }
+
+    #[test]
     fn cancel_yields_cancelled_and_no_result() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (g, release) = gated();
         let (cb, rx) = collector();
         let id = svc.start(g, ScanMethod::Walk, "C:\\", cb).unwrap();
@@ -628,7 +738,7 @@ mod tests {
 
     #[test]
     fn mock_cancel_after_dirs_is_cancelled() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (cb, rx) = collector();
         let id = svc
             .start(Arc::new(mock(Some(1))), ScanMethod::Walk, "C:\\", cb)
@@ -639,7 +749,7 @@ mod tests {
 
     #[test]
     fn second_start_is_busy() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (g, release) = gated();
         let (cb, rx) = collector();
         svc.start(g, ScanMethod::Walk, "C:\\", cb).unwrap();
@@ -660,7 +770,7 @@ mod tests {
 
     #[test]
     fn stale_scan_id_is_rejected() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (cb, rx) = collector();
         let first = svc
             .start(Arc::new(mock(None)), ScanMethod::Walk, "C:\\", cb)
@@ -708,6 +818,7 @@ mod tests {
                 reason_of: io_reason,
             }),
             "C:\\",
+            ReviewCondition::default(),
             cb,
         )
         .unwrap();
@@ -715,7 +826,7 @@ mod tests {
 
     #[test]
     fn failed_fast_scan_falls_back_to_walk() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (cb, rx) = collector();
         failing_with_fallback(&svc, cb);
         let mut saw_fallback = false;
@@ -726,7 +837,7 @@ mod tests {
                     assert_eq!(reason, "helperFailed");
                     saw_fallback = true;
                 }
-                ProgressEvent::Progress { .. } => {}
+                ProgressEvent::Progress { .. } | ProgressEvent::Classifying { .. } => {}
                 other => break other,
             }
         };
@@ -745,7 +856,7 @@ mod tests {
 
     #[test]
     fn unrecognized_or_final_errors_do_not_fall_back() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (cb, rx) = collector();
         svc.start_with_fallback(
             Arc::new(Failing(mock_volume(true))),
@@ -755,6 +866,7 @@ mod tests {
                 reason_of: |_| None,
             }),
             "C:\\",
+            ReviewCondition::default(),
             cb,
         )
         .unwrap();
@@ -764,7 +876,7 @@ mod tests {
 
     #[test]
     fn cancelling_does_not_fall_back() {
-        let svc = ScanService::new();
+        let svc = ScanService::new(Arc::new(crate::verdicts::test_env::MockEnv));
         let (cb, rx) = collector();
         let (g, release) = gated();
         svc.start_with_fallback(
@@ -775,6 +887,7 @@ mod tests {
                 reason_of: io_reason,
             }),
             "C:\\",
+            ReviewCondition::default(),
             cb,
         )
         .unwrap();

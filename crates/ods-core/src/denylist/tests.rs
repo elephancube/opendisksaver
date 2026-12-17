@@ -462,3 +462,125 @@ proptest! {
         prop_assert_eq!(l.decide_names(&names).is_denied(), any_denied);
     }
 }
+
+/// Components that reach every branch of the denylist (exceptions, profiles, fixed names).
+fn arb_comp() -> impl Strategy<Value = String> {
+    prop_oneof![
+        prop::sample::select(vec![
+            "Windows",
+            "Program Files",
+            "ProgramData",
+            "Users",
+            "Me",
+            "Other",
+            "Temp",
+            "Minidump",
+            "LiveKernelReports",
+            "MEMORY.DMP",
+            "Microsoft",
+            "WER",
+            "ReportQueue",
+            "AppData",
+            "Local",
+            "system32",
+            "config",
+            "systemprofile",
+            "$Recycle.Bin",
+            "System Volume Information",
+            "Boot",
+            "pagefile.sys",
+            "PROGRA~1",
+            "Profiles",
+            "Third",
+        ])
+        .prop_map(str::to_owned),
+        "[a-z]{1,6}",
+    ]
+}
+
+fn arb_volume_path() -> impl Strategy<Value = CanonicalPath> {
+    (
+        prop::sample::select(vec![C, D, "unc:srv:share", "weird"]),
+        prop::collection::vec(arb_comp(), 0..6),
+    )
+        .prop_map(|(v, comps)| CanonicalPath::new(v, comps.join("/")))
+}
+
+fn location_variants() -> Vec<SystemLocations> {
+    let full = locations();
+    let mut no_list = full.clone();
+    no_list.other_profiles = None;
+    let mut no_pf = full.clone();
+    no_pf.program_files = None;
+    let mut no_profile = full.clone();
+    no_profile.current_profile = None;
+    let mut no_root = full.clone();
+    no_root.user_profiles_root = None;
+    vec![
+        full,
+        no_list,
+        no_pf,
+        no_profile,
+        no_root,
+        SystemLocations::default(),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// `subtree_denied` is sound: when it reports a folder as denied as a whole, every path
+    /// below it is denied (for some reason), and the folder itself is denied for that reason.
+    #[test]
+    fn subtree_denied_is_sound(
+        which in 0usize..6,
+        p in arb_volume_path(),
+        tail in prop::collection::vec(arb_comp(), 1..4),
+    ) {
+        let l = Denylist::new(&location_variants()[which]);
+        if let Some(r) = l.subtree_denied(&p.folded()) {
+            prop_assert_eq!(l.decide(&p), DenyDecision::Denied(r));
+            let mut child = p.clone();
+            for t in &tail {
+                child = child.join(t);
+            }
+            prop_assert!(l.decide(&child).is_denied(), "{:?} below {:?}", child, p);
+        }
+    }
+
+    /// `decide_folded` is `decide` on the folded form.
+    #[test]
+    fn decide_folded_matches_decide(which in 0usize..6, p in arb_volume_path()) {
+        let l = Denylist::new(&location_variants()[which]);
+        prop_assert_eq!(l.decide_folded(&p.folded()), l.decide(&p));
+    }
+}
+
+#[test]
+fn subtree_denied_examples() {
+    use DenyReason as R;
+    let l = dl();
+    let f = |p: CanonicalPath| l.subtree_denied(&p.folded());
+    assert_eq!(f(c("Windows/System32")), Some(R::SystemRoot));
+    // `Windows` holds the `Temp` exception: not uniform.
+    assert_eq!(f(c("Windows")), None);
+    assert_eq!(f(c("Windows/Temp")), None);
+    assert_eq!(f(c("Program Files")), Some(R::ProgramFiles));
+    assert_eq!(f(c("Users/Other")), Some(R::OtherUserProfile));
+    assert_eq!(f(c("$Recycle.Bin")), Some(R::RecycleBin));
+    assert_eq!(
+        f(d("x/System Volume Information")),
+        Some(R::SystemVolumeInformation)
+    );
+    // Denied as entries only, or because of something inside.
+    assert_eq!(f(c("")), None);
+    assert_eq!(f(c("Users")), None);
+    assert_eq!(f(c("Users/Me")), None);
+    assert_eq!(f(c("dev")), None);
+    // Not denied at all.
+    assert_eq!(f(c("Users/Me/Documents")), None);
+    assert_eq!(
+        f(CanonicalPath::new("unc:srv:share", "x")),
+        Some(R::NetworkLocation)
+    );
+}

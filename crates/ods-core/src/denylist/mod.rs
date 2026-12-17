@@ -86,7 +86,7 @@ mod tests;
 
 use serde::{Deserialize, Serialize};
 
-use crate::canon::{CanonicalPath, NETWORK_VOLUME_PREFIX, fold, looks_like_short_name};
+use crate::canon::{CanonicalPath, NETWORK_VOLUME_PREFIX, looks_like_short_name};
 
 pub use locations::SystemLocations;
 
@@ -423,7 +423,13 @@ impl Denylist {
 
     /// Looks up one canonical path.
     pub fn decide(&self, path: &CanonicalPath) -> DenyDecision {
-        match self.denial(path) {
+        self.decide_folded(&path.folded())
+    }
+
+    /// Like [`decide`](Self::decide) for an already folded path ([`CanonicalPath::folded`]);
+    /// bulk classification builds folded paths incrementally and calls this.
+    pub fn decide_folded(&self, folded: &str) -> DenyDecision {
+        match self.denial(folded) {
             Ok(None) => DenyDecision::Allowed,
             Ok(Some(e)) => DenyDecision::Exception(e),
             Err(r) => DenyDecision::Denied(r),
@@ -459,41 +465,90 @@ impl Denylist {
         out.unwrap_or(DenyDecision::Denied(DenyReason::NoKnownName))
     }
 
+    /// Denial of a whole subtree, for bulk classification: `Some(reason)` if the folder with
+    /// folded path `folded` is denied **and every path below it is denied too**, so a caller
+    /// may mark the subtree `Keep` without looking at each path. `None` if the folder is not
+    /// denied or some path below it might not be (exceptions, protected locations nested
+    /// inside, entries denied only as entries). Conservative: `None` is always correct.
+    ///
+    /// Paths below the folder may be denied for a different, more specific reason (e.g.
+    /// `$Recycle.Bin` inside `Program Files`); the folder's reason is returned.
+    pub fn subtree_denied(&self, folded: &str) -> Option<DenyReason> {
+        use DenyReason as R;
+        let reason = self.denial(folded).err()?;
+        let f = folded;
+        // No path below `f` can be inside the current profile (which escapes the
+        // "outside the current profile" and "other profiles" denials).
+        let profile_not_below = || self.current_profile.as_deref().is_none_or(|c| !under(c, f));
+        let uniform = match reason {
+            // Entries denied only as entries, or folders denied because of something inside.
+            R::VolumeRoot
+            | R::PagingFile
+            | R::BootVolumeRootEntry
+            | R::ProfileFolder
+            | R::ContainsProtected
+            | R::NoKnownName => false,
+            // Decided by the volume or by a component every descendant shares.
+            R::NetworkLocation
+            | R::UnknownVolume
+            | R::RecycleBin
+            | R::SystemVolumeInformation
+            | R::NtfsMetafile
+            | R::SystemFolder
+            | R::BootFolder => true,
+            R::SystemLocationsUnknown => {
+                let volume = f.split_once('/').map_or(f, |(v, _)| v);
+                self.lockdown == Lockdown::All
+                    || (self.boot_volume_denied && volume == self.boot_volume)
+                    || profile_not_below()
+            }
+            R::OtherUserProfile | R::UnresolvedShortName => profile_not_below(),
+            // Protected subtrees: uniform unless an exception overlaps the folder.
+            R::SystemRoot | R::ProgramFiles | R::ProgramData => {
+                profile_not_below()
+                    && !self
+                        .exceptions
+                        .iter()
+                        .any(|e| under(&e.folded, f) || under(f, &e.folded))
+            }
+        };
+        uniform.then_some(reason)
+    }
+
     /// `Err(reason)` if denied, `Ok(Some(exception))` if lifted, `Ok(None)` if allowed.
-    fn denial(&self, path: &CanonicalPath) -> Result<Option<DenyException>, DenyReason> {
+    fn denial(&self, f: &str) -> Result<Option<DenyException>, DenyReason> {
         use DenyReason as R;
         if self.lockdown == Lockdown::All {
             return Err(R::SystemLocationsUnknown);
         }
-        let volume = path.volume();
+        // `f` is `CanonicalPath::folded()`: volume keys never contain `/`.
+        let (volume, rel) = f.split_once('/').unwrap_or((f, ""));
         if volume.starts_with(NETWORK_VOLUME_PREFIX) {
             return Err(R::NetworkLocation);
         }
         if !(volume.starts_with('{') && volume.ends_with('}')) {
             return Err(R::UnknownVolume);
         }
-        if path.is_volume_root() {
+        // Components are already folded (folding the whole `rel` equals folding each
+        // component: `/` is neither cased nor case-ignorable).
+        let comps: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        if comps.is_empty() {
             return Err(R::VolumeRoot);
         }
-        let f = path.folded();
         if self.lockdown == Lockdown::OutsideCurrentProfile
-            && !self
-                .current_profile
-                .as_deref()
-                .is_some_and(|c| under(&f, c))
+            && !self.current_profile.as_deref().is_some_and(|c| under(f, c))
         {
             return Err(R::SystemLocationsUnknown);
         }
 
-        let comps: Vec<String> = path.components().map(fold).collect();
-        let first = comps[0].as_str();
+        let first = comps[0];
         let depth = comps.len();
 
         // Fixed names on every volume.
-        if RECYCLE_BIN_NAMES.contains(&first) || comps.iter().any(|c| c == "$recycle.bin") {
+        if RECYCLE_BIN_NAMES.contains(&first) || comps.contains(&"$recycle.bin") {
             return Err(R::RecycleBin);
         }
-        if comps.iter().any(|c| c == SVI) {
+        if comps.contains(&SVI) {
             return Err(R::SystemVolumeInformation);
         }
         if first.starts_with('$') {
@@ -522,11 +577,8 @@ impl Denylist {
 
         // Other users' profiles.
         if let Some(root) = &self.profiles_root
-            && strictly_under(&f, root)
-            && !self
-                .current_profile
-                .as_deref()
-                .is_some_and(|c| under(&f, c))
+            && strictly_under(f, root)
+            && !self.current_profile.as_deref().is_some_and(|c| under(f, c))
         {
             // The first component below the profiles folder.
             let child = f[root.len()..].trim_start_matches('/');
@@ -536,38 +588,34 @@ impl Denylist {
             }
             return Err(R::OtherUserProfile);
         }
-        if let Some(s) = self.hard.iter().find(|s| under(&f, &s.folded)) {
+        if let Some(s) = self.hard.iter().find(|s| under(f, &s.folded)) {
             return Err(s.reason);
         }
 
         // %SystemRoot% / ProgramData and the default system folders.
-        let soft = self.soft.iter().find(|s| under(&f, &s.folded));
+        let soft = self.soft.iter().find(|s| under(f, &s.folded));
 
         // Folders containing protected locations (never lifted by an exception).
-        if self.anchors.iter().any(|a| strictly_under(a, &f)) {
+        if self.anchors.iter().any(|a| strictly_under(a, f)) {
             return Err(soft.map_or(R::ContainsProtected, |s| s.reason));
         }
 
         if let Some(s) = soft {
             if s.liftable
                 && let Some(e) = self.exceptions.iter().find(|e| match e.scope {
-                    Scope::Contents => strictly_under(&f, &e.folded),
+                    Scope::Contents => strictly_under(f, &e.folded),
                     Scope::File => f == e.folded,
                 })
             {
                 // An exception never lifts a denial from another, non-liftable subtree.
-                if !self
-                    .soft
-                    .iter()
-                    .any(|o| !o.liftable && under(&f, &o.folded))
-                {
+                if !self.soft.iter().any(|o| !o.liftable && under(f, &o.folded)) {
                     return Ok(Some(e.id));
                 }
             }
             return Err(s.reason);
         }
 
-        if self.profile_folders.contains(&f) {
+        if self.profile_folders.iter().any(|p| p == f) {
             return Err(R::ProfileFolder);
         }
         if on_boot && depth == 1 {

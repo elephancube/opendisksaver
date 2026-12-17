@@ -14,6 +14,7 @@ ods-ipc = { path = "../ods-ipc" }
 ods-mft = { path = "../ods-mft" }
 rayon = { workspace = true }
 tracing = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = { workspace = true }

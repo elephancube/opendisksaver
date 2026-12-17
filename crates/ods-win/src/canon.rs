@@ -164,7 +164,7 @@ fn ascii_lower(c: u16) -> u16 {
     }
 }
 
-fn lossy(s: &[u16]) -> String {
+pub(crate) fn lossy(s: &[u16]) -> String {
     String::from_utf16_lossy(s)
 }
 
@@ -284,7 +284,7 @@ fn split_guid_path(s: &str) -> Option<(String, String)> {
 // OS resolution
 // ---------------------------------------------------------------------------------------------
 
-fn nul(p: &[u16]) -> Vec<u16> {
+pub(crate) fn nul(p: &[u16]) -> Vec<u16> {
     let mut v = p.to_vec();
     v.push(0);
     v
@@ -422,7 +422,7 @@ fn resolve_existing(p: &[u16], follow: bool) -> Result<CanonicalPath, CanonError
     }
 }
 
-fn wide_buf_string(buf: &[u16]) -> Vec<u16> {
+pub(crate) fn wide_buf_string(buf: &[u16]) -> Vec<u16> {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     buf[..end].to_vec()
 }
@@ -491,6 +491,21 @@ pub fn canonicalize(path: &Path) -> Result<CanonicalPath, CanonError> {
             ))
         }
     }
+}
+
+/// Like [`canonicalize`], but a junction, symlink or mount point in the **last** component is
+/// followed too: the canonical path of the folder the link points to. Used for sync roots,
+/// which may be registered under a junction (e.g. `Dropbox (個人用)`) while a scan, which
+/// never follows links, finds their files under the real path. Cloud placeholders are never
+/// opened through. Falls back to [`canonicalize`] when the target cannot be opened.
+pub fn canonicalize_target(path: &Path) -> Result<CanonicalPath, CanonError> {
+    let lexical = canonicalize(path)?;
+    if lexical.volume().starts_with(NETWORK_VOLUME_PREFIX) {
+        return Ok(lexical);
+    }
+    let parsed = parse(path)?;
+    let full = join_wide(root_wide(&parsed.root), &parsed.comps);
+    Ok(resolve_existing(&full, true).unwrap_or(lexical))
 }
 
 fn append(mut base: CanonicalPath, tail: &[Vec<u16>]) -> CanonicalPath {
@@ -628,7 +643,7 @@ fn temp_dir() -> Option<CanonicalPath> {
 }
 
 /// RAII registry key.
-struct Key(HKEY);
+pub(crate) struct Key(pub(crate) HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -638,7 +653,11 @@ impl Drop for Key {
 }
 
 /// A `REG_SZ` / `REG_EXPAND_SZ` value (environment strings expanded), `Ok(None)` if absent.
-fn reg_string(key: &Key, subkey: Option<&[u16]>, value: &str) -> Result<Option<PathBuf>, u32> {
+pub(crate) fn reg_string(
+    key: &Key,
+    subkey: Option<&[u16]>,
+    value: &str,
+) -> Result<Option<PathBuf>, u32> {
     let value = HSTRING::from(value);
     let sub = subkey.map(nul);
     let sub_p = sub.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
@@ -730,7 +749,7 @@ fn read_profile_list() -> Result<ProfileList, u32> {
     })
 }
 
-fn current_user_sid() -> Option<String> {
+pub(crate) fn current_user_sid() -> Option<String> {
     // SAFETY: no arguments.
     let pid = unsafe { GetCurrentProcessId() };
     let h = crate::mft_pipe::process::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;

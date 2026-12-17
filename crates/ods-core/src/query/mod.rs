@@ -101,6 +101,9 @@ pub struct NodeRow {
     pub online_only: bool,
     /// Has at least one child row.
     pub has_children: bool,
+    /// Verdict, when the scan has been classified (filled by the caller from a
+    /// [`Classification`](crate::verdict::Classification)).
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// A page of rows.
@@ -155,6 +158,8 @@ pub struct NodeDetails {
     pub accessed: Option<i64>,
     /// Hardlink count when the scanner recorded it.
     pub link_count: Option<u32>,
+    /// Verdict and reason, when the scan has been classified (filled by the caller).
+    pub verdict: Option<crate::verdict::VerdictInfo>,
 }
 
 fn check(tree: &AggregatedTree, node: NodeId) -> Result<(), QueryError> {
@@ -206,6 +211,7 @@ fn row(tree: &AggregatedTree, id: NodeId) -> NodeRow {
         cloud: t.reparse_tag(id).is_cloud() || folded.is_some_and(|x| x.cloud_bytes > 0),
         online_only: f.contains(NodeFlags::ONLINE_ONLY),
         has_children: tree.child_count(id) > 0,
+        verdict: None,
     }
 }
 
@@ -357,5 +363,6 @@ pub fn node_details(tree: &AggregatedTree, node: NodeId) -> Result<NodeDetails, 
         modified: filetime_to_unix_ms(times.modified),
         accessed: filetime_to_unix_ms(times.accessed),
         link_count: t.link_count(node),
+        verdict: None,
     })
 }
