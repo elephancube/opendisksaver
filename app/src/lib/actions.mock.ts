@@ -1,14 +1,22 @@
 import type {
   Api,
+  Excluded,
   ExecutionSummary,
   ItemResult,
   PreviewHandle,
   PreviewRow,
   PreviewSummary,
   Selection,
+  VolumeBin,
 } from './api';
 
-/** Browser mock of the Recycle Bin action: every selection becomes one recyclable item. */
+/**
+ * Browser mock of the Recycle Bin action with a realistic mix. Selecting by node id:
+ * 2 is a protected system folder (excluded), 1 is an Unclassified folder (manual pick),
+ * 12 is on a drive that has no Recycle Bin (offers permanent deletion), everything else
+ * is recyclable. Every selected rule adds one 1,200-file item (so the bulk confirmation
+ * shows up). Execution follows `actionMockControl.dryRun`.
+ */
 type ActionsApi = Pick<
   Api,
   | 'actionPreview'
@@ -19,40 +27,118 @@ type ActionsApi = Pick<
   | 'actionResultItems'
 >;
 
+/** Test / mock hooks. */
+export const actionMockControl = { dryRun: false };
+
 const MB = 1024 ** 2;
+const GB = 1024 ** 3;
 
 interface MockPreview {
   rows: PreviewRow[];
+  excluded: Excluded[];
   summary: PreviewSummary;
   results: ItemResult[] | null;
 }
 
 const previews = new Map<number, MockPreview>();
 let nextId = 0;
+let cancelled = false;
 
-function summaryOf(rows: PreviewRow[], excluded: number): PreviewSummary {
-  const logical = rows.reduce((a, r) => a + r.logical, 0);
-  const files = rows.reduce((a, r) => a + r.files, 0);
+const binC: VolumeBin = {
+  volume: 'c:',
+  drive: 'fixed',
+  volumeSize: 500 * GB,
+  nukeOnDelete: false,
+  capacity: 50 * GB,
+  capacitySource: 'volume',
+  used: 12 * GB,
+  binDirLen: 40,
+};
+const binD: VolumeBin = {
+  volume: 'd:',
+  drive: 'removable',
+  volumeSize: 64 * GB,
+  nukeOnDelete: false,
+  capacity: null,
+  capacitySource: 'unknown',
+  used: null,
+  binDirLen: null,
+};
+
+function summaryOf(rows: PreviewRow[], excluded: Excluded[], dryRun: boolean): PreviewSummary {
+  const sum = (f: (r: PreviewRow) => number, list = rows) => list.reduce((a, r) => a + f(r), 0);
+  const bad = rows.filter((r) => r.recyclability.kind === 'notRecyclable');
+  const good = rows.filter((r) => r.recyclability.kind === 'recyclable');
+  const files = sum((r) => r.files);
+  const logical = sum((r) => r.logical);
+  const manual = rows.filter((r) => r.verdict === 'review' || r.verdict === 'unclassified');
+  const hardlinked = rows.filter((r) => r.hardlinked).length;
+  const reasons = new Map<string, number>();
+  for (const x of excluded) reasons.set(x.reason, (reasons.get(x.reason) ?? 0) + 1);
+  const warnings: PreviewSummary['warnings'] = [];
+  if (dryRun) warnings.push({ kind: 'dryRun' });
+  if (rows.length === 0) warnings.push({ kind: 'nothingToAct' });
+  if (bad.length > 0) {
+    warnings.push({
+      kind: 'notRecyclable',
+      items: bad.length,
+      logical: sum((r) => r.logical, bad),
+    });
+    warnings.push({ kind: 'permanentDeleteIrreversible' });
+  }
+  if (hardlinked > 0) warnings.push({ kind: 'hardlinks', items: hardlinked });
+  if (manual.length > 0) warnings.push({ kind: 'manualPicks', items: manual.length });
+  if (good.length > 0) warnings.push({ kind: 'recycleFreesAfterEmptying' });
+  const volumes: PreviewSummary['volumes'] = [];
+  if (good.length > 0) {
+    volumes.push({
+      bin: binC,
+      items: good.length,
+      recyclableItems: good.length,
+      recyclableBytes: sum((r) => r.logical, good),
+      overflowItems: 0,
+      overflowBytes: 0,
+      otherItems: 0,
+      otherBytes: 0,
+    });
+  }
+  if (bad.length > 0) {
+    volumes.push({
+      bin: binD,
+      items: bad.length,
+      recyclableItems: 0,
+      recyclableBytes: 0,
+      overflowItems: 0,
+      overflowBytes: 0,
+      otherItems: bad.length,
+      otherBytes: sum((r) => r.logical, bad),
+    });
+  }
   return {
-    dryRun: false,
+    dryRun,
     items: rows.length,
     files,
     dirs: rows.filter((r) => r.isDir).length,
     logical,
-    allocated: logical,
-    recyclableItems: rows.length,
-    recyclableLogical: logical,
-    freedWhenEmptied: logical,
-    notRecyclableItems: 0,
-    notRecyclableLogical: 0,
-    freedIfDeletedPermanently: 0,
-    notRecyclableByReason: [],
+    allocated: sum((r) => r.allocated),
+    recyclableItems: good.length,
+    recyclableLogical: sum((r) => r.logical, good),
+    freedWhenEmptied: sum((r) => r.freed, good),
+    notRecyclableItems: bad.length,
+    notRecyclableLogical: sum((r) => r.logical, bad),
+    freedIfDeletedPermanently: sum((r) => r.freed, bad),
+    notRecyclableByReason:
+      bad.length > 0
+        ? [{ reason: 'removable', items: bad.length, logical: sum((r) => r.logical, bad) }]
+        : [],
     merged: 0,
-    excluded,
-    excludedByReason: excluded > 0 ? [{ reason: 'needsManualSelection', items: excluded }] : [],
-    volumes: [],
-    warnings:
-      rows.length > 0 ? [{ kind: 'recycleFreesAfterEmptying' }] : [{ kind: 'nothingToAct' }],
+    excluded: excluded.length,
+    excludedByReason: [...reasons].map(([reason, items]) => ({
+      reason: reason as Excluded['reason'],
+      items,
+    })),
+    volumes,
+    warnings,
     bulk:
       files > 1000
         ? {
@@ -60,14 +146,14 @@ function summaryOf(rows: PreviewRow[], excluded: number): PreviewSummary {
             files,
             logical,
             countThreshold: 1000,
-            bytesThreshold: 10 * 1024 ** 3,
+            bytesThreshold: 10 * GB,
             countExceeded: true,
             bytesExceeded: false,
           }
         : null,
-    permanentDeleteOffered: false,
-    hardlinkedItems: 0,
-    manualReviewItems: 0,
+    permanentDeleteOffered: bad.length > 0,
+    hardlinkedItems: hardlinked,
+    manualReviewItems: manual.length,
   };
 }
 
@@ -79,84 +165,167 @@ function stale() {
   return Promise.reject({ code: 'actions.stale', params: {} });
 }
 
+function rowOf(node: number): PreviewRow {
+  const bad = node === 12;
+  return {
+    node,
+    path: `${bad ? 'D:\\work' : 'C:\\Users\\Me'}\\item-${node}`,
+    isDir: node !== 5,
+    verdict: node === 1 ? 'unclassified' : 'safeToDelete',
+    logical: 10 * MB,
+    allocated: 12 * MB,
+    freed: node === 7 ? 0 : 12 * MB,
+    files: 3,
+    recyclability: bad ? { kind: 'notRecyclable', reason: 'removable' } : { kind: 'recyclable' },
+    hardlinked: node === 7,
+  };
+}
+
 export const actionsMock: ActionsApi = {
   actionPreview(_scanId, selection: Selection) {
-    const rows: PreviewRow[] = selection.nodes.map((node) => ({
-      node,
-      path: `C:\\Users\\Me\\item-${node}`,
-      isDir: true,
-      verdict: 'safeToDelete',
-      logical: 10 * MB,
-      allocated: 10 * MB,
-      freed: 10 * MB,
-      files: 3,
-      recyclability: { kind: 'recyclable' },
-      hardlinked: false,
-    }));
+    const rows: PreviewRow[] = [];
+    const excluded: Excluded[] = [];
+    for (const node of selection.nodes) {
+      if (node === 2) {
+        excluded.push({
+          node,
+          path: 'C:\\Windows',
+          reason: 'denied',
+          deny: 'systemRoot',
+          blocker: null,
+        });
+      } else rows.push(rowOf(node));
+    }
+    selection.rules.forEach((rule, i) => {
+      rows.push({
+        node: 1000 + i,
+        path: `C:\\Users\\Me\\project-${i}\\node_modules`,
+        isDir: true,
+        verdict: 'safeToDelete',
+        logical: 3 * GB,
+        allocated: 3 * GB,
+        freed: 3 * GB,
+        files: 1200,
+        recyclability: { kind: 'recyclable' },
+        hardlinked: false,
+      });
+      void rule;
+    });
     const id = ++nextId;
-    const summary = summaryOf(rows, selection.rules.length);
-    previews.set(id, { rows, summary, results: null });
+    const summary = summaryOf(rows, excluded, actionMockControl.dryRun);
+    previews.set(id, { rows, excluded, summary, results: null });
     return Promise.resolve<PreviewHandle>({ previewId: id, summary: structuredClone(summary) });
   },
-  actionPreviewItems(previewId, _filter, offset, limit) {
+  actionPreviewItems(previewId, filter, offset, limit) {
     const p = previews.get(previewId);
-    return p ? Promise.resolve(page(p.rows, offset, limit)) : stale();
+    if (!p) return stale();
+    const rows = p.rows.filter(
+      (r) =>
+        filter === 'all' || (filter === 'recyclable') === (r.recyclability.kind === 'recyclable'),
+    );
+    return Promise.resolve(page(rows, offset, limit));
   },
-  actionPreviewExcluded(previewId, offset) {
-    return previews.has(previewId) ? Promise.resolve(page([], offset, 0)) : stale();
+  actionPreviewExcluded(previewId, offset, limit) {
+    const p = previews.get(previewId);
+    return p ? Promise.resolve(page(p.excluded, offset, limit)) : stale();
   },
-  actionExecute(previewId, _typed, _permanent, onEvent) {
+  actionExecute(previewId, typed, permanent, onEvent) {
     const p = previews.get(previewId);
     if (!p || p.results) return stale();
-    const results: ItemResult[] = p.rows.map((r) => ({
-      node: r.node,
-      path: r.path,
-      isDir: r.isDir,
-      action: 'recycle',
-      outcome: { status: 'simulated' },
-      journaled: true,
-      logical: r.logical,
-      freed: r.freed,
-    }));
+    if (p.summary.bulk && typed !== p.summary.bulk.expected) {
+      return Promise.reject({ code: 'actions.confirmationMismatch', params: {} });
+    }
+    const dryRun = p.summary.dryRun;
+    cancelled = false;
+    const results: ItemResult[] = p.rows.map((r) => {
+      const bad = r.recyclability.kind === 'notRecyclable';
+      return {
+        node: r.node,
+        path: r.path,
+        isDir: r.isDir,
+        action: bad && permanent ? 'permanentDelete' : 'recycle',
+        outcome:
+          bad && !permanent
+            ? { status: 'skipped', reason: 'notRecyclable' }
+            : dryRun
+              ? { status: 'simulated' }
+              : { status: 'succeeded', recycleId: bad ? null : `$R${r.node}` },
+        journaled: !(bad && !permanent),
+        logical: r.logical,
+        freed: r.freed,
+      };
+    });
     p.results = results;
-    const tally = (n: number) => ({ items: n, logical: n * 10 * MB, freed: n * 10 * MB });
+    const sel = (status: string) => results.filter((r) => r.outcome.status === status);
+    const tally = (list: ItemResult[]) => ({
+      items: list.length,
+      logical: list.reduce((a, r) => a + r.logical, 0),
+      freed: list.reduce((a, r) => a + r.freed, 0),
+    });
+    const skipped = sel('skipped');
     const summary: ExecutionSummary = {
-      operation: null,
-      dryRun: true,
+      operation: dryRun ? null : 'mock-op-1',
+      dryRun,
       status: results.length > 0 ? 'completed' : 'nothingToDo',
       stop: null,
-      succeeded: tally(0),
-      deletedPermanently: tally(0),
-      simulated: tally(results.length),
-      skipped: tally(0),
-      failed: tally(0),
-      notRun: tally(0),
-      skippedByReason: [],
-      space: [],
-      recycledNeedsEmptying: results.length > 0,
+      succeeded: tally(sel('succeeded')),
+      deletedPermanently: tally(results.filter((r) => r.action === 'permanentDelete')),
+      simulated: tally(sel('simulated')),
+      skipped: tally(skipped),
+      failed: tally([]),
+      notRun: tally([]),
+      skippedByReason:
+        skipped.length > 0
+          ? [
+              {
+                reason: 'notRecyclable',
+                items: skipped.length,
+                logical: skipped.reduce((a, r) => a + r.logical, 0),
+              },
+            ]
+          : [],
+      space: dryRun
+        ? []
+        : [
+            { volume: 'c:', before: 40 * GB, after: 40 * GB },
+            { volume: 'd:', before: null, after: null },
+          ],
+      recycledNeedsEmptying: results.some((r) => r.action === 'recycle'),
       journalComplete: true,
     };
-    setTimeout(() => {
+    const batches = 3;
+    const total = results.length;
+    let batch = 0;
+    const tick = () => {
+      batch++;
+      const done = cancelled ? total : Math.ceil((total * batch) / batches);
       onEvent({
         kind: 'progress',
         progress: {
-          batch: 1,
-          batches: 1,
-          done: results.length,
-          total: results.length,
-          succeeded: 0,
-          simulated: results.length,
+          batch,
+          batches,
+          done,
+          total,
+          succeeded: dryRun ? 0 : done,
+          simulated: dryRun ? done : 0,
           skipped: 0,
           failed: 0,
         },
       });
-      onEvent({ kind: 'finished', summary });
-    }, 0);
+      if (batch >= batches || cancelled) onEvent({ kind: 'finished', summary });
+      else setTimeout(tick, 400);
+    };
+    setTimeout(tick, 0);
     return Promise.resolve();
   },
-  actionCancel: () => Promise.resolve(),
-  actionResultItems(previewId, _filter, offset, limit) {
+  actionCancel() {
+    cancelled = true;
+    return Promise.resolve();
+  },
+  actionResultItems(previewId, filter, offset, limit) {
     const p = previews.get(previewId);
-    return p?.results ? Promise.resolve(page(p.results, offset, limit)) : stale();
+    if (!p?.results) return stale();
+    const rows = p.results.filter((r) => filter === 'all' || r.outcome.status === filter);
+    return Promise.resolve(page(rows, offset, limit));
   },
 };

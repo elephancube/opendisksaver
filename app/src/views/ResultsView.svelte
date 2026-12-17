@@ -1,5 +1,5 @@
 <script lang="ts">
-  import ActionDialog from '../components/ActionDialog.svelte';
+  import ActionPreview from '../components/ActionPreview.svelte';
   import Breadcrumbs from '../components/Breadcrumbs.svelte';
   import FolderTree from '../components/FolderTree.svelte';
   import FallbackNotice from '../components/FallbackNotice.svelte';
@@ -84,7 +84,7 @@
       </button>
     </div>
     {#if actionOpen}
-      <ActionDialog onclose={() => (actionOpen = false)} />
+      <ActionPreview onclose={() => (actionOpen = false)} />
     {/if}
     <div class="panes">
       <div class="tree-pane"><FolderTree /></div>

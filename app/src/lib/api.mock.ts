@@ -8,7 +8,7 @@ import type {
   VerdictSummary,
   VolumeEntry,
 } from './api';
-import { actionsMock } from './actions.mock';
+import { actionMockControl, actionsMock } from './actions.mock';
 import { historyMock } from './history.mock';
 
 const GB = 1024 ** 3;
@@ -105,6 +105,26 @@ const ruleGroups: RuleGroup[] = [
     descriptionJa: 'npm のパッケージ（npm install で再取得）',
     tally: tally(1200, 3 * GB),
     folderCount: 2,
+  },
+  {
+    ruleId: 'browser.cache',
+    verdict: 'safeToDelete',
+    risk: 'medium',
+    regenerable: true,
+    descriptionEn: 'Browser caches (rebuilt as pages are visited)',
+    descriptionJa: 'ブラウザーのキャッシュ（閲覧すると再作成）',
+    tally: tally(3000, 1 * GB),
+    folderCount: 1,
+  },
+  {
+    ruleId: 'review.old_large',
+    verdict: 'review',
+    risk: 'high',
+    regenerable: false,
+    descriptionEn: 'Large files not changed for a year',
+    descriptionJa: '1年以上更新されていない大きなファイル',
+    tally: tally(4, 6 * GB),
+    folderCount: 1,
   },
 ];
 
@@ -213,16 +233,24 @@ export const mockApi: Api = {
   getDefaultSettings: () => Promise.resolve(settingsView(defaultSettings)),
   updateSettings(settings) {
     storedSettings = structuredClone(settings);
+    actionMockControl.dryRun = settings.dry_run;
     return Promise.resolve(settingsView(storedSettings));
   },
   getVerdictSummary: () => Promise.resolve(structuredClone(verdictSummary)),
   getRuleGroups: () => Promise.resolve(structuredClone(ruleGroups)),
-  getRuleFolders: (_scanId, _ruleId, offset, limit) => {
-    const items = [
-      { node: 1, path: 'C:\\Users\\Me\\a\\node_modules', tally: tally(800, 2 * GB) },
-      { node: 2, path: 'C:\\Users\\Me\\b\\node_modules', tally: tally(400, 1 * GB) },
-    ];
-    return Promise.resolve({ items: items.slice(offset, offset + limit), total: 2, offset });
+  getRuleFolders: (_scanId, ruleId, offset, limit) => {
+    const items =
+      ruleId === 'dev.node_modules'
+        ? [
+            { node: 11, path: 'C:\\Users\\Me\\a\\node_modules', tally: tally(800, 2 * GB) },
+            { node: 12, path: 'D:\\work\\b\\node_modules', tally: tally(400, 1 * GB) },
+          ]
+        : [{ node: 13, path: 'C:\\Users\\Me\\Videos\\old', tally: tally(4, 6 * GB) }];
+    return Promise.resolve({
+      items: items.slice(offset, offset + limit),
+      total: items.length,
+      offset,
+    });
   },
   getBreadcrumbs: (_scanId, node) =>
     Promise.resolve([

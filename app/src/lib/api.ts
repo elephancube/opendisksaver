@@ -72,6 +72,8 @@ export type { ExecutionSummary } from './bindings/ExecutionSummary';
 export type { ExecProgress } from './bindings/ExecProgress';
 export type { PreviewSummary } from './bindings/PreviewSummary';
 export type { PreviewWarning } from './bindings/PreviewWarning';
+export type { NotRecyclableReason } from './bindings/NotRecyclableReason';
+export type { VolumeBin } from './bindings/VolumeBin';
 
 /**
  * Backend API. Rejections are `{ code, params }` objects (see `errors.ts`); `scan.stale`
