@@ -4,10 +4,12 @@ import { mockApi } from './api.mock';
 import {
   canUndo,
   endKey,
+  failureMessage,
   hexCode,
   interruptedTotals,
   outcomeCounts,
   outcomeKey,
+  permanentInMixed,
   reasonMessage,
   restoreStatusMessage,
   restoreTally,
@@ -32,7 +34,41 @@ const op = (over: Partial<OperationSummary> = {}): OperationSummary => ({
   notRun: zero,
   pending: zero,
   restorable: 2,
+  deletedPermanently: zero,
+  deletedNotRecycled: zero,
   ...over,
+});
+
+describe('failures and permanent deletions', () => {
+  it('shows a short, path-free failure text with the code', () => {
+    const m = failureMessage(0x80070020, 'inUse');
+    expect(m.key).toBe('failure.inUse');
+    expect(translate('en', m.key, m.params)).toContain('0x80070020');
+    // Unknown or missing message: the code only.
+    expect(failureMessage(5, 'something new').key).toBe('history.reason.failed');
+    expect(failureMessage(5, null).key).toBe('history.reason.failed');
+    expect(reasonMessage({ status: 'failed', code: 5, message: 'shellPathMismatch' })?.key).toBe(
+      'failure.shellPathMismatch',
+    );
+  });
+  it('flags items Windows deleted instead of recycling', () => {
+    expect(
+      reasonMessage({ status: 'succeeded', recycleId: null, deletedNotRecycled: true })?.key,
+    ).toBe('history.reason.deletedNotRecycled');
+    expect(reasonMessage({ status: 'succeeded', recycleId: 'x' })).toBeNull();
+    expect(reasonMessage({ status: 'skipped', reason: 'identityChanged' })?.key).toBe(
+      'actions.skip.identityChanged',
+    );
+    expect(reasonMessage({ status: 'skipped', reason: 'pathChanged' })?.key).toBe(
+      'history.reason.pathChanged',
+    );
+  });
+  it('shows permanent deletions inside other operations', () => {
+    const two = { count: 2, bytes: 20 };
+    expect(permanentInMixed(op())).toBeNull();
+    expect(permanentInMixed(op({ deletedPermanently: two }))).toEqual(two);
+    expect(permanentInMixed(op({ kind: 'permanentDelete', deletedPermanently: two }))).toBeNull();
+  });
 });
 
 describe('history formatting', () => {

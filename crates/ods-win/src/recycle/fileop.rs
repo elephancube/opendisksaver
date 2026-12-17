@@ -42,19 +42,38 @@
 //! folder path length in the bin) and by a drive guard here (UNC paths, and drive letters that
 //! are not fixed or are `subst` aliases, which assessment cannot see because it works on
 //! canonical volumes).
+//!
+//! # Same item as re-validated
+//!
+//! - An item is queued only if the shell's file-system path of its `IShellItem` is the
+//!   requested path: the same key (`mapping::path_key`), or, when spelled differently (the
+//!   shell reports 8.3 aliases beyond `MAX_PATH`), the same object when both are opened
+//!   (requested path taken verbatim; same final path, file id and volume). The shell parses
+//!   names like Win32 does (`foo.` becomes `foo`, `CON` a device); such names are excluded at
+//!   selection, and this check makes sure no such alteration reaches the engine (the item
+//!   fails, nothing queued).
+//! - `PreDeleteItem` re-checks the identity of each top-level item right before the engine
+//!   moves it ([`ods_core::recycle::ItemIdentity`]: type, reparse tag, cloud markers, volume,
+//!   file id, size, last write time, final path). A changed item is refused and skipped; the
+//!   engine then cancels the rest of the operation, which is run again in a new operation
+//!   ("rounds", see `mapping`). The window left is between that check and the engine's
+//!   rename into the Recycle Bin (microseconds, same thread), and folder **contents** that
+//!   change after re-validation are recycled with the folder (they stay restorable).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ods_core::journal::Outcome;
-use ods_core::recycle::{BatchReport, StopReason};
+use ods_core::pipeline::{ObserveError, Revalidator, observe_skip_code};
+use ods_core::recycle::{BatchItem, BatchReport, ItemIdentity, StopReason};
 use ods_core::scan::CancelToken;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
     FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
-    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 
@@ -64,16 +83,11 @@ use super::mapping::{
 };
 use super::path::shell_parsing_name;
 
-/// Display name of a shell item (`SIGDN_FILESYSPATH`, else the desktop-absolute parsing name).
+/// File-system path of a shell item (`SIGDN_FILESYSPATH` only: an item without one is not a
+/// file-system item and is never queued).
 pub(crate) fn shell_item_name(item: &IShellItem) -> Option<String> {
-    [SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING]
-        .into_iter()
-        .find_map(|s| display_name(item, s))
-}
-
-fn display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
     // SAFETY: valid shell item; on success the returned string is CoTaskMemAlloc'ed.
-    let p = unsafe { item.GetDisplayName(sigdn) }.ok()?;
+    let p = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
     // SAFETY: NUL-terminated string returned above.
     let s = unsafe { p.to_string() }.ok();
     // SAFETY: freed exactly once, not used afterwards.
@@ -92,6 +106,8 @@ pub(crate) fn shell_item(path: &Path) -> windows::core::Result<IShellItem> {
 struct Sink {
     log: Mutex<SinkLog>,
     cancel: CancelToken,
+    /// Key of each queued top-level item → its path and the identity to re-check.
+    identities: HashMap<String, (PathBuf, ItemIdentity)>,
 }
 
 impl Sink {
@@ -195,6 +211,12 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             log.refusals.push((key, Refusal::Stopped));
             return refuse();
         }
+        if log.restart {
+            // An earlier item was refused as changed: the engine cancels the rest anyway;
+            // whatever it still announces is retried in the next round.
+            log.refusals.push((key, Refusal::Deferred));
+            return refuse();
+        }
         if dwflags & (TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) == 0 {
             tracing::warn!(
                 dwflags,
@@ -203,6 +225,28 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             log.stop = Some(StopReason::Refused);
             log.refusals.push((key, Refusal::NotRecyclable));
             return refuse();
+        }
+        // Last identity check of a top-level item, right before the engine moves it.
+        if let Some(k) = &key
+            && let Some((path, identity)) = self.identities.get(k)
+        {
+            let verdict = match crate::revalidate::WinRevalidator.observe(path) {
+                Ok(o) => identity.check(&o).err(),
+                Err(e) => match observe_skip_code(e) {
+                    Some(code) => Some(code),
+                    None => {
+                        log.stop = Some(StopReason::VolumeGone);
+                        log.refusals.push((key, Refusal::Stopped));
+                        return refuse();
+                    }
+                },
+            };
+            if let Some(code) = verdict {
+                tracing::info!(?code, "item changed since re-validation: skipped");
+                log.restart = true;
+                log.refusals.push((key, Refusal::Changed(code)));
+                return refuse();
+            }
         }
         Ok(())
     }
@@ -226,10 +270,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             "PostDeleteItem"
         );
         let mut log = self.lock();
+        let after_restart = log.restart;
         if is_volume_gone_hr(hrdelete.0) && log.stop.is_none() {
             log.stop = Some(StopReason::VolumeGone);
         }
-        if hrdelete.0 >= 0 && new_item.is_none() {
+        if hrdelete.0 >= 0 && new_item.is_none() && !after_restart {
             // "Done" without a Recycle Bin item: the engine did not recycle it (e.g.
             // COPYENGINE_S_NOT_HANDLED for a folder whose contents cannot be recycled; it then
             // falls back to deleting the contents one by one). Refuse everything from here on,
@@ -244,6 +289,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             source,
             hr: hrdelete.0,
             new_item,
+            after_restart,
         });
         Ok(())
     }
@@ -324,37 +370,133 @@ fn drive_has_recycle_bin(letter: char) -> bool {
 }
 
 /// Recycles `items` (STA thread only).
-pub(crate) fn recycle_batch(items: &[PathBuf], cancel: &CancelToken) -> BatchReport {
+pub(crate) fn recycle_batch(items: &[BatchItem], cancel: &CancelToken) -> BatchReport {
     recycle_batch_with(items, cancel, true, true)
 }
 
+/// HRESULT reported for an item whose shell path is not the requested path.
+const HR_PATH_MISMATCH: u32 = 0x8007_007B; // HRESULT_FROM_WIN32(ERROR_INVALID_NAME)
+
 /// [`recycle_batch`] with `FOF_WANTNUKEWARNING` and the drive guard optional: a test turns
 /// both off to exercise the sink's refusal on a real engine without its modal dialog.
+///
+/// Runs rounds (one `IFileOperation` each) until every item is settled: a round ends early
+/// when the sink refuses an item that changed, and the items it did not settle are run again.
 pub(crate) fn recycle_batch_with(
-    items: &[PathBuf],
+    items: &[BatchItem],
     cancel: &CancelToken,
     nuke_warning: bool,
     drive_guard: bool,
 ) -> BatchReport {
+    let mut results: Vec<Option<Outcome>> = vec![None; items.len()];
+    let mut stop = None;
+    loop {
+        let pending: Vec<usize> = (0..items.len()).filter(|&i| results[i].is_none()).collect();
+        if pending.is_empty() {
+            break;
+        }
+        let round: Vec<&BatchItem> = pending.iter().map(|&i| &items[i]).collect();
+        let (report, retry) = run_round(&round, cancel, nuke_warning, drive_guard);
+        let mut settled = false;
+        for (k, &i) in pending.iter().enumerate() {
+            if !retry[k] {
+                results[i] = Some(report.outcomes[k].clone());
+                settled = true;
+            }
+        }
+        if report.stop.is_some() || !settled {
+            stop = report.stop.or(Some(StopReason::Failed {
+                code: HR_NO_RESULT as u32,
+            }));
+            break;
+        }
+    }
+    let not_run = Outcome::NotRun {
+        reason: stop.map_or(ods_core::journal::NotRunReason::Aborted, |s| {
+            s.not_run_reason()
+        }),
+    };
+    BatchReport {
+        outcomes: results
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| not_run.clone()))
+            .collect(),
+        stop,
+    }
+}
+
+fn settled(report: BatchReport) -> (BatchReport, Vec<bool>) {
+    let n = report.outcomes.len();
+    (report, vec![false; n])
+}
+
+/// Prepares one item: the shell item, and its key if it is the requested path.
+fn prepare(path: &Path) -> Result<(IShellItem, String), Outcome> {
+    let si = shell_item(path).map_err(|e| failed(&e))?;
+    let Some(name) = shell_item_name(&si) else {
+        return Err(Outcome::Failed {
+            code: HR_NO_RESULT as u32,
+            message: Some("noShellPath".into()),
+        });
+    };
+    let key = path_key(&name);
+    if key != path_key(&path.to_string_lossy()) && !same_object(path, Path::new(&name)) {
+        // The shell parsed the path into another one (trailing dot or space, device name, …):
+        // never hand the engine anything but the re-validated item.
+        tracing::warn!("shell path differs from the requested path: not queued");
+        return Err(Outcome::Failed {
+            code: HR_PATH_MISMATCH,
+            message: Some("shellPathMismatch".into()),
+        });
+    }
+    Ok((si, key))
+}
+
+/// `true` if `requested` (taken verbatim) and the shell's path name the same object: same
+/// final path, file id and volume. The shell reports 8.3 aliases for paths longer than
+/// `MAX_PATH`, so different spellings are compared by what they open.
+fn same_object(requested: &Path, shell: &Path) -> bool {
+    let rv = crate::revalidate::WinRevalidator;
+    match (rv.observe(requested), rv.observe(shell)) {
+        (Ok(a), Ok(b)) => {
+            a.final_path.is_some()
+                && a.final_path.as_ref().map(|p| p.folded())
+                    == b.final_path.as_ref().map(|p| p.folded())
+                && a.fs_id.is_some()
+                && a.fs_id == b.fs_id
+                && a.volume_serial == b.volume_serial
+        }
+        _ => false,
+    }
+}
+
+/// One `IFileOperation` over `items`; returns the report and, per item, whether it must be
+/// retried in a new round.
+fn run_round(
+    items: &[&BatchItem],
+    cancel: &CancelToken,
+    nuke_warning: bool,
+    drive_guard: bool,
+) -> (BatchReport, Vec<bool>) {
     if items.is_empty() {
-        return BatchReport {
+        return settled(BatchReport {
             outcomes: Vec::new(),
             stop: None,
-        };
+        });
     }
     if cancel.is_cancelled() {
-        return BatchReport::not_run(items.len(), StopReason::Cancelled);
+        return settled(BatchReport::not_run(items.len(), StopReason::Cancelled));
     }
     // SAFETY: plain COM activation on an initialized STA.
     let op: IFileOperation = match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
         Ok(op) => op,
         Err(e) => {
-            return BatchReport::not_run(
+            return settled(BatchReport::not_run(
                 items.len(),
                 StopReason::Failed {
                     code: e.code().0 as u32,
                 },
-            );
+            ));
         }
     };
     let mut flags = FOFX_RECYCLEONDELETE
@@ -367,37 +509,21 @@ pub(crate) fn recycle_batch_with(
     }
     // SAFETY: valid interface; flags are plain values.
     if let Err(e) = unsafe { op.SetOperationFlags(flags) } {
-        return BatchReport::not_run(
+        return settled(BatchReport::not_run(
             items.len(),
             StopReason::Failed {
                 code: e.code().0 as u32,
             },
-        );
+        ));
     }
 
-    let sink = windows::core::ComObject::new(Sink {
-        log: Mutex::new(SinkLog::default()),
-        cancel: cancel.clone(),
-    });
-    let sink_if: IFileOperationProgressSink = sink.to_interface();
-    // SAFETY: valid interfaces; the cookie is released with Unadvise below.
-    let cookie = match unsafe { op.Advise(&sink_if) } {
-        Ok(c) => c,
-        Err(e) => {
-            return BatchReport::not_run(
-                items.len(),
-                StopReason::Failed {
-                    code: e.code().0 as u32,
-                },
-            );
-        }
-    };
-
     let mut prepared = Vec::with_capacity(items.len());
-    let mut queued = 0usize;
+    let mut shell_items = Vec::new();
+    let mut identities = HashMap::new();
     let mut volume_gone = false;
-    let mut drive_ok: std::collections::HashMap<char, bool> = std::collections::HashMap::new();
-    for path in items {
+    let mut drive_ok: HashMap<char, bool> = HashMap::new();
+    for it in items {
+        let path = &it.path;
         let no_bin = is_unc(path)
             || drive_letter(path).is_some_and(|letter| {
                 !*drive_ok
@@ -412,37 +538,30 @@ pub(crate) fn recycle_batch_with(
             }));
             continue;
         }
-        let p = match shell_item(path) {
-            Ok(si) => match shell_item_name(&si) {
-                Some(name) => {
-                    // SAFETY: valid interfaces; no per-item sink (the advised sink sees all).
-                    match unsafe { op.DeleteItem(&si, None) } {
-                        Ok(()) => {
-                            queued += 1;
-                            Prepared::Queued(path_key(&name))
-                        }
-                        Err(e) => Prepared::Done(failed(&e)),
-                    }
+        match prepare(path) {
+            Ok((si, key)) => {
+                if let Some(id) = &it.identity {
+                    identities
+                        .entry(key.clone())
+                        .or_insert_with(|| (path.clone(), id.clone()));
                 }
-                None => Prepared::Done(Outcome::Failed {
-                    code: HR_NO_RESULT as u32,
-                    message: Some("noShellPath".into()),
-                }),
-            },
-            Err(e) => {
-                if is_volume_gone_hr(e.code().0) {
+                shell_items.push(si);
+                prepared.push(Prepared::Queued(key));
+            }
+            Err(o) => {
+                if let Outcome::Failed { code, .. } = &o
+                    && is_volume_gone_hr(*code as i32)
+                {
                     volume_gone = true;
                 }
-                Prepared::Done(failed(&e))
+                prepared.push(Prepared::Done(o));
             }
-        };
-        prepared.push(p);
+        }
         if volume_gone {
             break;
         }
     }
-
-    let report = if volume_gone {
+    if volume_gone {
         // Nothing is executed: the volume of one item is gone (§10.3).
         let mut outcomes: Vec<Outcome> = prepared
             .into_iter()
@@ -459,11 +578,46 @@ pub(crate) fn recycle_batch_with(
                 reason: StopReason::VolumeGone.not_run_reason(),
             },
         );
-        BatchReport {
+        return settled(BatchReport {
             outcomes,
             stop: Some(StopReason::VolumeGone),
+        });
+    }
+
+    let sink = windows::core::ComObject::new(Sink {
+        log: Mutex::new(SinkLog::default()),
+        cancel: cancel.clone(),
+        identities,
+    });
+    let sink_if: IFileOperationProgressSink = sink.to_interface();
+    // SAFETY: valid interfaces; the cookie is released with Unadvise below.
+    let cookie = match unsafe { op.Advise(&sink_if) } {
+        Ok(c) => c,
+        Err(e) => {
+            return settled(BatchReport::not_run(
+                items.len(),
+                StopReason::Failed {
+                    code: e.code().0 as u32,
+                },
+            ));
         }
-    } else if queued == 0 {
+    };
+
+    // Queue in input order (the prepared shell items are in the order of `Queued` entries).
+    let mut si_iter = shell_items.into_iter();
+    let mut queued = 0usize;
+    for p in &mut prepared {
+        if let Prepared::Queued(_) = p {
+            let si = si_iter.next().expect("one shell item per queued entry");
+            // SAFETY: valid interfaces; no per-item sink (the advised sink sees all).
+            match unsafe { op.DeleteItem(&si, None) } {
+                Ok(()) => queued += 1,
+                Err(e) => *p = Prepared::Done(failed(&e)),
+            }
+        }
+    }
+
+    let result = if queued == 0 {
         map_outcomes(&prepared, &SinkLog::default(), Ok(()), &|_| false)
     } else {
         // SAFETY: valid interface; runs the queued deletes synchronously on this STA thread.
@@ -473,14 +627,16 @@ pub(crate) fn recycle_batch_with(
         }
         let log = sink.lock().clone();
         let gone = |i: usize| {
-            std::fs::symlink_metadata(&items[i])
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            matches!(
+                crate::revalidate::WinRevalidator.observe(&items[i].path),
+                Err(ObserveError::NotFound)
+            )
         };
         map_outcomes(&prepared, &log, perform, &gone)
     };
     // SAFETY: cookie from Advise above.
     let _ = unsafe { op.Unadvise(cookie) };
-    report
+    result
 }
 
 #[cfg(test)]
@@ -533,7 +689,7 @@ mod tests {
             std::fs::write(p, "keep me").unwrap();
         }
         let sta = StaThread::spawn("sink-test").unwrap();
-        let items = vec![a.clone(), base.join("tree"), b.clone()];
+        let items = ods_core::recycle::unchecked_items(&[a.clone(), base.join("tree"), b.clone()]);
         let report = sta
             .run(move || recycle_batch_with(&items, &CancelToken::new(), false, false))
             .unwrap();
@@ -543,7 +699,8 @@ mod tests {
             matches!(
                 o,
                 Outcome::Succeeded {
-                    recycle_id: Some(_)
+                    recycle_id: Some(_),
+                    ..
                 }
             )
         }) {

@@ -6,7 +6,8 @@
 //!   and records the Recycle Bin item of every success (module `fileop` documents the flags).
 //! - **Assessment facts**: drive type, `BitBucket` registry settings, policies and current
 //!   usage (module `bitbucket`).
-//! - **Permanent delete** (per-operation consent only): plain Win32 deletes (module `permanent`).
+//! - **Permanent delete** (per-operation consent only): handle-based deletes with the item's
+//!   identity checked on the handle (module `permanent`).
 //! - **Restore** (undo): rename of the `$R…` item back to its original path
 //!   (module `restore`).
 //!
@@ -16,7 +17,8 @@
 use std::path::{Path, PathBuf};
 
 use ods_core::recycle::{
-    BatchReport, PermanentDeleteConsent, RecycleBin, RestoreError, StopReason, VolumeBin,
+    BatchItem, BatchReport, PermanentDeleteConsent, RecycleBin, RestoreCheck, RestoreError,
+    StopReason, VolumeBin,
 };
 use ods_core::scan::CancelToken;
 
@@ -85,7 +87,7 @@ impl RecycleBin for WinRecycleBin {
             .unwrap_or_else(|_| VolumeBin::unknown(volume))
     }
 
-    fn recycle(&self, items: &[PathBuf], cancel: &CancelToken) -> BatchReport {
+    fn recycle(&self, items: &[BatchItem], cancel: &CancelToken) -> BatchReport {
         let owned = items.to_vec();
         let cancel = cancel.clone();
         self.sta
@@ -95,14 +97,19 @@ impl RecycleBin for WinRecycleBin {
 
     fn delete_permanently(
         &self,
-        items: &[PathBuf],
+        items: &[BatchItem],
         _consent: PermanentDeleteConsent,
         cancel: &CancelToken,
     ) -> BatchReport {
         permanent::delete_batch(items, cancel)
     }
 
-    fn restore(&self, recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreError> {
-        restore::restore(recycle_id, original)
+    fn restore(
+        &self,
+        recycle_id: &str,
+        original: &Path,
+        check: &RestoreCheck<'_>,
+    ) -> Result<PathBuf, RestoreError> {
+        restore::restore(recycle_id, original, check)
     }
 }

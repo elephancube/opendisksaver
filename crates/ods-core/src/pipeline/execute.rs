@@ -12,10 +12,14 @@ use super::{ActionJournal, BATCH_MAX_FILES, BATCH_MAX_ITEMS, ScanContext};
 use crate::canon::CanonicalPath;
 use crate::journal::{
     ActionKind, EndStatus, IntentItem, JournalError, NotRunReason, OperationId, Outcome,
+    failure_key,
 };
 use crate::model::NodeId;
 use crate::query::{MAX_PAGE, Page, path_of};
-use crate::recycle::{PermanentDeleteConsent, RecycleBin, RecycleCandidate, StopReason, assess};
+use crate::recycle::{
+    BatchItem, ItemIdentity, PermanentDeleteConsent, RecycleBin, RecycleCandidate, StopReason,
+    assess,
+};
 use crate::scan::CancelToken;
 
 /// `E_UNEXPECTED`: the executor returned a malformed report.
@@ -58,6 +62,10 @@ pub enum ExecuteError {
     /// Permanent deletion was requested but the preview did not offer it.
     #[error("permanent deletion was not offered")]
     PermanentDeleteNotOffered,
+    /// Sync-folder discovery was incomplete (some sources could not be read), so items in an
+    /// undetected sync folder could be among the selection: only dry runs may run (§9.5).
+    #[error("sync-folder discovery was incomplete")]
+    SyncDiscoveryIncomplete,
     /// The operation could not be started in the journal: nothing was executed.
     #[error("journal: {0}")]
     Journal(#[from] JournalError),
@@ -71,6 +79,7 @@ impl ExecuteError {
             Self::ConfirmationRequired => "actions.confirmationRequired",
             Self::ConfirmationMismatch => "actions.confirmationMismatch",
             Self::PermanentDeleteNotOffered => "actions.permanentNotOffered",
+            Self::SyncDiscoveryIncomplete => "actions.syncDiscoveryIncomplete",
             Self::Journal(_) => "actions.journalUnavailable",
         }
     }
@@ -92,6 +101,9 @@ pub fn check_execute(preview: &Preview, opts: &ExecuteOptions) -> Result<(), Exe
     }
     if opts.permanent_delete.is_some() && !preview.summary.permanent_delete_offered {
         return Err(ExecuteError::PermanentDeleteNotOffered);
+    }
+    if preview.summary.sync_discovery_incomplete && !(opts.dry_run || preview.summary.dry_run) {
+        return Err(ExecuteError::SyncDiscoveryIncomplete);
     }
     Ok(())
 }
@@ -217,6 +229,8 @@ pub struct SkipCount {
 pub struct SpaceChange {
     /// Volume key.
     pub volume: String,
+    /// Where the volume is mounted (the scan root, e.g. `C:\`), for display.
+    pub mount_path: Option<String>,
     /// Free bytes before the operation.
     pub before: Option<u64>,
     /// Free bytes after.
@@ -239,8 +253,12 @@ pub struct ExecutionSummary {
     pub stop: Option<StopCause>,
     /// Done (recycled or deleted).
     pub succeeded: Tally,
-    /// Of those, deleted permanently.
+    /// Of those, deleted permanently (permanent-delete items and recycle items the OS
+    /// deleted without putting them in the Recycle Bin).
     pub deleted_permanently: Tally,
+    /// Of those, recycle items the OS deleted without putting them in the Recycle Bin: they
+    /// cannot be restored (the UI warns).
+    pub deleted_not_recycled: Tally,
     /// Dry run: would have been done.
     pub simulated: Tally,
     /// Skipped (changed since the scan, not recyclable, …).
@@ -275,8 +293,8 @@ pub struct ItemResult {
     pub action: ActionKind,
     /// Outcome.
     pub outcome: Outcome,
-    /// Recorded in the journal (items skipped as not recyclable without consent, and items of
-    /// batches that never started, are not).
+    /// Recorded in the journal (items of batches that never started, or whose journal write
+    /// failed, are not).
     pub journaled: bool,
     /// Logical bytes.
     pub logical: u64,
@@ -347,13 +365,9 @@ impl ExecutionReport {
     }
 }
 
-/// The journal's text form of a canonical path: `\\?\Volume{…}\rel` for volume GUID keys.
+/// The journal's text form of a canonical path ([`CanonicalPath::journal_form`]).
 pub(crate) fn canonical_string(c: &CanonicalPath) -> String {
-    if c.volume().starts_with('{') {
-        format!(r"\\?\Volume{}\{}", c.volume(), c.rel().replace('/', "\\"))
-    } else {
-        format!("{}/{}", c.volume(), c.rel())
-    }
+    c.journal_form()
 }
 
 /// Splits item indices into batches of at most [`BATCH_MAX_ITEMS`] items and
@@ -433,7 +447,12 @@ pub fn execute(
     }
     check_execute(preview, opts)?;
     let dry_run = opts.dry_run || preview.summary.dry_run;
-    let serial = ctx.tree.volume().serial;
+    // Independent of the preview's flag: the scan's own discovery result.
+    if !dry_run && !ctx.classification.discovery_warnings().is_empty() {
+        return Err(ExecuteError::SyncDiscoveryIncomplete);
+    }
+    let volume = ctx.tree.volume();
+    let serial = volume.serial;
 
     let mut run = Run {
         preview,
@@ -450,32 +469,32 @@ pub fn execute(
         },
     };
 
-    // Non-recyclable items run only with consent, and only as permanent deletes.
+    // Non-recyclable items run only with consent, and only as permanent deletes; without
+    // consent they are journaled as skipped (a complete audit trail, §10.4).
     let mut recycle = Vec::new();
     let mut permanent = Vec::new();
+    let mut not_recyclable = Vec::new();
     for (i, p) in preview.items.iter().enumerate() {
         if p.recyclability.is_recyclable() {
             recycle.push(i);
         } else if opts.permanent_delete.is_some() {
             permanent.push(i);
         } else {
-            run.set(
-                i,
-                ActionKind::Recycle,
-                Outcome::Skipped {
-                    reason: SkipCode::NotRecyclable.code().into(),
-                },
-                false,
-            );
+            not_recyclable.push(i);
         }
     }
-    let plan: Vec<(ActionKind, Vec<usize>)> = batches(preview, &recycle)
+    let plan: Vec<(Step, Vec<usize>)> = batches(preview, &not_recyclable)
         .into_iter()
-        .map(|b| (ActionKind::Recycle, b))
+        .map(|b| (Step::SkipNotRecyclable, b))
+        .chain(
+            batches(preview, &recycle)
+                .into_iter()
+                .map(|b| (Step::Run(ActionKind::Recycle), b)),
+        )
         .chain(
             batches(preview, &permanent)
                 .into_iter()
-                .map(|b| (ActionKind::PermanentDelete, b)),
+                .map(|b| (Step::Run(ActionKind::PermanentDelete), b)),
         )
         .collect();
     run.progress.batches = u32::try_from(plan.len()).unwrap_or(u32::MAX);
@@ -493,13 +512,72 @@ pub fn execute(
 
     let root_path = path_of(ctx.tree, ctx.tree.root()).unwrap_or_default();
     let before = platform.space.free_bytes(Path::new(&root_path));
-    let mut op = journal.begin(ActionKind::Recycle, dry_run)?;
+    // A permanent-delete-only operation is recorded as such; an operation that recycles
+    // anything is a `recycle` operation (which may carry `permanentDelete` items, §10.2).
+    let kind = if recycle.is_empty() && !permanent.is_empty() {
+        ActionKind::PermanentDelete
+    } else {
+        ActionKind::Recycle
+    };
+    let mut op = journal.begin(kind, dry_run)?;
     progress(&run.progress);
 
     let mut stop: Option<StopCause> = None;
     let mut outstanding = false;
-    for (action, idx) in &plan {
-        let action = *action;
+    for (step, idx) in &plan {
+        let action = match *step {
+            Step::Run(a) => a,
+            Step::SkipNotRecyclable => ActionKind::Recycle,
+        };
+        let intents = |idx: &[usize]| -> Vec<IntentItem> {
+            idx.iter()
+                .map(|&i| {
+                    let it = &preview.items[i].item;
+                    IntentItem {
+                        action,
+                        path: it.path.clone(),
+                        canonical: Some(canonical_string(&it.canonical)),
+                        size: it.logical,
+                        fs_id: it.expected.fs_id,
+                        volume_serial: Some(serial),
+                        related: None,
+                    }
+                })
+                .collect()
+        };
+
+        if *step == Step::SkipNotRecyclable {
+            // A decision, not an action: recorded even after a cancel; only a broken journal
+            // keeps it out.
+            let skipped = || Outcome::Skipped {
+                reason: SkipCode::NotRecyclable.code().into(),
+            };
+            let journaled = stop != Some(StopCause::JournalFailed)
+                && match journal.write_intents(&mut op, intents(idx)) {
+                    Ok(pending) => {
+                        let outcomes = vec![skipped(); idx.len()];
+                        match journal.write_results(&mut op, pending, outcomes) {
+                            Ok(()) => true,
+                            Err(_) => {
+                                outstanding = true;
+                                stop = Some(StopCause::JournalFailed);
+                                false
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        stop = Some(StopCause::JournalFailed);
+                        false
+                    }
+                };
+            for &i in idx {
+                run.set(i, action, skipped(), journaled);
+            }
+            run.progress.batch += 1;
+            progress(&run.progress);
+            continue;
+        }
+
         if stop.is_none() && cancel.is_cancelled() {
             stop = Some(StopCause::Cancelled);
         }
@@ -537,14 +615,7 @@ pub fn execute(
             let pass: Vec<usize> = (0..idx.len()).filter(|&k| checks[k].is_ok()).collect();
             let cands: Vec<RecycleCandidate> = pass
                 .iter()
-                .map(|&k| {
-                    let it = &preview.items[idx[k]].item;
-                    RecycleCandidate {
-                        volume: it.canonical.volume().to_owned(),
-                        size: it.logical,
-                        subtree_rel_len: it.subtree_rel_len,
-                    }
-                })
+                .map(|&k| candidate(&preview.items[idx[k]].item))
                 .collect();
             if !cands.is_empty() {
                 let a = assess(platform.bin, &cands);
@@ -557,22 +628,7 @@ pub fn execute(
         }
 
         // 2. Write-ahead intents. Nothing of the batch runs if they are not durable.
-        let intents: Vec<IntentItem> = idx
-            .iter()
-            .map(|&i| {
-                let it = &preview.items[i].item;
-                IntentItem {
-                    action,
-                    path: it.path.clone(),
-                    canonical: Some(canonical_string(&it.canonical)),
-                    size: it.logical,
-                    fs_id: it.expected.fs_id,
-                    volume_serial: Some(serial),
-                    related: None,
-                }
-            })
-            .collect();
-        let pending = match journal.write_intents(&mut op, intents) {
+        let pending = match journal.write_intents(&mut op, intents(idx)) {
             Ok(p) => p,
             Err(_) => {
                 stop = Some(StopCause::JournalFailed);
@@ -581,7 +637,9 @@ pub fn execute(
             }
         };
 
-        // 3. Execute only what passed, taking the paths from the durable intent.
+        // 3. Execute only what passed, taking the paths from the durable intent. Each item
+        //    carries its scan-time identity, which the executor checks once more immediately
+        //    before acting on it.
         let mut outcomes: Vec<Outcome> = checks
             .iter()
             .map(|c| match c {
@@ -593,19 +651,30 @@ pub fn execute(
             .collect();
         let pass: Vec<usize> = (0..idx.len()).filter(|&k| checks[k].is_ok()).collect();
         if !dry_run && !pass.is_empty() {
-            let paths: Vec<PathBuf> = pass
+            let items: Vec<BatchItem> = pass
                 .iter()
-                .map(|&k| PathBuf::from(&pending.items()[k].path))
+                .map(|&k| {
+                    let it = &preview.items[idx[k]].item;
+                    BatchItem {
+                        path: PathBuf::from(&pending.items()[k].path),
+                        identity: Some(ItemIdentity {
+                            expected: it.expected,
+                            volume_serial: serial,
+                            fs_id_stable: volume.fs_id_stable,
+                            canonical: it.canonical.clone(),
+                        }),
+                    }
+                })
                 .collect();
             let report = match (action, opts.permanent_delete) {
                 (ActionKind::PermanentDelete, Some(consent)) => {
-                    platform.bin.delete_permanently(&paths, consent, cancel)
+                    platform.bin.delete_permanently(&items, consent, cancel)
                 }
-                _ => platform.bin.recycle(&paths, cancel),
+                _ => platform.bin.recycle(&items, cancel),
             };
             if report.outcomes.len() == pass.len() {
                 for (&k, o) in pass.iter().zip(report.outcomes) {
-                    outcomes[k] = o;
+                    outcomes[k] = with_failure_message(o);
                 }
                 stop = match report.stop {
                     None => None,
@@ -658,6 +727,7 @@ pub fn execute(
     let after = platform.space.free_bytes(Path::new(&root_path));
     let space = vec![SpaceChange {
         volume: ctx.root.volume().to_owned(),
+        mount_path: (!root_path.is_empty()).then_some(root_path),
         before,
         after,
     }];
@@ -670,6 +740,38 @@ pub fn execute(
         status,
         space,
     ))
+}
+
+/// One planned batch: non-recyclable items journaled as skipped (no consent), or an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    SkipNotRecyclable,
+    Run(ActionKind),
+}
+
+/// The Recycle Bin assessment input of an item (logical and allocated sizes, file count).
+pub(crate) fn candidate(it: &super::select::ActionItem) -> RecycleCandidate {
+    RecycleCandidate {
+        volume: it.canonical.volume().to_owned(),
+        size: it.logical,
+        allocated: it.allocated,
+        files: it.files.max(1),
+        subtree_rel_len: it.subtree_rel_len,
+    }
+}
+
+/// Adds a short, path-free reason key ([`failure_key`]) to a failure without a message.
+fn with_failure_message(o: Outcome) -> Outcome {
+    match o {
+        Outcome::Failed {
+            code,
+            message: None,
+        } => Outcome::Failed {
+            code,
+            message: failure_key(code).map(str::to_owned),
+        },
+        other => other,
+    }
 }
 
 fn finish(
@@ -688,6 +790,7 @@ fn finish(
         stop,
         succeeded: Tally::default(),
         deleted_permanently: Tally::default(),
+        deleted_not_recycled: Tally::default(),
         simulated: Tally::default(),
         skipped: Tally::default(),
         failed: Tally::default(),
@@ -705,7 +808,10 @@ fn finish(
         match &r.outcome {
             Outcome::Succeeded { .. } => {
                 s.succeeded.add(r);
-                if r.action == ActionKind::PermanentDelete {
+                if r.outcome.is_deleted_not_recycled() {
+                    s.deleted_permanently.add(r);
+                    s.deleted_not_recycled.add(r);
+                } else if r.action == ActionKind::PermanentDelete {
                     s.deleted_permanently.add(r);
                 } else {
                     s.recycled_needs_emptying = true;

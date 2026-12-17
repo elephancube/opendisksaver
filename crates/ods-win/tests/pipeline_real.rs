@@ -242,6 +242,7 @@ fn good_bin(volume: &str) -> MockRecycleBin {
         capacity_source: CapacitySource::Volume,
         used: Some(0),
         bin_dir_len: Some(30),
+        mount_path: None,
     });
     b
 }

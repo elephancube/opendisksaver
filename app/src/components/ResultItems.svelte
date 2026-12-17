@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, type ItemResult, type ResultFilter } from '../lib/api';
-  import { hexCode } from '../lib/history';
+  import { failureMessage } from '../lib/history';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { codeMessage, PAGE_SIZE } from '../lib/preview';
   import ErrorBanner from './ErrorBanner.svelte';
@@ -47,15 +47,19 @@
     const o = r.outcome;
     switch (o.status) {
       case 'succeeded':
-        return t('actions.result.succeededItem');
+        return o.deletedNotRecycled
+          ? t('actions.result.deletedNotRecycledItem')
+          : t('actions.result.succeededItem');
       case 'simulated':
         return t('actions.result.simulatedItem');
       case 'skipped': {
         const m = codeMessage('actions.skip', o.reason);
         return t(m.key, m.params);
       }
-      case 'failed':
-        return t('actions.result.failedCode', { code: hexCode(o.code) });
+      case 'failed': {
+        const m = failureMessage(o.code, o.message);
+        return t(m.key, m.params);
+      }
       case 'notRun':
         return t(`actions.result.notRunReason.${o.reason}` as MessageKey);
     }

@@ -28,7 +28,16 @@ type MockItem = HistoryItemRow;
 interface MockOp {
   summary: Omit<
     OperationSummary,
-    'total' | 'succeeded' | 'simulated' | 'skipped' | 'failed' | 'notRun' | 'pending' | 'restorable'
+    | 'total'
+    | 'succeeded'
+    | 'simulated'
+    | 'skipped'
+    | 'failed'
+    | 'notRun'
+    | 'pending'
+    | 'restorable'
+    | 'deletedPermanently'
+    | 'deletedNotRecycled'
   >;
   items: MockItem[];
 }
@@ -75,10 +84,16 @@ function reset() {
         item(3, 'C:\\Users\\Me\\AppData\\Local\\Temp\\locked.tmp', 1 * MB, {
           status: 'failed',
           code: 0x80070020,
+          message: 'inUse',
         }),
         item(4, 'C:\\Users\\Me\\Projects\\old-app\\dist', 12 * MB, {
           status: 'skipped',
           reason: 'changedSinceScan',
+        }),
+        item(5, 'C:\\Users\\Me\\Projects\\old-app\\coverage', 3 * MB, {
+          status: 'succeeded',
+          recycleId: null,
+          deletedNotRecycled: true,
         }),
       ],
     },
@@ -149,6 +164,8 @@ function summarize(op: MockOp): OperationSummary {
     notRun: zero(),
     pending: zero(),
     restorable: 0,
+    deletedPermanently: zero(),
+    deletedNotRecycled: zero(),
   };
   for (const it of op.items) {
     const add = (t: { count: number; bytes: number }) => {
@@ -158,6 +175,11 @@ function summarize(op: MockOp): OperationSummary {
     add(s.total);
     add(it.outcome ? s[it.outcome.status] : s.pending);
     if (it.restorable) s.restorable++;
+    if (it.outcome?.status === 'succeeded') {
+      const dnr = it.outcome.deletedNotRecycled === true;
+      if (dnr) add(s.deletedNotRecycled);
+      if (dnr || it.action === 'permanentDelete') add(s.deletedPermanently);
+    }
   }
   return s;
 }

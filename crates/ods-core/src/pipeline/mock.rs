@@ -427,6 +427,22 @@ impl TestScan {
     /// # Panics
     /// If the scan or the rules fail.
     pub fn with(tree: MockNode, stable: bool, sync: Vec<SyncRoot>, rules: &str) -> Self {
+        Self::build(tree, stable, sync, rules, &Self::locations(), &[])
+    }
+
+    /// Full control including the system locations of the denylist and sync-folder
+    /// discovery warnings.
+    ///
+    /// # Panics
+    /// If the scan or the rules fail.
+    pub fn build(
+        tree: MockNode,
+        stable: bool,
+        sync: Vec<SyncRoot>,
+        rules: &str,
+        locations: &SystemLocations,
+        sync_warnings: &[crate::cloud::DiscoveryWarning],
+    ) -> Self {
         let raw = run_scan(
             &MockScanner::new(mock_volume(stable), tree),
             &ScanRoot::new("/"),
@@ -436,7 +452,7 @@ impl TestScan {
         .expect("mock scan");
         let tree = aggregate(raw);
         let root = Self::path("");
-        let denylist = Denylist::new(&Self::locations());
+        let denylist = Denylist::new(locations);
         let sync_roots = SyncRoots::new(sync);
         let rules = RuleSet::from_sources(
             &[RuleSource {
@@ -452,7 +468,7 @@ impl TestScan {
                 root: &root,
                 denylist: &denylist,
                 sync_roots: &sync_roots,
-                sync_warnings: &[],
+                sync_warnings,
                 rules: &rules,
                 review: ReviewCondition::default(),
                 now: TEST_NOW,

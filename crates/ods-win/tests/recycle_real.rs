@@ -12,13 +12,57 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ods_core::cloud::{SyncRoot, SyncRootSource, SyncRoots};
 use ods_core::journal::{NotRunReason, Outcome};
+use ods_core::pipeline::{Expected, Revalidator};
+use ods_core::recycle::mock::unchecked_restore;
 use ods_core::recycle::{
-    NotRecyclableReason, Recyclability, RecycleBin, RecycleCandidate, RestoreError, assess,
+    BatchItem, ItemIdentity, NotRecyclableReason, Recyclability, RecycleBin, RecycleCandidate,
+    RestoreCheck, RestoreError, assess, unchecked_items,
 };
 use ods_core::scan::CancelToken;
 use ods_core::volume::DriveType;
 use ods_win::recycle::{WinRecycleBin, list_bin, parse_info_file, purge_from_bin};
+use ods_win::revalidate::WinRevalidator;
+
+fn items(paths: &[PathBuf]) -> Vec<BatchItem> {
+    unchecked_items(paths)
+}
+
+/// The item at `p` with its identity as it is now (what the pipeline passes after
+/// re-validation).
+fn checked(p: &Path) -> BatchItem {
+    let o = WinRevalidator.observe(p).unwrap();
+    BatchItem {
+        path: p.to_path_buf(),
+        identity: Some(ItemIdentity {
+            expected: Expected {
+                is_dir: o.attrs.is_dir(),
+                attrs: o.attrs,
+                reparse_tag: o.reparse_tag,
+                size: o.size,
+                modified: o.modified,
+                fs_id: o.fs_id,
+                link_count: o.link_count,
+            },
+            volume_serial: o.volume_serial.unwrap(),
+            fs_id_stable: true,
+            canonical: o.final_path.unwrap(),
+        }),
+    }
+}
+
+/// No recorded canonical path, this machine's denylist, no sync folders.
+fn no_check() -> RestoreCheck<'static> {
+    static DENYLIST: std::sync::LazyLock<ods_core::denylist::Denylist> =
+        std::sync::LazyLock::new(|| {
+            ods_core::denylist::Denylist::new(&ods_win::canon::system_locations())
+        });
+    RestoreCheck {
+        denylist: &DENYLIST,
+        ..unchecked_restore()
+    }
+}
 
 fn key(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
@@ -106,6 +150,7 @@ fn id_of(o: &Outcome) -> String {
     match o {
         Outcome::Succeeded {
             recycle_id: Some(id),
+            ..
         } => id.clone(),
         other => panic!("expected success with a recycle id, got {other:?}"),
     }
@@ -124,7 +169,7 @@ fn recycle_files_and_directory_then_restore() {
     let missing = f.dir.join("missing.txt");
 
     let r = f.bin.recycle(
-        &[a.clone(), b.clone(), tree.clone(), missing.clone()],
+        &items(&[a.clone(), b.clone(), tree.clone(), missing.clone()]),
         &CancelToken::new(),
     );
     assert_eq!(r.stop, None, "{r:?}");
@@ -149,7 +194,7 @@ fn recycle_files_and_directory_then_restore() {
     }
 
     for (id, orig) in ids.iter().zip([&a, &b, &tree]) {
-        let back = f.bin.restore(id, orig).unwrap();
+        let back = f.bin.restore(id, orig, &no_check()).unwrap();
         assert_eq!(key(&back), key(orig));
         assert!(!Path::new(id).exists(), "$R item left behind");
     }
@@ -163,7 +208,7 @@ fn recycle_files_and_directory_then_restore() {
 
     // Restoring twice: the item is no longer in the bin.
     assert_eq!(
-        f.bin.restore(&ids[0], &a),
+        f.bin.restore(&ids[0], &a, &no_check()),
         Err(RestoreError::NotInRecycleBin)
     );
 }
@@ -189,11 +234,13 @@ fn long_path() {
     fs::create_dir_all(vp.parent().unwrap()).unwrap();
     fs::write(&vp, "long").unwrap();
 
-    let r = f.bin.recycle(std::slice::from_ref(&p), &CancelToken::new());
+    let r = f
+        .bin
+        .recycle(&items(std::slice::from_ref(&p)), &CancelToken::new());
     let id = id_of(&r.outcomes[0]);
     assert!(fs::symlink_metadata(&vp).is_err());
     // The journal path is the plain long path; restore accepts it.
-    f.bin.restore(&id, &p).unwrap();
+    f.bin.restore(&id, &p, &no_check()).unwrap();
     assert_eq!(fs::read_to_string(&vp).unwrap(), "long");
 
     // A folder whose contents would be too long inside the bin: the shell would show its
@@ -225,10 +272,10 @@ fn long_path() {
     assert!(a.all_recyclable(), "{:?}", a.items);
     let r = f
         .bin
-        .recycle(std::slice::from_ref(&shallow), &CancelToken::new());
+        .recycle(&items(std::slice::from_ref(&shallow)), &CancelToken::new());
     let id = id_of(&r.outcomes[0]);
     assert!(fs::symlink_metadata(&vp).is_err());
-    f.bin.restore(&id, &shallow).unwrap();
+    f.bin.restore(&id, &shallow, &no_check()).unwrap();
     assert_eq!(fs::read_to_string(&vp).unwrap(), "long");
 }
 
@@ -238,11 +285,16 @@ fn restore_refuses_to_overwrite_and_checks_the_id() {
         return;
     };
     let x = f.file("x.txt", "old");
-    let r = f.bin.recycle(std::slice::from_ref(&x), &CancelToken::new());
+    let r = f
+        .bin
+        .recycle(&items(std::slice::from_ref(&x)), &CancelToken::new());
     let id = id_of(&r.outcomes[0]);
 
     fs::write(&x, "new").unwrap();
-    assert_eq!(f.bin.restore(&id, &x), Err(RestoreError::Conflict));
+    assert_eq!(
+        f.bin.restore(&id, &x, &no_check()),
+        Err(RestoreError::Conflict)
+    );
     assert_eq!(
         fs::read_to_string(&x).unwrap(),
         "new",
@@ -251,15 +303,21 @@ fn restore_refuses_to_overwrite_and_checks_the_id() {
     assert!(Path::new(&id).exists(), "bin item untouched");
 
     let other = f.dir.join("other.txt");
-    assert_eq!(f.bin.restore(&id, &other), Err(RestoreError::Mismatch));
     assert_eq!(
-        f.bin.restore(&x.to_string_lossy(), &x),
+        f.bin.restore(&id, &other, &no_check()),
+        Err(RestoreError::Mismatch)
+    );
+    assert_eq!(
+        f.bin.restore(&x.to_string_lossy(), &x, &no_check()),
         Err(RestoreError::InvalidId)
     );
 
     // After the item leaves the bin (as when the user empties it): distinct error.
     purge_from_bin(&id).unwrap();
-    assert_eq!(f.bin.restore(&id, &x), Err(RestoreError::NotInRecycleBin));
+    assert_eq!(
+        f.bin.restore(&id, &x, &no_check()),
+        Err(RestoreError::NotInRecycleBin)
+    );
 }
 
 #[test]
@@ -270,7 +328,7 @@ fn cancelled_batch_runs_nothing() {
     let a = f.file("a.txt", "a");
     let c = CancelToken::new();
     c.cancel();
-    let r = f.bin.recycle(std::slice::from_ref(&a), &c);
+    let r = f.bin.recycle(&items(std::slice::from_ref(&a)), &c);
     assert_eq!(
         r.outcomes,
         vec![Outcome::NotRun {
@@ -296,18 +354,20 @@ fn short_name_input_maps_back() {
         eprintln!("SKIP short_name_input_maps_back: no 8.3 names on this volume");
         return;
     }
-    // Same item twice, long and short form: one succeeds, the other fails (already gone);
-    // neither is lost or misattributed.
-    let r = f
-        .bin
-        .recycle(&[PathBuf::from(&short), p.clone()], &CancelToken::new());
+    // Same item twice, short and long form: both name the same object (checked by opening
+    // them), so one is recycled and the other fails (already gone); neither is lost or
+    // misattributed.
+    let r = f.bin.recycle(
+        &items(&[PathBuf::from(&short), p.clone()]),
+        &CancelToken::new(),
+    );
     let id = id_of(&r.outcomes[0]);
     assert!(
         matches!(r.outcomes[1], Outcome::Failed { .. }),
         "{:?}",
         r.outcomes[1]
     );
-    f.bin.restore(&id, &p).unwrap();
+    f.bin.restore(&id, &p, &no_check()).unwrap();
     assert_eq!(fs::read_to_string(&p).unwrap(), "s");
 }
 
@@ -318,11 +378,11 @@ fn permanent_delete_removes_test_files() {
     };
     let a = f.file("p/a.txt", "a");
     let r = f.bin.delete_permanently(
-        &[f.dir.join("p")],
+        &items(&[f.dir.join("p")]),
         ods_core::recycle::PermanentDeleteConsent::granted_for_this_operation(),
         &CancelToken::new(),
     );
-    assert_eq!(r.outcomes, vec![Outcome::Succeeded { recycle_id: None }]);
+    assert_eq!(r.outcomes, vec![Outcome::succeeded(None)]);
     assert!(!a.exists());
     let prefix = key(&f.dir);
     assert!(
@@ -332,6 +392,128 @@ fn permanent_delete_removes_test_files() {
             .all(|e| !key(&e.info.original).starts_with(&prefix)),
         "nothing went to the Recycle Bin"
     );
+}
+
+/// H1: `foo.` (created verbatim next to `foo`) is never recycled: the shell would parse it as
+/// `foo`. The item fails without being queued, and both files are untouched.
+#[test]
+fn trailing_dot_name_is_never_recycled_as_its_sibling() {
+    let Some(f) = Fixture::new("dot") else {
+        return;
+    };
+    let plain = f.file("foo", "plain");
+    let v = |rel: &str| PathBuf::from(format!(r"\\?\{}\{rel}", f.dir.display()));
+    fs::write(v("foo."), "dot").unwrap();
+    fs::create_dir(v("bar ")).unwrap();
+    let bar = f.file("bar", "plain bar");
+    for requested in [f.dir.join("foo."), v("foo."), f.dir.join("bar ")] {
+        let r = f.bin.recycle(
+            &items(std::slice::from_ref(&requested)),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(&r.outcomes[0], Outcome::Failed { .. }),
+            "{requested:?}: {:?}",
+            r.outcomes[0]
+        );
+    }
+    assert_eq!(fs::read_to_string(&plain).unwrap(), "plain");
+    assert_eq!(fs::read_to_string(v("foo.")).unwrap(), "dot");
+    assert_eq!(fs::read_to_string(&bar).unwrap(), "plain bar");
+    assert!(fs::symlink_metadata(v("bar ")).is_ok());
+    // Verbatim names are removed by hand: remove_dir_all of the fixture normalizes them.
+    fs::remove_file(v("foo.")).unwrap();
+    fs::remove_dir(v("bar ")).unwrap();
+}
+
+/// M1: an item replaced after re-validation (atomic save) is skipped right before the engine
+/// moves it; the items after it are still recycled (in a new round), and the new contents
+/// stay where they are.
+#[test]
+fn changed_item_is_skipped_right_before_recycling() {
+    let Some(f) = Fixture::new("changed") else {
+        return;
+    };
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "version 1");
+    let c = f.file("c.txt", "c");
+    let batch = vec![checked(&a), checked(&b), checked(&c)];
+    let tmp = f.file("b.tmp", "version 22");
+    fs::rename(&tmp, &b).unwrap();
+
+    let r = f.bin.recycle(&batch, &CancelToken::new());
+    assert_eq!(r.stop, None, "{r:?}");
+    id_of(&r.outcomes[0]);
+    assert!(
+        matches!(&r.outcomes[1], Outcome::Skipped { reason } if reason != "notRecyclable"),
+        "{:?}",
+        r.outcomes[1]
+    );
+    id_of(&r.outcomes[2]);
+    assert!(!a.exists() && !c.exists());
+    assert_eq!(fs::read_to_string(&b).unwrap(), "version 22");
+}
+
+/// L2: restoring refuses when the original location now resolves elsewhere (a parent folder
+/// swapped for a junction) or lies in a protected location; nothing is moved.
+#[test]
+fn restore_checks_where_the_item_would_land() {
+    let Some(f) = Fixture::new("restorecheck") else {
+        return;
+    };
+    let x = f.file(r"sub\x.txt", "x");
+    let canon = ods_win::canon::canonicalize(&x).unwrap().journal_form();
+    let r = f
+        .bin
+        .recycle(&items(std::slice::from_ref(&x)), &CancelToken::new());
+    let id = id_of(&r.outcomes[0]);
+    let base = RestoreCheck {
+        canonical: Some(&canon),
+        ..no_check()
+    };
+
+    // The parent folder is now a junction to another folder.
+    let elsewhere = f.dir.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::rename(f.dir.join("sub"), f.dir.join("moved")).unwrap();
+    let st = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(f.dir.join("sub"))
+        .arg(&elsewhere)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    assert_eq!(
+        f.bin.restore(&id, &x, &base),
+        Err(RestoreError::PathChanged)
+    );
+    assert!(Path::new(&id).exists(), "bin item untouched");
+    assert!(!elsewhere.join("x.txt").exists());
+    fs::remove_dir(f.dir.join("sub")).unwrap(); // the junction only
+    fs::rename(f.dir.join("moved"), f.dir.join("sub")).unwrap();
+
+    // Inside a sync folder (as if one was set up there meanwhile).
+    let sync = SyncRoots::new([SyncRoot {
+        path: ods_win::canon::canonicalize(&f.dir).unwrap(),
+        display_path: String::new(),
+        provider: "Test".into(),
+        display_name: "Test".into(),
+        registered: true,
+        source: SyncRootSource::CloudFiles,
+    }]);
+    let protected = RestoreCheck {
+        sync_roots: &sync,
+        ..base
+    };
+    assert_eq!(
+        f.bin.restore(&id, &x, &protected),
+        Err(RestoreError::Protected)
+    );
+    assert!(Path::new(&id).exists(), "bin item untouched");
+
+    // Unchanged location: restored.
+    f.bin.restore(&id, &x, &base).unwrap();
+    assert_eq!(fs::read_to_string(&x).unwrap(), "x");
 }
 
 /// Read-only: prints this machine's Recycle Bin facts for the system volume (no paths).

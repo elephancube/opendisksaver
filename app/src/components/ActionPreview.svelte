@@ -11,11 +11,12 @@
     binFill,
     canExecute,
     codeMessage,
+    executionBlocked,
     listedWarnings,
     notRecyclableMessage,
     resultRows,
     typedConfirmation,
-    volumeLabel,
+    volumeName,
     warningMessage,
   } from '../lib/preview';
   import { results } from '../lib/stores/results.svelte';
@@ -189,7 +190,7 @@
               {@const txt = binText(v.bin)}
               {@const fill = binFill(v.bin)}
               <li>
-                <strong title={v.bin.volume}>{volumeLabel(v.bin.volume)}</strong>
+                <strong title={v.bin.volume}>{volumeName(v.bin.volume, v.bin.mountPath)}</strong>
                 <span>{txt.capacity}</span>
                 <span>{txt.used}</span>
                 {#if fill !== null}
@@ -335,6 +336,10 @@
         </section>
       {/if}
 
+      {#if executionBlocked(summary)}
+        <p class="notice warn" role="alert">{t('actions.syncBlocked')}</p>
+      {/if}
+
       <div class="buttons">
         <button type="button" onclick={onclose}>{t('actions.back')}</button>
         <button
@@ -427,16 +432,26 @@
               <li>
                 {#if sp.before !== null && sp.after !== null}
                   {t('actions.result.spaceRow', {
-                    volume: volumeLabel(sp.volume),
+                    volume: volumeName(sp.volume, sp.mountPath),
                     before: fmt.bytes(sp.before),
                     after: fmt.bytes(sp.after),
                   })}
                 {:else}
-                  {t('actions.result.spaceUnknown', { volume: volumeLabel(sp.volume) })}
+                  {t('actions.result.spaceUnknown', {
+                    volume: volumeName(sp.volume, sp.mountPath),
+                  })}
                 {/if}
               </li>
             {/each}
           </ul>
+        {/if}
+        {#if outcome.deletedNotRecycled.items > 0}
+          <p class="notice warn" role="alert">
+            {t('actions.result.deletedNotRecycled', {
+              count: fmt.number(outcome.deletedNotRecycled.items),
+              size: fmt.bytes(outcome.deletedNotRecycled.logical),
+            })}
+          </p>
         {/if}
         {#if outcome.recycledNeedsEmptying}
           <p class="notice">{t('actions.result.emptyBin')}</p>

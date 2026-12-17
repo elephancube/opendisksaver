@@ -45,9 +45,7 @@ fn journal_kill_child() {
     let results = b
         .items()
         .iter()
-        .map(|_| Outcome::Succeeded {
-            recycle_id: Some("$R".into()),
-        })
+        .map(|_| Outcome::succeeded(Some("$R".into())))
         .collect();
     j.write_results(&mut op, b, results).unwrap();
     let pending = j

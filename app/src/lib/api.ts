@@ -74,6 +74,7 @@ export type { PreviewSummary } from './bindings/PreviewSummary';
 export type { PreviewWarning } from './bindings/PreviewWarning';
 export type { NotRecyclableReason } from './bindings/NotRecyclableReason';
 export type { VolumeBin } from './bindings/VolumeBin';
+export type { SyncRootSource } from './bindings/SyncRootSource';
 
 /**
  * Backend API. Rejections are `{ code, params }` objects (see `errors.ts`); `scan.stale`

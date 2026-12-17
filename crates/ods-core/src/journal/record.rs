@@ -89,6 +89,12 @@ pub enum Outcome {
         /// nothing went to the Recycle Bin.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recycle_id: Option<String>,
+        /// A `recycle` item that the OS removed **without** putting it in the Recycle Bin
+        /// (the shell reported it done without a Recycle Bin item and it is gone): it was
+        /// deleted permanently and cannot be undone. Written only when `true`; readers that do
+        /// not know the field see a success without a Recycle Bin id (not restorable).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deleted_not_recycled: bool,
     },
     /// Dry run: re-validation passed and the item would have been processed.
     Simulated,
@@ -113,6 +119,62 @@ pub enum Outcome {
         /// Why.
         reason: NotRunReason,
     },
+}
+
+impl Outcome {
+    /// Succeeded: moved to the Recycle Bin as `recycle_id`, or (`None`) deleted permanently by
+    /// a `permanentDelete` item / undone by a `restore` item.
+    pub fn succeeded(recycle_id: Option<String>) -> Self {
+        Self::Succeeded {
+            recycle_id,
+            deleted_not_recycled: false,
+        }
+    }
+
+    /// A `recycle` item that was removed without going to the Recycle Bin.
+    pub fn deleted_not_recycled() -> Self {
+        Self::Succeeded {
+            recycle_id: None,
+            deleted_not_recycled: true,
+        }
+    }
+
+    /// `true` for [`Self::deleted_not_recycled`].
+    pub fn is_deleted_not_recycled(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded {
+                deleted_not_recycled: true,
+                ..
+            }
+        )
+    }
+}
+
+/// A short, path-free reason key for a failure code (stored in
+/// [`Outcome::Failed::message`](Outcome::Failed) when the executor gave none; the UI
+/// translates `failure.<key>`). Accepts Win32 error codes and `HRESULT`s
+/// (`HRESULT_FROM_WIN32` and the shell's copy-engine codes). `None` for codes without a
+/// specific key (the UI then shows the code).
+pub fn failure_key(code: u32) -> Option<&'static str> {
+    let win32 = if code & 0xFFFF_0000 == 0x8007_0000 {
+        code & 0xFFFF
+    } else {
+        code
+    };
+    Some(match win32 {
+        2 | 3 => "notFound",
+        5 => "accessDenied",
+        32 | 33 => "inUse",
+        19 => "writeProtected",
+        39 | 112 => "diskFull",
+        111 | 206 => "pathTooLong",
+        123 | 161 => "invalidName",
+        145 => "dirNotEmpty",
+        15 | 21 | 55 | 483 | 1005 | 1006 | 1112 | 1167 | 1617 => "volumeGone",
+        1223 | 0x8027_0000 | 0x8000_4004 => "cancelled",
+        _ => return None,
+    })
 }
 
 /// One item as written in a batch's intent, before anything is executed.
@@ -304,11 +366,15 @@ mod tests {
 
     #[test]
     fn outcome_shapes() {
-        let s = serde_json::to_string(&Outcome::Succeeded {
-            recycle_id: Some("$R1".into()),
-        })
-        .unwrap();
+        let s = serde_json::to_string(&Outcome::succeeded(Some("$R1".into()))).unwrap();
         assert_eq!(s, r#"{"status":"succeeded","recycleId":"$R1"}"#);
+        let s = serde_json::to_string(&Outcome::deleted_not_recycled()).unwrap();
+        assert_eq!(s, r#"{"status":"succeeded","deletedNotRecycled":true}"#);
+        // Older lines (no marker) read as plain successes; the marker round-trips.
+        let o: Outcome = serde_json::from_str(r#"{"status":"succeeded"}"#).unwrap();
+        assert_eq!(o, Outcome::succeeded(None));
+        let o: Outcome = serde_json::from_str(&s).unwrap();
+        assert!(o.is_deleted_not_recycled());
         let s = serde_json::to_string(&Outcome::NotRun {
             reason: NotRunReason::Cancelled,
         })
@@ -316,6 +382,18 @@ mod tests {
         assert_eq!(s, r#"{"status":"notRun","reason":"cancelled"}"#);
         let s = serde_json::to_string(&Outcome::Simulated).unwrap();
         assert_eq!(s, r#"{"status":"simulated"}"#);
+    }
+
+    #[test]
+    fn failure_keys() {
+        assert_eq!(failure_key(0x8007_0005), Some("accessDenied"));
+        assert_eq!(failure_key(5), Some("accessDenied"));
+        assert_eq!(failure_key(0x8007_0020), Some("inUse"));
+        assert_eq!(failure_key(0x8007_0002), Some("notFound"));
+        assert_eq!(failure_key(0x8007_00CE), Some("pathTooLong"));
+        assert_eq!(failure_key(0x8027_0000), Some("cancelled"));
+        assert_eq!(failure_key(0x8000_4005), None);
+        assert_eq!(failure_key(0x8004_0005), None, "not a Win32 HRESULT");
     }
 
     #[test]

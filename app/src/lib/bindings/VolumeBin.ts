@@ -38,4 +38,9 @@ used: number | null,
  * Length (UTF-16 units) of the current user's Recycle Bin folder on this volume
  * (`X:\$Recycle.Bin\<SID>`), if known. Used for the folder path-length check.
  */
-binDirLen: number | null, };
+binDirLen: number | null, 
+/**
+ * Where the volume is mounted (`C:\`, or a folder path for a volume mounted in a
+ * folder), for display; `None` if it has no mount path.
+ */
+mountPath: string | null, };

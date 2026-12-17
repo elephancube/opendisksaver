@@ -41,6 +41,15 @@ total: OutcomeTally,
  */
 succeeded: OutcomeTally, 
 /**
+ * Of those, deleted permanently: `permanentDelete` items and `recycle` items the OS
+ * deleted without putting them in the Recycle Bin. Cannot be undone.
+ */
+deletedPermanently: OutcomeTally, 
+/**
+ * Of those, `recycle` items the OS deleted without putting them in the Recycle Bin.
+ */
+deletedNotRecycled: OutcomeTally, 
+/**
  * Dry run: would have been done.
  */
 simulated: OutcomeTally, 

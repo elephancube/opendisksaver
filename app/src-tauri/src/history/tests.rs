@@ -1,12 +1,22 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ods_core::cloud::{SyncRoot, SyncRootSource};
 use ods_core::journal::{IncompleteOperation, Journal, JournalIndex};
+use ods_core::pipeline::mock::TestScan;
 use ods_core::recycle::mock::{MockAction, MockCall, MockRecycleBin};
-use ods_core::recycle::{BatchReport, PermanentDeleteConsent, VolumeBin};
+use ods_core::recycle::{BatchItem, BatchReport, PermanentDeleteConsent, VolumeBin};
 use ods_core::scan::CancelToken;
 
 use super::*;
+
+/// The test system locations ([`TestScan::locations`]), no sync folders.
+fn guards() -> RestoreGuards {
+    RestoreGuards {
+        denylist: Denylist::new(&TestScan::locations()),
+        sync_roots: SyncRoots::default(),
+    }
+}
 
 fn intent(action: ActionKind, path: &str) -> IntentItem {
     IntentItem {
@@ -22,14 +32,31 @@ fn intent(action: ActionKind, path: &str) -> IntentItem {
 
 /// Journals a completed recycle operation of `paths` executed by `bin`.
 fn recycle_op(js: &JournalService, bin: &dyn RecycleBin, paths: &[&str]) -> OperationId {
+    recycle_op_with(js, bin, paths, |_| None)
+}
+
+/// [`recycle_op`] with the journal's canonical path of each item.
+fn recycle_op_with(
+    js: &JournalService,
+    bin: &dyn RecycleBin,
+    paths: &[&str],
+    canonical: impl Fn(&str) -> Option<String>,
+) -> OperationId {
     js.with(|j| {
         let mut op = j.begin_operation(ActionKind::Recycle, false)?;
         let items = paths
             .iter()
-            .map(|p| intent(ActionKind::Recycle, p))
+            .map(|p| IntentItem {
+                canonical: canonical(p),
+                ..intent(ActionKind::Recycle, p)
+            })
             .collect();
         let batch = j.write_intents(&mut op, items)?;
-        let targets: Vec<PathBuf> = batch.items().iter().map(|i| (&i.path).into()).collect();
+        let targets: Vec<BatchItem> = batch
+            .items()
+            .iter()
+            .map(|i| BatchItem::unchecked(PathBuf::from(&i.path)))
+            .collect();
         let r = bin.recycle(&targets, &CancelToken::new());
         j.write_results(&mut op, batch, r.outcomes)?;
         let id = op.id().clone();
@@ -68,18 +95,23 @@ impl RecycleBin for CheckingBin {
     fn volume_bin(&self, volume: &str) -> VolumeBin {
         self.inner.volume_bin(volume)
     }
-    fn recycle(&self, items: &[PathBuf], cancel: &CancelToken) -> BatchReport {
+    fn recycle(&self, items: &[BatchItem], cancel: &CancelToken) -> BatchReport {
         self.inner.recycle(items, cancel)
     }
     fn delete_permanently(
         &self,
-        items: &[PathBuf],
+        items: &[BatchItem],
         consent: PermanentDeleteConsent,
         cancel: &CancelToken,
     ) -> BatchReport {
         self.inner.delete_permanently(items, consent, cancel)
     }
-    fn restore(&self, recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreError> {
+    fn restore(
+        &self,
+        recycle_id: &str,
+        original: &Path,
+        check: &RestoreCheck<'_>,
+    ) -> Result<PathBuf, RestoreError> {
         let index = JournalIndex::load(&self.dir);
         let pending = index
             .operations
@@ -88,7 +120,7 @@ impl RecycleBin for CheckingBin {
             .flat_map(|o| o.items.iter())
             .any(|i| i.intent.related.as_deref() == Some(recycle_id) && i.outcome.is_none());
         assert!(pending, "restore ran before its intent was durable");
-        self.inner.restore(recycle_id, original)
+        self.inner.restore(recycle_id, original, check)
     }
 }
 
@@ -103,7 +135,7 @@ fn restore_writes_intents_first_and_records_results() {
     let op = recycle_op(&js, &bin, &["C:/a.txt", "C:/b.txt"]);
     assert_eq!(summary(&js, &op).restorable, 2);
 
-    let r = restore(&js, Some(&bin), &op, None, false).unwrap();
+    let r = restore(&js, Some(&bin), &op, None, false, &guards()).unwrap();
     assert!(!r.dry_run && !r.journal_error);
     assert_eq!(
         statuses(&r),
@@ -128,7 +160,7 @@ fn restore_writes_intents_first_and_records_results() {
     );
     // Restored items are no longer offered.
     assert_eq!(index.summary(&op).unwrap().restorable, 0);
-    let again = restore(&js, Some(&bin), &op, None, false).unwrap();
+    let again = restore(&js, Some(&bin), &op, None, false, &guards()).unwrap();
     assert!(again.items.is_empty() && again.restore_operation.is_none());
 }
 
@@ -139,7 +171,7 @@ fn dry_run_journals_simulated_and_moves_nothing() {
     let bin = MockRecycleBin::new();
     let op = recycle_op(&js, &bin, &["C:/a.txt"]);
 
-    let r = restore(&js, Some(&bin), &op, None, true).unwrap();
+    let r = restore(&js, Some(&bin), &op, None, true, &guards()).unwrap();
     assert!(r.dry_run);
     assert_eq!(statuses(&r), vec![(0, RestoreStatus::Simulated)]);
     assert_eq!(restore_calls(&bin), 0);
@@ -155,9 +187,11 @@ fn dry_run_journals_simulated_and_moves_nothing() {
     assert_eq!(index.summary(&op).unwrap().restorable, 1);
 
     // Without an executor a dry run still works; a real run does not.
-    assert!(restore(&js, None, &op, None, true).is_ok());
+    assert!(restore(&js, None, &op, None, true, &guards()).is_ok());
     assert_eq!(
-        restore(&js, None, &op, None, false).unwrap_err().code,
+        restore(&js, None, &op, None, false, &guards())
+            .unwrap_err()
+            .code,
         "history.recycleUnavailable"
     );
 }
@@ -170,13 +204,13 @@ fn conflict_and_emptied_bin_are_reported() {
     let op = recycle_op(&js, &bin, &["C:/a.txt", "C:/b.txt"]);
     bin.occupy("C:/a.txt");
 
-    let r = restore(&js, Some(&bin), &op, Some(&[0]), false).unwrap();
+    let r = restore(&js, Some(&bin), &op, Some(&[0]), false, &guards()).unwrap();
     assert_eq!(statuses(&r), vec![(0, RestoreStatus::Conflict)]);
     // A conflict can be retried once the path is free.
     assert_eq!(summary(&js, &op).restorable, 2);
 
     bin.empty_bin();
-    let r = restore(&js, Some(&bin), &op, None, false).unwrap();
+    let r = restore(&js, Some(&bin), &op, None, false, &guards()).unwrap();
     assert_eq!(
         statuses(&r),
         vec![
@@ -205,48 +239,97 @@ fn mismatch_and_os_errors_map() {
         fn volume_bin(&self, v: &str) -> VolumeBin {
             VolumeBin::unknown(v)
         }
-        fn recycle(&self, items: &[PathBuf], _: &CancelToken) -> BatchReport {
+        fn recycle(&self, items: &[BatchItem], _: &CancelToken) -> BatchReport {
             BatchReport {
                 outcomes: (0..items.len())
-                    .map(|n| Outcome::Succeeded {
-                        recycle_id: Some(format!("id{n}")),
-                    })
+                    .map(|n| Outcome::succeeded(Some(format!("id{n}"))))
                     .collect(),
                 stop: None,
             }
         }
         fn delete_permanently(
             &self,
-            items: &[PathBuf],
+            items: &[BatchItem],
             _: PermanentDeleteConsent,
             _: &CancelToken,
         ) -> BatchReport {
             BatchReport::not_run(items.len(), ods_core::recycle::StopReason::Cancelled)
         }
-        fn restore(&self, id: &str, _: &Path) -> Result<PathBuf, RestoreError> {
+        fn restore(
+            &self,
+            id: &str,
+            _: &Path,
+            _: &RestoreCheck<'_>,
+        ) -> Result<PathBuf, RestoreError> {
             Err(match id {
                 "id0" => RestoreError::Mismatch,
                 "id1" => RestoreError::VolumeUnavailable,
                 "id2" => RestoreError::InvalidId,
+                "id3" => RestoreError::PathChanged,
+                "id4" => RestoreError::Protected,
                 _ => RestoreError::Os { code: 5 },
             })
         }
     }
     let dir = tempfile::tempdir().unwrap();
     let js = JournalService::open(dir.path());
-    let op = recycle_op(&js, &Failing, &["a", "b", "c", "d"]);
-    let r = restore(&js, Some(&Failing), &op, None, false).unwrap();
+    let op = recycle_op(&js, &Failing, &["a", "b", "c", "e", "f", "d"]);
+    let r = restore(&js, Some(&Failing), &op, None, false, &guards()).unwrap();
     assert_eq!(
         statuses(&r),
         vec![
             (0, RestoreStatus::Mismatch),
             (1, RestoreStatus::VolumeUnavailable),
             (2, RestoreStatus::InvalidId),
-            (3, RestoreStatus::Failed { code: 5 }),
+            (3, RestoreStatus::PathChanged),
+            (4, RestoreStatus::Protected),
+            (5, RestoreStatus::Failed { code: 5 }),
         ]
     );
     let s = summary(&js, r.restore_operation.as_ref().unwrap());
-    assert_eq!((s.skipped.count, s.failed.count), (3, 1));
+    assert_eq!((s.skipped.count, s.failed.count), (5, 1));
+}
+
+/// L2: the journal's canonical path reaches the bin's check: a location that now resolves
+/// elsewhere, or into a sync folder, is not restored.
+#[test]
+fn restore_checks_where_items_would_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let js = JournalService::open(dir.path());
+    let bin = MockRecycleBin::new();
+    let canon = |p: &str| Some(TestScan::path(&p.replace("C:/d", "Users/Me")).journal_form());
+    let op = recycle_op_with(
+        &js,
+        &bin,
+        &["C:/d/a.txt", "C:/d/s/b.txt", "C:/d/c.txt"],
+        canon,
+    );
+    // a: its parent now resolves elsewhere; b: inside a sync folder; c: unchanged.
+    bin.resolve_as("C:/d/a.txt", TestScan::path("Users/Me/elsewhere/a.txt"));
+    bin.resolve_as("C:/d/s/b.txt", TestScan::path("Users/Me/s/b.txt"));
+    bin.resolve_as("C:/d/c.txt", TestScan::path("Users/Me/c.txt"));
+    let g = RestoreGuards {
+        sync_roots: SyncRoots::new([SyncRoot {
+            path: TestScan::path("Users/Me/s"),
+            display_path: String::new(),
+            provider: "Test".into(),
+            display_name: "Test".into(),
+            registered: true,
+            source: SyncRootSource::CloudFiles,
+        }]),
+        ..guards()
+    };
+    let r = restore(&js, Some(&bin), &op, None, false, &g).unwrap();
+    assert_eq!(
+        statuses(&r),
+        vec![
+            (0, RestoreStatus::PathChanged),
+            (1, RestoreStatus::Protected),
+            (2, RestoreStatus::Restored),
+        ]
+    );
+    // Not moved: still in the bin, still restorable.
+    assert_eq!(summary(&js, &op).restorable, 2);
 }
 
 #[test]
@@ -261,20 +344,14 @@ fn selection_reports_unsupported_and_unrestorable_items() {
         .with(|j| {
             let mut op = j.begin_operation(ActionKind::HardlinkReplace, false)?;
             let b = j.write_intents(&mut op, vec![intent(ActionKind::HardlinkReplace, "C:/d")])?;
-            j.write_results(
-                &mut op,
-                b,
-                vec![Outcome::Succeeded {
-                    recycle_id: Some("hl-id".into()),
-                }],
-            )?;
+            j.write_results(&mut op, b, vec![Outcome::succeeded(Some("hl-id".into()))])?;
             let id = op.id().clone();
             j.end_operation(op, EndStatus::Completed)?;
             Ok(id)
         })
         .unwrap();
 
-    let r = restore(&js, Some(&bin), &op, Some(&[1, 0, 1, 99]), false).unwrap();
+    let r = restore(&js, Some(&bin), &op, Some(&[1, 0, 1, 99]), false, &guards()).unwrap();
     assert_eq!(
         statuses(&r),
         vec![
@@ -282,7 +359,7 @@ fn selection_reports_unsupported_and_unrestorable_items() {
             (1, RestoreStatus::NotRestorable)
         ]
     );
-    let r = restore(&js, Some(&bin), &hl, None, false).unwrap();
+    let r = restore(&js, Some(&bin), &hl, None, false, &guards()).unwrap();
     assert_eq!(statuses(&r), vec![(0, RestoreStatus::NotSupported)]);
     assert!(r.restore_operation.is_none(), "nothing journaled");
     assert_eq!(restore_calls(&bin), 1);
@@ -290,9 +367,16 @@ fn selection_reports_unsupported_and_unrestorable_items() {
     let rows = items(&js, &hl, 0, 10).unwrap();
     assert!(!rows.items[0].restorable && rows.items[0].undo_unsupported);
     assert_eq!(
-        restore(&js, Some(&bin), &OperationId("nope".into()), None, false)
-            .unwrap_err()
-            .code,
+        restore(
+            &js,
+            Some(&bin),
+            &OperationId("nope".into()),
+            None,
+            false,
+            &guards()
+        )
+        .unwrap_err()
+        .code,
         "history.unknownOperation"
     );
 }
@@ -510,7 +594,15 @@ fn real_recycle_bin_round_trip() {
     assert!(!file.exists(), "file went to the Recycle Bin");
     assert_eq!(summary(&js, &op).restorable, 1);
 
-    let r = restore(&js, Some(&bin), &op, None, false).unwrap();
+    let r = restore(
+        &js,
+        Some(&bin),
+        &op,
+        None,
+        false,
+        &RestoreGuards::platform(),
+    )
+    .unwrap();
     assert_eq!(statuses(&r), vec![(0, RestoreStatus::Restored)]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "payload");
     assert_eq!(summary(&js, &op).restorable, 0);

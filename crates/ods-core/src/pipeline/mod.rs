@@ -23,7 +23,12 @@
 //! - defensive re-checks independent of the classification: the denylist over **all** names of
 //!   the node known in the tree (hardlinks) and the sync roots;
 //! - a path that is not valid Unicode (the journal records display paths; such a path could not
-//!   be restored from it).
+//!   be restored from it);
+//! - a name on the path (or, for folders, below it) that Win32 path parsing would alter
+//!   ([`ExcludeReason::UnsupportedName`]: trailing dot or space, reserved device names such as
+//!   `CON` or `NUL.txt`, characters like `:`): the shell and the non-verbatim APIs would act on
+//!   another item (`foo.` is parsed as its sibling `foo`). The executors check this again
+//!   (`ods-win`: verbatim paths, shell path equal to the requested one).
 //!
 //! **Folders are one item** (the Recycle Bin moves the whole subtree) and are accepted only if
 //! **every** node below them passes the same gates (no `Keep`, no denied name, no sync folder,
@@ -49,7 +54,11 @@
 //! ([`assess`](crate::recycle::assess), with the folder path-length check fed from the tree);
 //! non-recyclable items (including overflow) are excluded at execution unless the user gives
 //! [`PermanentDeleteConsent`] for this one operation, which the preview offers only when such
-//! items exist. Operations above the bulk thresholds (§10.3; file count over the threshold or
+//! items exist. The overflow check costs each item at `max(logical, allocated)` plus a per-file
+//! overhead and a safety margin ([`RecycleCandidate::cost`](crate::recycle::RecycleCandidate::cost)).
+//! If sync-folder discovery reported a warning, the preview says so first
+//! ([`PreviewWarning::SyncDiscoveryIncomplete`]) and only a dry run may execute: a sync folder
+//! that could not be found is not protected. Operations above the bulk thresholds (§10.3; file count over the threshold or
 //! logical bytes over the threshold) need a typed confirmation: the file count
 //! ([`BulkConfirmation::expected`]). The full item list stays here; the UI pages it
 //! ([`Preview::rows`], [`Preview::excluded_page`]).
@@ -69,18 +78,33 @@
 //! Failures skip the item with a [`SkipCode`]; a vanished volume stops the operation. Then the
 //! batch's recyclability is assessed again (the bin may have filled up).
 //!
+//! The executor gets each item's identity ([`ItemIdentity`](crate::recycle::ItemIdentity))
+//! and checks it once more **right before acting on that item** (Windows: in `PreDeleteItem`
+//! for the Recycle Bin, on the deletion handle itself for permanent deletes); an item changed
+//! since re-validation is skipped with its [`SkipCode`]. What remains between that check and
+//! the move is documented by the executor; changes **inside** a folder after its recursive
+//! re-validation are recycled with the folder (and can be restored with it).
+//!
 //! # 4. Execution ([`execute`])
 //!
 //! Batches of at most [`BATCH_MAX_ITEMS`] items and [`BATCH_MAX_FILES`] files (folders count
 //! their files): large enough to amortize the per-batch journal flushes and the
 //! `IFileOperation` call, small enough that re-validation happens shortly before the batch
-//! runs and that cancelling takes effect within seconds. Per batch: cancel check →
+//! runs (the window until the per-item check above is one batch) and that cancelling takes
+//! effect within seconds. Per batch: cancel check →
 //! re-validation → journal intents (flushed; a failure aborts before anything runs) → execute
 //! only the items of the returned [`PendingBatch`](crate::journal::PendingBatch) that passed →
 //! journal results (flushed; a failure stops the operation). Dry runs never call the executor
 //! and journal [`Outcome::Simulated`](crate::journal::Outcome::Simulated). Recycle batches run
 //! first, then permanent deletes. A vanished volume, a refusal or an executor failure stops the
-//! remaining batches.
+//! remaining batches. Non-recyclable items without consent are journaled as skipped
+//! (`notRecyclable`) in batches of their own, before the others, so the history shows them.
+//! The operation is journaled as `permanentDelete` when it only deletes permanently, else as
+//! `recycle` (a mixed operation; each item records its own action). An item the Recycle Bin
+//! engine deleted instead of recycling is reported as deleted permanently
+//! ([`Outcome::is_deleted_not_recycled`](crate::journal::Outcome::is_deleted_not_recycled),
+//! [`ExecutionSummary::deleted_not_recycled`]), never as recycled. Failures carry a short,
+//! path-free message key ([`failure_key`](crate::journal::failure_key)).
 //!
 //! # 5. Re-measure
 //!
@@ -130,16 +154,23 @@ pub use preview::{
 pub use removed::RemovedNodes;
 pub use revalidate::{
     FreeSpace, ObserveError, Observed, RevalidationFailure, Revalidator, SkipCode, check_observed,
-    revalidate_item,
+    check_observed_with, observe_skip_code, revalidate_item,
 };
 pub use select::{
     ActionItem, Blocker, ExcludeReason, Excluded, Expected, Selection, SelectionOutcome, select,
 };
 
 /// Most items in one batch.
-pub const BATCH_MAX_ITEMS: usize = 1000;
-/// Most files in one batch (a folder item counts the files below it, at least 1).
-pub const BATCH_MAX_FILES: u64 = 10_000;
+///
+/// Small enough that re-validating a batch (attribute opens, ~0.1 ms per entry, folder items
+/// recursively) plus its journal flushes takes well under a second, so the last item of a
+/// batch is acted on shortly after it was checked; the executor additionally re-checks each
+/// item's identity right before acting on it ([`ItemIdentity`](crate::recycle::ItemIdentity)).
+/// Large enough that the two `FlushFileBuffers` per batch stay negligible.
+pub const BATCH_MAX_ITEMS: usize = 200;
+/// Most files in one batch (a folder item counts the files below it, at least 1): bounds the
+/// recursive re-validation of folder items per batch (see [`BATCH_MAX_ITEMS`]).
+pub const BATCH_MAX_FILES: u64 = 2_000;
 
 /// Everything the pipeline needs to know about one scan.
 #[derive(Clone, Copy)]

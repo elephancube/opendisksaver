@@ -450,6 +450,29 @@ fn volume_by_mount_point(parsed: &Parsed) -> Result<(String, usize), CanonError>
     Ok((key, mount.comps.len()))
 }
 
+/// `path` with a `\\?\` prefix if it is an absolute drive path (`C:\…`), so that the Win32
+/// path normalization (trailing dots and spaces removed, device names) does not apply: the
+/// name is taken as it is on disk. Other forms are returned unchanged.
+pub(crate) fn verbatim(path: &Path) -> PathBuf {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let drive = raw.len() >= 3
+        && raw[1] == COLON
+        && (raw[2] == BS || raw[2] == SLASH)
+        && char::from_u32(u32::from(raw[0])).is_some_and(|c| c.is_ascii_alphabetic());
+    if !drive {
+        return path.to_path_buf();
+    }
+    let mut w: Vec<u16> = r"\\?\".encode_utf16().collect();
+    w.extend(raw.iter().map(|&c| if c == SLASH { BS } else { c }));
+    PathBuf::from(std::ffi::OsString::from_wide(&w))
+}
+
+/// [`canonicalize`] of the [`verbatim`] form: an absolute drive path's names are taken as on
+/// disk (`C:\a\foo.` is `foo.`, not `foo`).
+pub fn canonicalize_verbatim(path: &Path) -> Result<CanonicalPath, CanonError> {
+    canonicalize(&verbatim(path))
+}
+
 /// Resolves an OS path to its [`CanonicalPath`]. See the [module docs](self) for the rules.
 /// Opens at most a few handles with no data access; never touches the network.
 pub fn canonicalize(path: &Path) -> Result<CanonicalPath, CanonError> {
@@ -526,7 +549,8 @@ fn append(mut base: CanonicalPath, tail: &[Vec<u16>]) -> CanonicalPath {
 /// The file must exist and must not be a junction or symbolic link (whose names would be the
 /// target's); cloud placeholders are fine (nothing is recalled).
 pub fn hardlink_names(path: &Path) -> Result<Vec<CanonicalPath>, CanonError> {
-    let parsed = parse(path)?;
+    // Verbatim: the re-validated item is `foo.` itself, never its sibling `foo`.
+    let parsed = parse(&verbatim(path))?;
     if matches!(parsed.root, Root::Unc { .. }) {
         return Err(CanonError::Unsupported(path.display().to_string()));
     }
@@ -906,6 +930,50 @@ mod tests {
         let p = parse(Path::new(r"\\?\UNC\srv\share\x")).unwrap();
         assert!(matches!(p.root, Root::Unc { .. }));
         assert!(parse(Path::new(r"\\?\GLOBALROOT\Device\X")).is_err());
+    }
+
+    #[test]
+    fn canon_verbatim_forms() {
+        assert_eq!(
+            verbatim(Path::new(r"C:\a\foo.")),
+            PathBuf::from(r"\\?\C:\a\foo.")
+        );
+        assert_eq!(
+            verbatim(Path::new("C:/a/b ")),
+            PathBuf::from(r"\\?\C:\a\b ")
+        );
+        for kept in [r"\\?\C:\a", r"\\srv\share\a", r"relative\x", r"C:x"] {
+            assert_eq!(verbatim(Path::new(kept)), PathBuf::from(kept));
+        }
+        assert_eq!(
+            rel(&parse(&verbatim(Path::new(r"C:\a\foo."))).unwrap()),
+            "a/foo."
+        );
+    }
+
+    /// H1: the hardlink names of `foo.` are its own, never those of its sibling `foo`.
+    #[test]
+    fn hardlink_names_of_a_trailing_dot_name() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().to_path_buf();
+        let v = |rel: &str| PathBuf::from(format!(r"\\?\{}\{rel}", base.display()));
+        std::fs::write(base.join("foo"), b"plain").unwrap();
+        std::fs::write(v("foo."), b"dot").unwrap();
+        std::fs::hard_link(v("foo."), base.join("other")).unwrap();
+        let names = hardlink_names(&base.join("foo.")).unwrap();
+        let mut leaf: Vec<String> = names
+            .iter()
+            .map(|n| n.file_name().unwrap().to_owned())
+            .collect();
+        leaf.sort();
+        assert_eq!(leaf, ["foo.", "other"]);
+        assert_eq!(
+            canonicalize_verbatim(&base.join("foo."))
+                .unwrap()
+                .file_name(),
+            Some("foo.")
+        );
+        std::fs::remove_file(v("foo.")).unwrap();
     }
 
     #[test]

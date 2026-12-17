@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::ScanContext;
 use crate::aggregate::SizeMode;
 use crate::attrs::{FileAttrs, ReparseTag};
-use crate::canon::{CanonicalPath, node_path, node_paths};
+use crate::canon::{CanonicalPath, node_path, node_paths, win32_alters_name};
 use crate::cloud::has_cloud_markers;
 use crate::denylist::{DenyDecision, DenyReason};
 use crate::model::{FileTime, FsId, NodeFlags, NodeId, NodeTable};
@@ -62,6 +62,12 @@ pub enum ExcludeReason {
     NeedsManualSelection,
     /// The path is not valid Unicode and cannot be recorded faithfully.
     UnrepresentablePath,
+    /// A name on the path (or below a folder) that Win32 paths and the shell would read as
+    /// something else: trailing `.` or space, reserved device names (`CON`, `NUL`, `COM1`, …),
+    /// `:` or other characters Win32 paths cannot carry
+    /// ([`win32_alters_name`](crate::canon::win32_alters_name)). Acting on it through the
+    /// shell could hit a different item.
+    UnsupportedName,
     /// A folder with something below it that must not be acted on; see [`Excluded::blocker`].
     FolderNotActionable,
 }
@@ -296,6 +302,18 @@ fn representable(table: &NodeTable, mut id: NodeId) -> bool {
     }
 }
 
+/// `true` if a name from the scan root (exclusive: its name is the mount path) down to `id`
+/// would be altered by Win32 path normalization or the shell.
+fn has_unsupported_name(table: &NodeTable, mut id: NodeId) -> bool {
+    while table.parent(id).is_some() {
+        if win32_alters_name(&table.display_name(id)) {
+            return true;
+        }
+        id = table.parent(id);
+    }
+    false
+}
+
 fn display(ctx: &ScanContext<'_>, id: NodeId) -> String {
     path_of(ctx.tree, id).unwrap_or_default()
 }
@@ -332,8 +350,10 @@ fn node_block(ctx: &ScanContext<'_>, id: NodeId) -> Option<Block> {
     if flags.contains(NodeFlags::NOT_FOLLOWED) || tag.is_link() {
         return Some((ExcludeReason::Link, None));
     }
-    // Defence in depth, independent of the classification.
-    let names = node_paths(table, ctx.root, id);
+    // Defence in depth, independent of the classification: every name of the file known in
+    // the tree (an extra hardlink row knows only its own name; its owner row knows all).
+    let owner = ctx.tree.link_owner(id).unwrap_or(id);
+    let names = node_paths(table, ctx.root, owner);
     if let DenyDecision::Denied(r) = ctx.denylist.decide_names(&names) {
         return Some((ExcludeReason::Denied, Some(r)));
     }
@@ -397,6 +417,10 @@ fn walk_subtree(ctx: &ScanContext<'_>, root: NodeId) -> Walk {
                 w.block(c, (ExcludeReason::UnrepresentablePath, None));
                 continue;
             };
+            if win32_alters_name(name) {
+                w.block(c, (ExcludeReason::UnsupportedName, None));
+                continue;
+            }
             let len = u32::try_from(name.encode_utf16().count()).unwrap_or(u32::MAX);
             let crel = if rel == 0 {
                 len
@@ -460,6 +484,9 @@ fn evaluate(ctx: &ScanContext<'_>, id: NodeId, origin: Origin) -> Result<ActionI
             id,
             (ExcludeReason::UnrepresentablePath, None),
         ));
+    }
+    if has_unsupported_name(table, id) {
+        return Err(excluded(ctx, id, (ExcludeReason::UnsupportedName, None)));
     }
     let path = display(ctx, id);
     let canonical = node_path(table, ctx.root, id);

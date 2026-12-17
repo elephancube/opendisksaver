@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ScanContext;
 use super::select::{ActionItem, ExcludeReason, Excluded, Selection, select};
+use crate::cloud::SyncRootSource;
 use crate::query::{MAX_PAGE, Page};
 use crate::recycle::{
     NotRecyclableReason, Recyclability, RecycleBin, RecycleCandidate, VolumeSummary, assess,
@@ -130,6 +131,13 @@ pub enum PreviewWarning {
     },
     /// Nothing of the selection can be acted on.
     NothingToAct,
+    /// Some sync-folder sources could not be read, so a sync folder may have been missed
+    /// (deleting there would delete from the cloud): execution is blocked; only a dry run is
+    /// possible.
+    SyncDiscoveryIncomplete {
+        /// The sources that could not be read.
+        sources: Vec<SyncRootSource>,
+    },
 }
 
 /// Aggregates of a preview for the UI.
@@ -183,6 +191,9 @@ pub struct PreviewSummary {
     pub hardlinked_items: u32,
     /// `Review` / `Unclassified` items picked by hand.
     pub manual_review_items: u32,
+    /// Sync-folder discovery was incomplete: only a dry run may execute
+    /// ([`PreviewWarning::SyncDiscoveryIncomplete`]).
+    pub sync_discovery_incomplete: bool,
 }
 
 /// One accepted item for the UI.
@@ -312,15 +323,8 @@ pub fn preview(
     opts: PreviewOptions<'_>,
 ) -> Preview {
     let chosen = select(ctx, sel);
-    let candidates: Vec<RecycleCandidate> = chosen
-        .items
-        .iter()
-        .map(|i| RecycleCandidate {
-            volume: i.canonical.volume().to_owned(),
-            size: i.logical,
-            subtree_rel_len: i.subtree_rel_len,
-        })
-        .collect();
+    let candidates: Vec<RecycleCandidate> =
+        chosen.items.iter().map(super::execute::candidate).collect();
     let assessment = assess(bin, &candidates);
 
     let mut s = PreviewSummary {
@@ -346,6 +350,7 @@ pub fn preview(
         permanent_delete_offered: false,
         hardlinked_items: 0,
         manual_review_items: 0,
+        sync_discovery_incomplete: !ctx.classification.discovery_warnings().is_empty(),
     };
     let mut by_reason: BTreeMap<NotRecyclableReasonKey, (u32, u64)> = BTreeMap::new();
     let mut link_unknown = false;
@@ -433,6 +438,15 @@ pub fn preview(
     }
 
     let w = &mut s.warnings;
+    if s.sync_discovery_incomplete {
+        let mut sources: Vec<SyncRootSource> = Vec::new();
+        for d in ctx.classification.discovery_warnings() {
+            if !sources.contains(&d.source) {
+                sources.push(d.source);
+            }
+        }
+        w.push(PreviewWarning::SyncDiscoveryIncomplete { sources });
+    }
     if opts.dry_run {
         w.push(PreviewWarning::DryRun);
     }

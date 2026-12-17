@@ -53,6 +53,7 @@ const binC: VolumeBin = {
   capacitySource: 'volume',
   used: 12 * GB,
   binDirLen: 40,
+  mountPath: 'C:\\',
 };
 const binD: VolumeBin = {
   volume: 'd:',
@@ -63,6 +64,7 @@ const binD: VolumeBin = {
   capacitySource: 'unknown',
   used: null,
   binDirLen: null,
+  mountPath: 'D:\\',
 };
 
 function summaryOf(rows: PreviewRow[], excluded: Excluded[], dryRun: boolean): PreviewSummary {
@@ -154,6 +156,7 @@ function summaryOf(rows: PreviewRow[], excluded: Excluded[], dryRun: boolean): P
     permanentDeleteOffered: bad.length > 0,
     hardlinkedItems: hardlinked,
     manualReviewItems: manual.length,
+    syncDiscoveryIncomplete: false,
   };
 }
 
@@ -270,6 +273,7 @@ export const actionsMock: ActionsApi = {
       stop: null,
       succeeded: tally(sel('succeeded')),
       deletedPermanently: tally(results.filter((r) => r.action === 'permanentDelete')),
+      deletedNotRecycled: tally([]),
       simulated: tally(sel('simulated')),
       skipped: tally(skipped),
       failed: tally([]),
@@ -287,8 +291,8 @@ export const actionsMock: ActionsApi = {
       space: dryRun
         ? []
         : [
-            { volume: 'c:', before: 40 * GB, after: 40 * GB },
-            { volume: 'd:', before: null, after: null },
+            { volume: 'c:', mountPath: 'C:\\', before: 40 * GB, after: 40 * GB },
+            { volume: 'd:', mountPath: 'D:\\', before: null, after: null },
           ],
       recycledNeedsEmptying: results.some((r) => r.action === 'recycle'),
       journalComplete: true,

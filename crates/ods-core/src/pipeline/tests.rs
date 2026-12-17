@@ -5,13 +5,13 @@ use super::mock::{FaultyJournal, JournalFault, MockFs, TEST_VOLUME, TestScan};
 use super::*;
 use crate::attrs::{FileAttrs, ReparseTag};
 use crate::cloud::{SyncRoot, SyncRootSource};
-use crate::denylist::DenyReason;
+use crate::denylist::{DenyReason, SystemLocations};
 use crate::journal::{JournalIndex, NotRunReason};
 use crate::model::{NodeId, Times};
 use crate::recycle::mock::{MockAction, MockCall, MockRecycleBin};
 use crate::recycle::{
-    BatchReport, CapacitySource, NotRecyclableReason, Recyclability, RecycleBin, RestoreError,
-    VolumeBin,
+    BatchItem, BatchReport, CapacitySource, NotRecyclableReason, Recyclability, RecycleBin,
+    RestoreCheck, RestoreError, VolumeBin,
 };
 use crate::scan::CancelToken;
 use crate::scan::mock::*;
@@ -93,6 +93,7 @@ fn good_bin() -> MockRecycleBin {
         capacity_source: CapacitySource::Volume,
         used: Some(0),
         bin_dir_len: Some(20),
+        mount_path: Some("C:\\".into()),
     });
     b
 }
@@ -642,7 +643,7 @@ fn recycles_in_batches_and_journals_everything() {
     fs.set_free(&[100, 2000]);
     let env = Env::new();
     let o = ExecuteOptions {
-        typed_confirmation: Some(p.summary.bulk.as_ref().unwrap().expected.clone()),
+        typed_confirmation: p.summary.bulk.as_ref().map(|b| b.expected.clone()),
         ..real()
     };
     let mut seen = Vec::new();
@@ -693,11 +694,11 @@ struct CheckingBin {
 }
 
 impl CheckingBin {
-    fn check(&self, items: &[PathBuf]) {
+    fn check(&self, items: &[BatchItem]) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let idx = JournalIndex::load(&self.dir);
         let op = &idx.operations[0];
-        for p in items {
+        for p in items.iter().map(|i| &i.path) {
             let e = op
                 .items
                 .iter()
@@ -712,21 +713,26 @@ impl RecycleBin for CheckingBin {
     fn volume_bin(&self, volume: &str) -> VolumeBin {
         self.inner.volume_bin(volume)
     }
-    fn recycle(&self, items: &[PathBuf], cancel: &CancelToken) -> BatchReport {
+    fn recycle(&self, items: &[BatchItem], cancel: &CancelToken) -> BatchReport {
         self.check(items);
         self.inner.recycle(items, cancel)
     }
     fn delete_permanently(
         &self,
-        items: &[PathBuf],
+        items: &[BatchItem],
         consent: PermanentDeleteConsent,
         cancel: &CancelToken,
     ) -> BatchReport {
         self.check(items);
         self.inner.delete_permanently(items, consent, cancel)
     }
-    fn restore(&self, id: &str, original: &Path) -> Result<PathBuf, RestoreError> {
-        self.inner.restore(id, original)
+    fn restore(
+        &self,
+        id: &str,
+        original: &Path,
+        check: &RestoreCheck<'_>,
+    ) -> Result<PathBuf, RestoreError> {
+        self.inner.restore(id, original, check)
     }
 }
 
@@ -863,7 +869,7 @@ fn non_recyclable_items_need_per_operation_consent() {
     let p = preview(&s.ctx(), &all_tmp(), &bin, opts(false));
     let fs = MockFs::from_scan(&s.ctx());
     let env = Env::new();
-    // Without consent: skipped, nothing deleted, no journal operation.
+    // Without consent: skipped, nothing deleted, but journaled as skipped (audit trail).
     let r = run(
         &s,
         &p,
@@ -874,10 +880,25 @@ fn non_recyclable_items_need_per_operation_consent() {
         &CancelToken::new(),
     )
     .unwrap();
-    assert_eq!(r.summary.status, ExecStatus::NothingToDo);
+    assert_eq!(r.summary.status, ExecStatus::Completed);
     assert_eq!(r.summary.skipped.items, 2);
+    assert!(r.items.iter().all(|i| i.journaled));
     assert!(bin.deleted().is_empty() && bin.recycled().is_empty());
-    assert!(env.index().operations.is_empty());
+    assert!(
+        bin.calls()
+            .iter()
+            .all(|c| matches!(c, MockCall::VolumeBin(_)))
+    );
+    let idx = env.index();
+    assert_eq!(idx.operations.len(), 1);
+    let op = &idx.operations[0];
+    assert_eq!(op.kind, ActionKind::Recycle);
+    assert!(!op.is_incomplete() && op.end.is_some());
+    assert_eq!(op.items.len(), 2);
+    assert!(op.items.iter().all(|i| matches!(
+        &i.outcome,
+        Some(Outcome::Skipped { reason }) if reason == "notRecyclable"
+    )));
     // With consent: deleted permanently.
     let o = ExecuteOptions {
         permanent_delete: Some(PermanentDeleteConsent::granted_for_this_operation()),
@@ -887,11 +908,23 @@ fn non_recyclable_items_need_per_operation_consent() {
     assert_eq!(bin.deleted().len(), 2);
     assert_eq!(r.summary.deleted_permanently.items, 2);
     assert!(!r.summary.recycled_needs_emptying);
-    let op = &env.index().operations[0];
+    let idx = env.index();
+    let op = idx
+        .operations
+        .iter()
+        .find(|o| o.id == r.summary.operation.clone().unwrap())
+        .unwrap();
+    // A permanent-delete-only operation is recorded as such (not as `recycle`).
+    assert_eq!(op.kind, ActionKind::PermanentDelete);
     assert!(
         op.items
             .iter()
             .all(|i| i.intent.action == ActionKind::PermanentDelete)
+    );
+    assert_eq!(
+        idx.summary(&op.id).unwrap().deleted_permanently.count,
+        2,
+        "history counts them as deleted permanently"
     );
 }
 
@@ -1045,7 +1078,7 @@ fn cancel_between_batches() {
     let fs = MockFs::from_scan(&s.ctx());
     let cancel = CancelToken::new();
     let o = ExecuteOptions {
-        typed_confirmation: Some(p.summary.bulk.as_ref().unwrap().expected.clone()),
+        typed_confirmation: p.summary.bulk.as_ref().map(|b| b.expected.clone()),
         ..real()
     };
     let env = Env::new();
@@ -1131,7 +1164,7 @@ fn volume_gone_stops_remaining_batches() {
     let p = preview(&s.ctx(), &all_tmp(), &bin, opts(false));
     let fs = MockFs::from_scan(&s.ctx());
     let o = ExecuteOptions {
-        typed_confirmation: Some(p.summary.bulk.as_ref().unwrap().expected.clone()),
+        typed_confirmation: p.summary.bulk.as_ref().map(|b| b.expected.clone()),
         ..real()
     };
     let r = run(
@@ -1253,4 +1286,320 @@ fn result_rows_are_paged_and_filtered() {
         r"Users\Me\x.tmp"
     );
     assert_eq!(r.rows(ResultFilter::Succeeded, 1, 10).items.len(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review R3 regressions
+// ---------------------------------------------------------------------------------------------
+
+/// H1: names Win32 path normalization or the shell would alter are never acted on: `foo.`
+/// would be recycled (or deleted) as its sibling `foo`.
+#[test]
+fn names_win32_would_alter_are_excluded() {
+    let s = TestScan::new(dir(
+        "",
+        [dir(
+            "Users",
+            [dir(
+                "Me",
+                [
+                    file("foo.tmp", 1),
+                    file("foo.tmp.", 2),
+                    file("bar.tmp ", 3),
+                    file("CON.tmp", 4),
+                    file("nul", 5),
+                    dir("dot.", [file("in.tmp", 6)]),
+                    dir("holder", [file("ok.tmp", 7), file("COM1", 8)]),
+                    dir("fine", [file("ok.tmp", 9)]),
+                ],
+            )],
+        )],
+    ));
+    let picks = [
+        "Users/Me/foo.tmp.",
+        "Users/Me/bar.tmp ",
+        "Users/Me/CON.tmp",
+        "Users/Me/nul",
+        "Users/Me/dot./in.tmp",
+        "Users/Me/dot.",
+    ];
+    let o = select(
+        &s.ctx(),
+        &manual(&picks.iter().map(|p| s.find(p)).collect::<Vec<_>>()),
+    );
+    assert!(o.items.is_empty(), "{:?}", o.items);
+    for p in picks {
+        assert_eq!(
+            excluded_reason(&o, s.find(p)),
+            ExcludeReason::UnsupportedName,
+            "{p}"
+        );
+    }
+    // A folder with such a name inside is rejected as a whole, with the blocker.
+    let holder = s.find("Users/Me/holder");
+    let o = select(&s.ctx(), &manual(&[holder, s.find("Users/Me/fine")]));
+    assert_eq!(o.items.len(), 1);
+    let e = o.excluded.iter().find(|e| e.node == holder.0).unwrap();
+    assert_eq!(e.reason, ExcludeReason::FolderNotActionable);
+    assert_eq!(
+        e.blocker.as_ref().unwrap().reason,
+        ExcludeReason::UnsupportedName
+    );
+    // The rule selection never takes them either; the regular sibling is taken.
+    let o = select(&s.ctx(), &all_tmp());
+    let taken: Vec<&str> = o.items.iter().map(|i| i.path.as_str()).collect();
+    assert!(taken.contains(&r"Users\Me\foo.tmp"), "{taken:?}");
+    assert!(
+        taken
+            .iter()
+            .all(|p| !p.ends_with('.') && !p.ends_with(' ') && !p.contains("CON")),
+        "{taken:?}"
+    );
+}
+
+/// L6: the selection's own denylist re-check uses every name of the file known in the tree,
+/// also when the selected row is an extra hardlink name (which knows only its own name), even
+/// if the classification were wrong.
+#[test]
+fn every_tree_name_of_a_hardlink_is_rechecked_at_selection() {
+    // The denied name comes first in scan order, so it is the owner row and the allowed
+    // name is the extra row that only knows itself.
+    let tree = dir(
+        "",
+        [
+            dir("data", [dir("apps", [hardlink("h.tmp", 5, 10)])]),
+            dir("zz", [dir("proj", [hardlink("h.tmp", 5, 10)])]),
+        ],
+    );
+    // Classified with a denylist that does not know `data/apps` ...
+    let mut s = TestScan::build(
+        tree,
+        true,
+        vec![],
+        mock::TEST_RULES,
+        &TestScan::locations(),
+        &[],
+    );
+    let a = s.find("zz/proj/h.tmp");
+    let b = s.find("data/apps/h.tmp");
+    assert!(
+        s.tree.link_owner(a).is_some() || s.tree.link_owner(b).is_some(),
+        "one row is an extra hardlink name"
+    );
+    let o = select(&s.ctx(), &manual(&[a, b]));
+    assert_eq!(o.items.len(), 2, "lenient denylist: both names pass");
+    // ... while the pipeline's denylist (as at execution) denies it as a program folder:
+    // both rows are refused, whichever of them is the extra name.
+    let strict = SystemLocations {
+        additional_program_files: vec![TestScan::path("data/apps")],
+        ..TestScan::locations()
+    };
+    s.denylist = crate::denylist::Denylist::new(&strict);
+    let o = select(&s.ctx(), &manual(&[a, b]));
+    assert!(o.items.is_empty(), "{:?}", o.items);
+    for id in [a, b] {
+        assert_eq!(excluded_reason(&o, id), ExcludeReason::Denied);
+    }
+}
+
+fn discovery_warning() -> crate::cloud::DiscoveryWarning {
+    crate::cloud::DiscoveryWarning {
+        source: SyncRootSource::DropboxInfo,
+        message: "info.json unreadable".into(),
+    }
+}
+
+/// M3: with incomplete sync-folder discovery the preview shows a blocking warning and only a
+/// dry run executes.
+#[test]
+fn incomplete_sync_discovery_blocks_execution() {
+    let s = TestScan::build(
+        fixture(),
+        true,
+        vec![sync_root()],
+        mock::TEST_RULES,
+        &TestScan::locations(),
+        &[discovery_warning()],
+    );
+    let bin = good_bin();
+    let p = preview(&s.ctx(), &all_tmp(), &bin, opts(false));
+    assert!(p.summary.sync_discovery_incomplete);
+    assert!(
+        p.summary
+            .warnings
+            .contains(&PreviewWarning::SyncDiscoveryIncomplete {
+                sources: vec![SyncRootSource::DropboxInfo]
+            })
+    );
+    let fs = MockFs::from_scan(&s.ctx());
+    let env = Env::new();
+    assert!(matches!(
+        check_execute(&p, &real()),
+        Err(ExecuteError::SyncDiscoveryIncomplete)
+    ));
+    let r = run(
+        &s,
+        &p,
+        &real(),
+        &bin,
+        &fs,
+        &env.journal(),
+        &CancelToken::new(),
+    );
+    assert!(matches!(r, Err(ExecuteError::SyncDiscoveryIncomplete)));
+    assert_eq!(
+        ExecuteError::SyncDiscoveryIncomplete.code(),
+        "actions.syncDiscoveryIncomplete"
+    );
+    // Even a preview computed without the flag cannot run on such a scan.
+    let mut forged = p.clone();
+    forged.summary.sync_discovery_incomplete = false;
+    let r = run(
+        &s,
+        &forged,
+        &real(),
+        &bin,
+        &fs,
+        &env.journal(),
+        &CancelToken::new(),
+    );
+    assert!(matches!(r, Err(ExecuteError::SyncDiscoveryIncomplete)));
+    assert!(bin.recycled().is_empty() && bin.deleted().is_empty());
+    assert!(env.index().operations.is_empty());
+    // A dry run is allowed (it changes nothing).
+    let dry = ExecuteOptions {
+        dry_run: true,
+        ..real()
+    };
+    let r = run(&s, &p, &dry, &bin, &fs, &env.journal(), &CancelToken::new()).unwrap();
+    assert!(r.summary.dry_run && r.summary.simulated.items > 0);
+    assert!(bin.recycled().is_empty());
+}
+
+/// M1: every item reaches the executor with its scan-time identity; an item that changed
+/// between re-validation and the action is skipped by the executor and not reported removed.
+#[test]
+fn executor_gets_identities_and_late_changes_are_skipped() {
+    let s = scan();
+    let bin = good_bin();
+    bin.script(
+        r"Users\Me\x.tmp",
+        MockAction::ChangedBeforeAction(SkipCode::IdentityChanged),
+    );
+    let p = preview(&s.ctx(), &all_tmp(), &bin, opts(false));
+    let fs = MockFs::from_scan(&s.ctx());
+    let env = Env::new();
+    let r = run(
+        &s,
+        &p,
+        &real(),
+        &bin,
+        &fs,
+        &env.journal(),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let ids = bin.identities();
+    assert_eq!(ids.len(), 2);
+    for (path, id) in &ids {
+        let id = id.as_ref().expect("identity");
+        let node = s.find(&path.to_string_lossy().replace('\\', "/"));
+        assert_eq!(
+            id.canonical,
+            crate::canon::node_path(s.tree.table(), &s.root, node)
+        );
+        assert_eq!(id.expected, Expected::of(s.tree.table(), node));
+        assert_eq!(id.volume_serial, s.tree.volume().serial);
+    }
+    let x = r
+        .items
+        .iter()
+        .find(|i| i.path == r"Users\Me\x.tmp")
+        .unwrap();
+    assert_eq!(
+        x.outcome,
+        Outcome::Skipped {
+            reason: "identityChanged".into()
+        }
+    );
+    assert!(!r.removed.contains(&NodeId(x.node)));
+    assert_eq!(r.summary.status, ExecStatus::Completed);
+    assert_eq!(r.summary.succeeded.items, 1);
+}
+
+/// M2: an item the OS deleted instead of recycling counts as deleted permanently (not as
+/// recycled), and the journal marks it.
+#[test]
+fn deleted_instead_of_recycled_is_reported_as_permanent() {
+    let s = scan();
+    let bin = good_bin();
+    bin.script(r"Users\Me\x.tmp", MockAction::DeletedNotRecycled);
+    bin.script(r"Users\Me\y.tmp", MockAction::DeletedNotRecycled);
+    let p = preview(&s.ctx(), &all_tmp(), &bin, opts(false));
+    let fs = MockFs::from_scan(&s.ctx());
+    let env = Env::new();
+    let r = run(
+        &s,
+        &p,
+        &real(),
+        &bin,
+        &fs,
+        &env.journal(),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(r.summary.succeeded.items, 2);
+    assert_eq!(r.summary.deleted_permanently.items, 2);
+    assert_eq!(r.summary.deleted_not_recycled.items, 2);
+    assert!(
+        !r.summary.recycled_needs_emptying,
+        "nothing went to the Recycle Bin"
+    );
+    assert_eq!(r.removed.len(), 2);
+    let idx = env.index();
+    let op = &idx.operations[0];
+    assert!(op.items.iter().all(|i| {
+        i.outcome
+            .as_ref()
+            .is_some_and(Outcome::is_deleted_not_recycled)
+    }));
+    let sum = idx.summary(&op.id).unwrap();
+    assert_eq!(sum.deleted_not_recycled.count, 2);
+    assert_eq!(sum.deleted_permanently.count, 2);
+    assert_eq!(sum.restorable, 0);
+}
+
+/// G1, G2: the space change carries the mount path, and failures get a short reason key.
+#[test]
+fn space_has_a_mount_path_and_failures_a_reason() {
+    let s = scan();
+    let bin = good_bin();
+    bin.script(r"Users\Me\x.tmp", MockAction::Fail(0x8007_0020));
+    bin.script(r"Users\Me\y.tmp", MockAction::Fail(0x8000_4005));
+    let p = preview(&s.ctx(), &all_tmp(), &bin, opts(false));
+    let fs = MockFs::from_scan(&s.ctx());
+    let env = Env::new();
+    let r = run(
+        &s,
+        &p,
+        &real(),
+        &bin,
+        &fs,
+        &env.journal(),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let msg = |path: &str| match &r.items.iter().find(|i| i.path == path).unwrap().outcome {
+        Outcome::Failed { message, .. } => message.clone(),
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(msg(r"Users\Me\x.tmp").as_deref(), Some("inUse"));
+    assert_eq!(
+        msg(r"Users\Me\y.tmp"),
+        None,
+        "no key: the UI shows the code"
+    );
+    assert_eq!(r.summary.space[0].volume, TEST_VOLUME);
+    // The mock root is named "" (no mount path); a real scan's root is its mount path.
+    assert_eq!(r.summary.space[0].mount_path, None);
 }

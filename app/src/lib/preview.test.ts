@@ -7,12 +7,14 @@ import {
   canExecute,
   codeMessage,
   excludedMessages,
+  executionBlocked,
   freeSpaceDelta,
   groupsOf,
   listedWarnings,
   resultRows,
   typedConfirmation,
   volumeLabel,
+  volumeName,
   warningMessage,
 } from './preview';
 
@@ -42,6 +44,7 @@ function summary(over: Partial<PreviewSummary> = {}): PreviewSummary {
     permanentDeleteOffered: false,
     hardlinkedItems: 0,
     manualReviewItems: 0,
+    syncDiscoveryIncomplete: false,
     ...over,
   };
 }
@@ -210,6 +213,26 @@ describe('excludedMessages', () => {
   });
 });
 
+describe('incomplete sync-folder discovery', () => {
+  it('blocks real execution but allows a dry run', () => {
+    const s = summary({ syncDiscoveryIncomplete: true });
+    expect(executionBlocked(s)).toBe(true);
+    expect(canExecute(s, '')).toBe(false);
+    const dry = summary({ syncDiscoveryIncomplete: true, dryRun: true });
+    expect(executionBlocked(dry)).toBe(false);
+    expect(canExecute(dry, '')).toBe(true);
+  });
+  it('names the sources that could not be read', () => {
+    const m = warningMessage(
+      { kind: 'syncDiscoveryIncomplete', sources: ['cloudFiles', 'dropboxInfo'] },
+      fmt,
+    );
+    expect(m.key).toBe('actions.warning.syncDiscoveryIncomplete');
+    expect(m.params).toEqual({ sources: 'Cloud Files, Dropbox' });
+    expect(m.key in en && m.key in ja).toBe(true);
+  });
+});
+
 describe('bins and volumes', () => {
   const bin = (over: Partial<VolumeBin>): VolumeBin => ({
     volume: 'c:',
@@ -220,6 +243,7 @@ describe('bins and volumes', () => {
     capacitySource: 'volume',
     used: 25,
     binDirLen: null,
+    mountPath: null,
     ...over,
   });
   it('computes the fill ratio', () => {
@@ -233,6 +257,13 @@ describe('bins and volumes', () => {
     expect(volumeLabel('c:')).toBe('C:');
     expect(volumeLabel('\\\\?\\d:\\')).toBe('D:');
     expect(volumeLabel('\\\\?\\volume{abc}')).toBe('\\\\?\\volume{abc}');
+  });
+  it('names volumes by their mount path when known', () => {
+    expect(volumeName('{abc}', 'C:\\')).toBe('C:');
+    expect(volumeName('{abc}', 'd:\\')).toBe('D:');
+    expect(volumeName('{abc}', 'C:\\Mount\\Data\\')).toBe('C:\\Mount\\Data');
+    expect(volumeName('{abc}', null)).toBe('{abc}');
+    expect(volumeName('c:', undefined)).toBe('C:');
   });
   it('computes free space change', () => {
     expect(freeSpaceDelta({ before: 10, after: 25 })).toBe(15);
@@ -249,6 +280,7 @@ describe('resultRows', () => {
     stop: null,
     succeeded: t(2),
     deletedPermanently: t(0),
+    deletedNotRecycled: t(0),
     simulated: t(0),
     skipped: t(0),
     failed: t(0),

@@ -117,6 +117,33 @@ impl ReparseTag {
     pub const CLOUD: Self = Self(0x9000_001A);
     /// `IO_REPARSE_TAG_CLOUD_MASK`: bits that distinguish `CLOUD` from `CLOUD_1..CLOUD_F`.
     pub const CLOUD_MASK: u32 = 0x0000_F000;
+    /// Name-surrogate bit of a reparse tag: the reparse point names another file or folder
+    /// (junctions, symlinks, mount points, WSL symlinks, WCI links, …).
+    pub const NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+    /// `IO_REPARSE_TAG_PROJFS`: Projected File System placeholder (VFS for Git, …).
+    pub const PROJFS: Self = Self(0x9000_001C);
+    /// `IO_REPARSE_TAG_PROJFS_TOMBSTONE`.
+    pub const PROJFS_TOMBSTONE: Self = Self(0xA000_0022);
+    /// `IO_REPARSE_TAG_HSM`: hierarchical storage management (data may be offline).
+    pub const HSM: Self = Self(0xC000_0004);
+    /// `IO_REPARSE_TAG_HSM2`.
+    pub const HSM2: Self = Self(0x8000_0006);
+    /// `IO_REPARSE_TAG_FILE_PLACEHOLDER`: Windows 8.1 OneDrive placeholder.
+    pub const FILE_PLACEHOLDER: Self = Self(0x8000_0015);
+    /// `IO_REPARSE_TAG_WCI`: Windows Container Isolation placeholder.
+    pub const WCI: Self = Self(0x8000_0018);
+    /// `IO_REPARSE_TAG_WCI_1`.
+    pub const WCI_1: Self = Self(0x9000_1018);
+    /// `IO_REPARSE_TAG_WCI_TOMBSTONE`.
+    pub const WCI_TOMBSTONE: Self = Self(0xA000_001F);
+    /// `IO_REPARSE_TAG_STORAGE_SYNC`: Azure File Sync tiered file.
+    pub const STORAGE_SYNC: Self = Self(0x8000_001E);
+    /// `IO_REPARSE_TAG_STORAGE_SYNC_FOLDER`.
+    pub const STORAGE_SYNC_FOLDER: Self = Self(0x9000_0027);
+    /// `IO_REPARSE_TAG_ONEDRIVE`.
+    pub const ONEDRIVE: Self = Self(0x8000_0021);
+    /// `IO_REPARSE_TAG_APPXSTRM`: streamed app package file.
+    pub const APPXSTRM: Self = Self(0xC000_0014);
 
     /// `IO_REPARSE_TAG_CLOUD_n` for `n` in `0..=0xF` (`n == 0` is [`Self::CLOUD`]).
     ///
@@ -142,10 +169,35 @@ impl ReparseTag {
         self.0 & !Self::CLOUD_MASK == Self::CLOUD.0
     }
 
-    /// `true` for name-surrogate link tags that must never be followed during a scan
-    /// (mount point / junction, symlink, app execution alias).
+    /// `true` for link tags that must never be followed and are never acted on as "a folder
+    /// of files": every name-surrogate tag ([`Self::NAME_SURROGATE_BIT`]: mount point /
+    /// junction, symlink, WSL symlink, WCI link, …) and the app execution alias (a link that
+    /// lacks the bit).
     pub const fn is_link(self) -> bool {
-        matches!(self, Self::MOUNT_POINT | Self::SYMLINK | Self::APPEXECLINK)
+        self.0 & Self::NAME_SURROGATE_BIT != 0 || self.0 == Self::APPEXECLINK.0
+    }
+
+    /// `true` for placeholder tags whose data (or folder listing) may be fetched on access
+    /// by a filter driver: cloud files ([`Self::is_cloud`]), ProjFS, HSM, Windows Container
+    /// Isolation, Azure File Sync, legacy OneDrive placeholders and streamed app packages.
+    /// Such items are never acted on and never enumerated (no hydration, §9).
+    pub const fn is_placeholder(self) -> bool {
+        self.is_cloud()
+            || matches!(
+                self,
+                Self::PROJFS
+                    | Self::PROJFS_TOMBSTONE
+                    | Self::HSM
+                    | Self::HSM2
+                    | Self::FILE_PLACEHOLDER
+                    | Self::WCI
+                    | Self::WCI_1
+                    | Self::WCI_TOMBSTONE
+                    | Self::STORAGE_SYNC
+                    | Self::STORAGE_SYNC_FOLDER
+                    | Self::ONEDRIVE
+                    | Self::APPXSTRM
+            )
     }
 }
 
@@ -182,6 +234,47 @@ mod tests {
             assert!(!t.is_cloud(), "{t:?}");
         }
         assert!(ReparseTag::SYMLINK.is_link());
+    }
+
+    #[test]
+    fn links_and_placeholders() {
+        // Every name surrogate is a link (WSL symlink, WCI link, global reparse), plus the
+        // app execution alias, which lacks the bit.
+        for t in [
+            0xA000_0003,
+            0xA000_000C,
+            0xA000_001D,
+            0xA000_0027,
+            0xA000_0019,
+            0x8000_001B,
+        ] {
+            assert!(ReparseTag(t).is_link(), "{t:#x}");
+        }
+        for t in [
+            0,
+            0x8000_0017,
+            0x8000_0013,
+            0x9000_001A,
+            0x9000_001C,
+            0x8000_0099,
+        ] {
+            assert!(!ReparseTag(t).is_link(), "{t:#x}");
+        }
+        for t in [
+            ReparseTag::CLOUD,
+            ReparseTag::cloud(3),
+            ReparseTag::PROJFS,
+            ReparseTag::HSM,
+            ReparseTag::WCI,
+            ReparseTag::STORAGE_SYNC,
+            ReparseTag::APPXSTRM,
+        ] {
+            assert!(t.is_placeholder(), "{t:?}");
+        }
+        // WOF compression and data deduplication keep their data local.
+        for t in [ReparseTag::NONE, ReparseTag::WOF, ReparseTag(0x8000_0013)] {
+            assert!(!t.is_placeholder(), "{t:?}");
+        }
     }
 
     #[test]

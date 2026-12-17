@@ -46,7 +46,7 @@ fn code_of(e: &windows::core::Error) -> u32 {
 }
 
 /// Maps a Win32 error code.
-fn observe_error(code: u32) -> ObserveError {
+pub(crate) fn observe_error(code: u32) -> ObserveError {
     match code {
         // FILE_NOT_FOUND, PATH_NOT_FOUND, BAD_NETPATH, INVALID_NAME, DIRECTORY (a component
         // is a file now)
@@ -99,9 +99,10 @@ fn open_attrs(path: &Path) -> Result<OwnedHandle, ObserveError> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h.0 as RawHandle) })
 }
 
-impl Revalidator for WinRevalidator {
-    fn observe(&self, path: &Path) -> Result<Observed, ObserveError> {
-        let h = open_attrs(path)?;
+/// What an open handle shows (attributes, reparse tag, size, last write time, file id,
+/// volume serial, link count, final path). Reads no data.
+pub(crate) fn observe_handle(h: &OwnedHandle) -> Result<Observed, ObserveError> {
+    {
         let raw = HANDLE(h.as_raw_handle());
         let mut bhfi = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: valid handle; `bhfi` is writable.
@@ -160,8 +161,14 @@ impl Revalidator for WinRevalidator {
             fs_id,
             volume_serial: Some(u64::from(bhfi.dwVolumeSerialNumber)),
             link_count: Some(bhfi.nNumberOfLinks),
-            final_path: canonical_of_handle(&h).ok(),
+            final_path: canonical_of_handle(h).ok(),
         })
+    }
+}
+
+impl Revalidator for WinRevalidator {
+    fn observe(&self, path: &Path) -> Result<Observed, ObserveError> {
+        observe_handle(&open_attrs(path)?)
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, ObserveError> {

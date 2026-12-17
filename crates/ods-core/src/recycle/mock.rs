@@ -1,13 +1,13 @@
 //! Scriptable in-memory [`RecycleBin`] for pipeline and UI tests. Touches no files.
 //!
 //! ```
-//! use std::path::PathBuf;
-//! use ods_core::recycle::{RecycleBin, mock::{MockAction, MockRecycleBin}};
+//! use ods_core::recycle::{BatchItem, RecycleBin, mock::{MockAction, MockRecycleBin}};
 //! use ods_core::scan::CancelToken;
 //!
 //! let bin = MockRecycleBin::new();
 //! bin.script("C:/in-use.txt", MockAction::Fail(0x8007_0020));
-//! let r = bin.recycle(&[PathBuf::from("C:/a.txt"), PathBuf::from("C:/in-use.txt")], &CancelToken::new());
+//! let items = [BatchItem::unchecked("C:/a.txt"), BatchItem::unchecked("C:/in-use.txt")];
+//! let r = bin.recycle(&items, &CancelToken::new());
 //! assert!(r.stop.is_none());
 //! assert_eq!(bin.recycled().len(), 1);
 //! ```
@@ -17,10 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{
-    BatchReport, PermanentDeleteConsent, RecycleBin, RestoreError, SKIP_NOT_RECYCLABLE, StopReason,
-    VolumeBin,
+    BatchItem, BatchReport, ItemIdentity, PermanentDeleteConsent, RecycleBin, RestoreCheck,
+    RestoreError, SKIP_NOT_RECYCLABLE, StopReason, VolumeBin,
 };
+use crate::canon::CanonicalPath;
 use crate::journal::Outcome;
+use crate::pipeline::SkipCode;
 use crate::scan::CancelToken;
 
 /// What the mock does with one path.
@@ -37,6 +39,12 @@ pub enum MockAction {
     /// Requests cancellation through the given token right before this item (simulates the
     /// user pressing Cancel mid-batch).
     CancelBefore,
+    /// The item changed between re-validation and the action (its identity check fails right
+    /// before it is acted on): skipped with this reason, the batch goes on.
+    ChangedBeforeAction(SkipCode),
+    /// Recycling: the OS removed the item without putting it in the Recycle Bin
+    /// ([`Outcome::deleted_not_recycled`]); the batch goes on. Permanent delete: succeeds.
+    DeletedNotRecycled,
 }
 
 /// Win32 `ERROR_NOT_READY` as an `HRESULT`, used for [`MockAction::VolumeGone`].
@@ -65,6 +73,8 @@ struct State {
     deleted: Vec<PathBuf>,
     occupied: HashSet<PathBuf>,
     calls: Vec<MockCall>,
+    identities: Vec<(PathBuf, Option<ItemIdentity>)>,
+    resolved: HashMap<PathBuf, CanonicalPath>,
     next_id: u64,
 }
 
@@ -122,16 +132,29 @@ impl MockRecycleBin {
         v
     }
 
+    /// Every item handed to `recycle` / `delete_permanently` with its identity, in order.
+    pub fn identities(&self) -> Vec<(PathBuf, Option<ItemIdentity>)> {
+        self.st().identities.clone()
+    }
+
+    /// Where `path` resolves now for [`RecycleBin::restore`]'s [`RestoreCheck`] (unset paths
+    /// are not checked).
+    pub fn resolve_as(&self, path: impl Into<PathBuf>, canonical: CanonicalPath) {
+        self.st().resolved.insert(path.into(), canonical);
+    }
+
     /// All calls so far.
     pub fn calls(&self) -> Vec<MockCall> {
         self.st().calls.clone()
     }
 
-    fn run(&self, items: &[PathBuf], cancel: &CancelToken, recycle: bool) -> BatchReport {
+    fn run(&self, items: &[BatchItem], cancel: &CancelToken, recycle: bool) -> BatchReport {
         let mut st = self.st();
         let mut outcomes = Vec::with_capacity(items.len());
         let mut stop = None;
-        for p in items {
+        for it in items {
+            st.identities.push((it.path.clone(), it.identity.clone()));
+            let p = &it.path;
             if let Some(s) = stop {
                 outcomes.push(Outcome::NotRun {
                     reason: StopReason::not_run_reason(s),
@@ -156,12 +179,21 @@ impl MockRecycleBin {
                         let id = format!("mock-bin:{}", st.next_id);
                         st.in_bin.insert(id.clone(), p.clone());
                         st.recycled.push(p.clone());
-                        Outcome::Succeeded {
-                            recycle_id: Some(id),
-                        }
+                        Outcome::succeeded(Some(id))
                     } else {
                         st.deleted.push(p.clone());
-                        Outcome::Succeeded { recycle_id: None }
+                        Outcome::succeeded(None)
+                    }
+                }
+                MockAction::ChangedBeforeAction(code) => Outcome::Skipped {
+                    reason: code.code().into(),
+                },
+                MockAction::DeletedNotRecycled => {
+                    st.deleted.push(p.clone());
+                    if recycle {
+                        Outcome::deleted_not_recycled()
+                    } else {
+                        Outcome::succeeded(None)
                     }
                 }
                 MockAction::Fail(code) => Outcome::Failed {
@@ -176,7 +208,7 @@ impl MockRecycleBin {
                 }
                 MockAction::Refuse => {
                     st.deleted.push(p.clone());
-                    Outcome::Succeeded { recycle_id: None }
+                    Outcome::succeeded(None)
                 }
                 MockAction::VolumeGone => {
                     stop = Some(StopReason::VolumeGone);
@@ -202,26 +234,34 @@ impl RecycleBin for MockRecycleBin {
             .unwrap_or_else(|| VolumeBin::unknown(volume))
     }
 
-    fn recycle(&self, items: &[PathBuf], cancel: &CancelToken) -> BatchReport {
-        self.st().calls.push(MockCall::Recycle(items.to_vec()));
+    fn recycle(&self, items: &[BatchItem], cancel: &CancelToken) -> BatchReport {
+        self.st().calls.push(MockCall::Recycle(paths(items)));
         self.run(items, cancel, true)
     }
 
     fn delete_permanently(
         &self,
-        items: &[PathBuf],
+        items: &[BatchItem],
         _consent: PermanentDeleteConsent,
         cancel: &CancelToken,
     ) -> BatchReport {
         self.st()
             .calls
-            .push(MockCall::DeletePermanently(items.to_vec()));
+            .push(MockCall::DeletePermanently(paths(items)));
         self.run(items, cancel, false)
     }
 
-    fn restore(&self, recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreError> {
+    fn restore(
+        &self,
+        recycle_id: &str,
+        original: &Path,
+        check: &RestoreCheck<'_>,
+    ) -> Result<PathBuf, RestoreError> {
         let mut st = self.st();
         st.calls.push(MockCall::Restore(recycle_id.to_owned()));
+        if let Some(c) = st.resolved.get(original) {
+            check.check(c)?;
+        }
         let Some(orig) = st.in_bin.get(recycle_id).cloned() else {
             return Err(RestoreError::NotInRecycleBin);
         };
@@ -234,5 +274,27 @@ impl RecycleBin for MockRecycleBin {
         st.in_bin.remove(recycle_id);
         st.occupied.insert(orig.clone());
         Ok(orig)
+    }
+}
+
+fn paths(items: &[BatchItem]) -> Vec<PathBuf> {
+    items.iter().map(|i| i.path.clone()).collect()
+}
+
+/// A [`RestoreCheck`] for tests whose bin never resolves paths: no recorded canonical path,
+/// no sync folders, and a denylist without system locations (which denies **everything**, so
+/// it only suits bins that do not apply the check, like [`MockRecycleBin`] without
+/// [`MockRecycleBin::resolve_as`]).
+pub fn unchecked_restore() -> RestoreCheck<'static> {
+    use std::sync::LazyLock;
+    static DENYLIST: LazyLock<crate::denylist::Denylist> = LazyLock::new(|| {
+        crate::denylist::Denylist::new(&crate::denylist::SystemLocations::default())
+    });
+    static SYNC: LazyLock<crate::cloud::SyncRoots> =
+        LazyLock::new(crate::cloud::SyncRoots::default);
+    RestoreCheck {
+        canonical: None,
+        denylist: &DENYLIST,
+        sync_roots: &SYNC,
     }
 }

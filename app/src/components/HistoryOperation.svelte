@@ -7,6 +7,7 @@
     canUndo,
     endKey,
     outcomeCounts,
+    permanentInMixed,
     outcomeKey,
     reasonMessage,
     restoreStatusMessage,
@@ -27,6 +28,7 @@
 
   const undoable = $derived(canUndo(op));
   const counts = $derived(outcomeCounts(op));
+  const permanent = $derived(permanentInMixed(op));
   const tally = $derived(report ? restoreTally(report) : null);
 
   async function loadItems(reset: boolean) {
@@ -105,10 +107,23 @@
         {t(`history.count.${c.kind}`, { count: c.count, size: fmt.bytes(c.bytes) })}
       </span>
     {/each}
+    {#if permanent}
+      <span class="count failed">
+        {t('history.count.deletedPermanently', {
+          count: permanent.count,
+          size: fmt.bytes(permanent.bytes),
+        })}
+      </span>
+    {/if}
     {#if op.restorable > 0 && !op.dryRun}
       <span class="count">{t('history.count.restorable', { count: op.restorable })}</span>
     {/if}
   </p>
+  {#if op.deletedNotRecycled.count > 0}
+    <p class="problem" role="note">
+      {t('history.deletedNotRecycled', { count: op.deletedNotRecycled.count })}
+    </p>
+  {/if}
   {#if op.dryRun}
     <p class="dry-note">{t('history.dryRunNote')}</p>
   {/if}

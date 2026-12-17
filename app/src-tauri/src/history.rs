@@ -11,6 +11,10 @@
 //!   write-ahead protocol as every other action: a `restore` operation, one intent per item
 //!   (`related` = Recycle Bin id) flushed before anything is moved, then the results. Dry runs
 //!   journal `simulated` and move nothing. Restoring hardlink replacements is M5.
+//!   Where an item would land is checked first ([`RestoreCheck`]): it must resolve to the
+//!   canonical path recorded in the journal and must not be inside the system denylist or a
+//!   sync folder. Undo holds the [`ExecutionGate`] shared with action executions, so it never
+//!   runs while files are being recycled or deleted.
 //!
 //! CSV export writes into the user's Downloads folder under a new, unique name and returns the
 //! path. This needs no save-dialog plugin (no new dependency, permission or capability), and
@@ -23,16 +27,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ods_core::cloud::SyncRoots;
+use ods_core::denylist::Denylist;
 use ods_core::journal::{
     ActionKind, EndStatus, HistoryItem, IntentItem, JournalIndex, OperationId, OperationSummary,
     Outcome, RestoreCandidate, SKIP_NOT_IN_RECYCLE_BIN, StartupReport, utc_stamp,
 };
 use ods_core::query::{MAX_PAGE, Page};
-use ods_core::recycle::{RecycleBin, RestoreError};
+use ods_core::recycle::{RecycleBin, RestoreCheck, RestoreError};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 
+use crate::execution::ExecutionGate;
 use crate::journal_service::{JournalService, JournalServiceError};
 use crate::recycle_service::RecycleService;
 use crate::scan_service::ErrorPayload;
@@ -46,6 +53,8 @@ const SKIP_CONFLICT: &str = "conflict";
 const SKIP_MISMATCH: &str = "mismatch";
 const SKIP_INVALID_ID: &str = "invalidId";
 const SKIP_VOLUME_UNAVAILABLE: &str = "volumeUnavailable";
+const SKIP_PATH_CHANGED: &str = "pathChanged";
+const SKIP_PROTECTED: &str = "protected";
 
 fn err(code: &str) -> ErrorPayload {
     ErrorPayload::new(code, serde_json::json!({}))
@@ -108,6 +117,12 @@ pub enum RestoreStatus {
     InvalidId,
     /// The original volume is not available.
     VolumeUnavailable,
+    /// The original location now resolves elsewhere (a parent folder was replaced by a
+    /// junction, or the volume is mounted elsewhere); nothing was moved.
+    PathChanged,
+    /// The original location is now inside a protected system location or a sync folder;
+    /// nothing was moved.
+    Protected,
     /// The OS call failed.
     Failed {
         /// `HRESULT` / Win32 error code.
@@ -161,8 +176,6 @@ pub struct RestoreReport {
 pub struct HistoryService {
     /// The startup report, computed once per launch; acknowledged operations are removed.
     startup: OnceLock<Mutex<StartupReport>>,
-    /// Serializes undo runs.
-    restore_lock: Mutex<()>,
 }
 
 impl HistoryService {
@@ -372,8 +385,40 @@ fn downloads_dir() -> Result<PathBuf, ErrorPayload> {
 // Undo
 // ---------------------------------------------------------------------------------------------
 
+/// What restoring may not do: land in a protected location or a sync folder.
+pub struct RestoreGuards {
+    /// The system denylist.
+    pub denylist: Denylist,
+    /// Detected sync folders.
+    pub sync_roots: SyncRoots,
+}
+
+impl RestoreGuards {
+    /// This machine's denylist and sync folders.
+    pub fn platform() -> Self {
+        #[cfg(windows)]
+        {
+            use ods_core::cloud::CloudState;
+            let discovery = ods_win::cloud::WinCloudState.discover_sync_roots();
+            Self {
+                denylist: Denylist::new(&ods_win::canon::system_locations()),
+                sync_roots: SyncRoots::new(discovery.roots),
+            }
+        }
+        #[cfg(not(windows))]
+        Self {
+            denylist: Denylist::new(&ods_core::denylist::SystemLocations::default()),
+            sync_roots: SyncRoots::default(),
+        }
+    }
+}
+
 /// What a restore of one item did: the journal outcome and the UI status.
-fn restore_one(bin: &dyn RecycleBin, item: &IntentItem) -> (Outcome, RestoreStatus) {
+fn restore_one(
+    bin: &dyn RecycleBin,
+    item: &IntentItem,
+    guards: &RestoreGuards,
+) -> (Outcome, RestoreStatus) {
     let skipped = |reason: &str, status| {
         (
             Outcome::Skipped {
@@ -385,11 +430,13 @@ fn restore_one(bin: &dyn RecycleBin, item: &IntentItem) -> (Outcome, RestoreStat
     let Some(id) = item.related.as_deref() else {
         return skipped(SKIP_INVALID_ID, RestoreStatus::InvalidId);
     };
-    match bin.restore(id, Path::new(&item.path)) {
-        Ok(_) => (
-            Outcome::Succeeded { recycle_id: None },
-            RestoreStatus::Restored,
-        ),
+    let check = RestoreCheck {
+        canonical: item.canonical.as_deref(),
+        denylist: &guards.denylist,
+        sync_roots: &guards.sync_roots,
+    };
+    match bin.restore(id, Path::new(&item.path), &check) {
+        Ok(_) => (Outcome::succeeded(None), RestoreStatus::Restored),
         Err(RestoreError::NotInRecycleBin) => {
             skipped(SKIP_NOT_IN_RECYCLE_BIN, RestoreStatus::NotInRecycleBin)
         }
@@ -399,6 +446,8 @@ fn restore_one(bin: &dyn RecycleBin, item: &IntentItem) -> (Outcome, RestoreStat
         Err(RestoreError::VolumeUnavailable) => {
             skipped(SKIP_VOLUME_UNAVAILABLE, RestoreStatus::VolumeUnavailable)
         }
+        Err(RestoreError::PathChanged) => skipped(SKIP_PATH_CHANGED, RestoreStatus::PathChanged),
+        Err(RestoreError::Protected) => skipped(SKIP_PROTECTED, RestoreStatus::Protected),
         Err(RestoreError::Os { code }) => (
             Outcome::Failed {
                 code,
@@ -410,7 +459,8 @@ fn restore_one(bin: &dyn RecycleBin, item: &IntentItem) -> (Outcome, RestoreStat
 }
 
 /// Restores items of operation `op` from the Recycle Bin: `selection` lists item indices
-/// (`None`: every restorable item). `bin` may be `None` only for a dry run.
+/// (`None`: every restorable item). `bin` may be `None` only for a dry run. `guards` say where
+/// items may not land.
 ///
 /// Write-ahead per batch: intents (flushed) → restore → results (flushed). Nothing is moved
 /// unless its intent is durable; in a dry run nothing is moved at all.
@@ -420,6 +470,7 @@ pub fn restore(
     op: &OperationId,
     selection: Option<&[u32]>,
     dry_run: bool,
+    guards: &RestoreGuards,
 ) -> Result<RestoreReport, ErrorPayload> {
     let index = load_index(journal)?;
     let entry = index
@@ -507,7 +558,7 @@ pub fn restore(
                 .items()
                 .iter()
                 .map(|it| match (dry_run, bin) {
-                    (false, Some(bin)) => restore_one(bin, it),
+                    (false, Some(bin)) => restore_one(bin, it, guards),
                     _ => (Outcome::Simulated, RestoreStatus::Simulated),
                 })
                 .unzip();
@@ -631,11 +682,11 @@ pub async fn history_restore(
     item_ids: Option<Vec<u32>>,
 ) -> Result<RestoreReport, ErrorPayload> {
     blocking(app, move |app| {
-        let history = app.state::<HistoryService>();
-        let _running = history
-            .restore_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // One file-changing run at a time (shared with action executions).
+        let _permit = app
+            .state::<ExecutionGate>()
+            .try_acquire()
+            .ok_or_else(|| err("history.busy"))?;
         let dry_run = dry_run_forced() || app.state::<SettingsStore>().get().dry_run;
         let bin = if dry_run {
             None
@@ -652,6 +703,7 @@ pub async fn history_restore(
             &op_id,
             item_ids.as_deref(),
             dry_run,
+            &RestoreGuards::platform(),
         )
     })
     .await

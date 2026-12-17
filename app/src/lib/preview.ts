@@ -7,6 +7,7 @@ import type {
   PreviewSummary,
   PreviewWarning,
   RuleGroup,
+  SyncRootSource,
   VerdictSummary,
   VolumeBin,
 } from './api';
@@ -45,8 +46,24 @@ export function warningMessage(
     case 'syncItemsExcluded':
     case 'manualPicks':
       return { key, params: { count: fmt.number(w.items) } };
+    case 'syncDiscoveryIncomplete':
+      return { key, params: { sources: w.sources.map(syncSourceLabel).join(', ') } };
     default:
       return { key };
+  }
+}
+
+/** Name of a sync-folder discovery source (product names; not translated). */
+export function syncSourceLabel(source: SyncRootSource): string {
+  switch (source) {
+    case 'cloudFiles':
+      return 'Cloud Files';
+    case 'oneDriveEnvironment':
+      return 'OneDrive';
+    case 'dropboxInfo':
+      return 'Dropbox';
+    case 'googleDriveMirror':
+      return 'Google Drive';
   }
 }
 
@@ -87,8 +104,17 @@ export function notRecyclableMessage(reason: NotRecyclableReason): Message {
  */
 export function canExecute(summary: PreviewSummary, typed: string): boolean {
   if (summary.items <= 0) return false;
+  if (executionBlocked(summary)) return false;
   if (summary.bulk === null) return true;
   return typed.trim() === summary.bulk.expected;
+}
+
+/**
+ * Real execution is refused (sync-folder discovery was incomplete: a sync folder it missed
+ * would not be protected); dry runs may still run. The backend refuses it as well.
+ */
+export function executionBlocked(summary: PreviewSummary): boolean {
+  return summary.syncDiscoveryIncomplete && !summary.dryRun;
 }
 
 /** What to send as the typed confirmation: `null` when none is required. */
@@ -100,6 +126,18 @@ export function typedConfirmation(summary: PreviewSummary, typed: string): strin
 export function binFill(bin: VolumeBin): number | null {
   if (bin.capacity === null || bin.capacity <= 0 || bin.used === null) return null;
   return Math.min(1, bin.used / bin.capacity);
+}
+
+/**
+ * Display name of a volume: its mount path when known (`C:\` shows as `C:`, a folder mount
+ * as its path), else the drive letter of the key, else the key.
+ */
+export function volumeName(key: string, mountPath: string | null | undefined): string {
+  if (mountPath) {
+    const m = /^(?:\\\\\?\\)?([a-z]:)\\?$/i.exec(mountPath);
+    return m ? m[1].toUpperCase() : mountPath.replace(/\\$/, '');
+  }
+  return volumeLabel(key);
 }
 
 /** Display name of a volume key: the drive letter when the key has one, else the key. */

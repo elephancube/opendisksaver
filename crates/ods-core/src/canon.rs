@@ -55,6 +55,16 @@ impl CanonicalPath {
         &self.rel
     }
 
+    /// The journal's text form: `\\?\Volume{…}\rel` (backslashes) for volume GUID keys,
+    /// `volume/rel` for other keys.
+    pub fn journal_form(&self) -> String {
+        if self.volume.starts_with('{') {
+            format!(r"\\?\Volume{}\{}", self.volume, self.rel.replace('/', "\\"))
+        } else {
+            format!("{}/{}", self.volume, self.rel)
+        }
+    }
+
     /// Path components from the volume root.
     pub fn components(&self) -> impl Iterator<Item = &str> {
         self.rel.split('/').filter(|c| !c.is_empty())
@@ -185,6 +195,44 @@ pub fn node_path(
     out
 }
 
+/// `true` if a file or folder name would not reach the OS unchanged through a plain Win32
+/// path or the shell: the name ends with `.` or a space (Win32 path normalization strips
+/// them, so `foo.` would open the sibling `foo`), contains a character Win32 paths cannot
+/// carry literally (`< > : " / \ | ? *`, control characters; `:` would select an alternate
+/// data stream), is `.` / `..`, or is a reserved DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM0`–`COM9`, `LPT0`–`LPT9`, the superscript-digit forms, `CONIN$`, `CONOUT$`, `CLOCK$`),
+/// with or without an extension and trailing spaces before it.
+///
+/// Such names exist on NTFS (created through `\\?\` paths, WSL or other operating systems).
+/// The action pipeline never acts on them (or on folders containing them): the Recycle Bin
+/// executor goes through the shell, which only takes plain paths (§10).
+pub fn win32_alters_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return true;
+    }
+    if name.ends_with(['.', ' ']) {
+        return true;
+    }
+    if name.chars().any(|c| {
+        (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return true;
+    }
+    let base = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" => true,
+        _ => {
+            let mut cs = upper.chars();
+            let prefix: String = cs.by_ref().take(3).collect();
+            let rest: Vec<char> = cs.collect();
+            (prefix == "COM" || prefix == "LPT")
+                && rest.len() == 1
+                && (rest[0].is_ascii_digit() || matches!(rest[0], '\u{B9}' | '\u{B2}' | '\u{B3}'))
+        }
+    }
+}
+
 /// Canonical paths of all names of a node (primary first, then the extra hardlink names
 /// recorded by the scanner). See [`node_path`]. Hardlink names outside the scan root are not
 /// in the tree; re-validation must ask the OS (`ods_win::canon::hardlink_names`).
@@ -226,6 +274,66 @@ fn append_name(p: &mut CanonicalPath, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_win32_would_alter() {
+        for n in [
+            "foo.",
+            "foo ",
+            "foo. .",
+            "...",
+            ".",
+            "..",
+            "",
+            "a:b",
+            "a:stream:$DATA",
+            "a?b",
+            "a*",
+            "a<b",
+            "a|b",
+            "a\"b",
+            "a/b",
+            "a\\b",
+            "a\u{1}b",
+            "CON",
+            "con",
+            "Con.txt",
+            "NUL.tar.gz",
+            "nul ",
+            "AUX .txt",
+            "PRN",
+            "COM1",
+            "com9.log",
+            "LPT0",
+            "lpt3.x",
+            "COM\u{B9}",
+            "LPT\u{B3}.txt",
+            "CONIN$",
+            "conout$.x",
+            "CLOCK$",
+        ] {
+            assert!(win32_alters_name(n), "{n:?}");
+        }
+        for n in [
+            "foo",
+            ".gitignore",
+            "a.b",
+            " lead",
+            "foo.txt",
+            "COM",
+            "COM10",
+            "LPT",
+            "CONSOLE",
+            "nul_",
+            "auxiliary.txt",
+            "con-1",
+            "日本語",
+            "file .txt",
+            "x..y",
+        ] {
+            assert!(!win32_alters_name(n), "{n:?}");
+        }
+    }
 
     #[test]
     fn normalizes_separators() {

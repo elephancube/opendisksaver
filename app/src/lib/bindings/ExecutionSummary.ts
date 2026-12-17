@@ -31,9 +31,15 @@ stop: StopCause | null,
  */
 succeeded: Tally, 
 /**
- * Of those, deleted permanently.
+ * Of those, deleted permanently (permanent-delete items and recycle items the OS
+ * deleted without putting them in the Recycle Bin).
  */
 deletedPermanently: Tally, 
+/**
+ * Of those, recycle items the OS deleted without putting them in the Recycle Bin: they
+ * cannot be restored (the UI warns).
+ */
+deletedNotRecycled: Tally, 
 /**
  * Dry run: would have been done.
  */

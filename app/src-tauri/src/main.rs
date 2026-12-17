@@ -3,6 +3,7 @@
 
 mod actions;
 mod commands;
+mod execution;
 mod history;
 mod journal_service;
 mod logging;
@@ -54,6 +55,7 @@ fn main() {
         .manage(recycle_service::RecycleService::new())
         .manage(history::HistoryService::default())
         .manage(actions::ActionService::default())
+        .manage(execution::ExecutionGate::default())
         .setup(|app| {
             history::spawn_startup(app.handle());
             Ok(())

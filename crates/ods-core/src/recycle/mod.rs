@@ -35,10 +35,16 @@ pub mod mock;
 #[cfg(test)]
 mod tests;
 
-/// Bytes added to every item's size when checking capacity and overflow: covers the
-/// allocation rounding of the item and the small `$I…` metadata file Windows creates next to
-/// it. Errs on the side of "would overflow" (conservative, §10.2).
+/// Bytes added per **file** (and once more per item, for the `$I…` metadata file Windows
+/// creates next to it) when checking capacity and overflow: covers the allocation rounding of
+/// each file. A folder of thousands of tiny files costs thousands of clusters, not its
+/// logical size. Errs on the side of "would overflow" (conservative, §10.2).
 pub const ITEM_OVERHEAD: u64 = 4096;
+
+/// Safety margin on an item's estimated Recycle Bin cost, in 1/64ths of the cost (≈ 1.6 %):
+/// covers folder entries, MFT records of small files counted differently by the bin, and
+/// rounding in Windows' own accounting, which is not documented.
+pub const COST_MARGIN_64THS: u64 = 1;
 
 /// One mebibyte; the Windows `MaxCapacity` registry value is in these units.
 pub const MIB: u64 = 1024 * 1024;
@@ -103,6 +109,9 @@ pub struct VolumeBin {
     /// Length (UTF-16 units) of the current user's Recycle Bin folder on this volume
     /// (`X:\$Recycle.Bin\<SID>`), if known. Used for the folder path-length check.
     pub bin_dir_len: Option<u32>,
+    /// Where the volume is mounted (`C:\`, or a folder path for a volume mounted in a
+    /// folder), for display; `None` if it has no mount path.
+    pub mount_path: Option<String>,
 }
 
 impl VolumeBin {
@@ -117,6 +126,7 @@ impl VolumeBin {
             capacity_source: CapacitySource::Unknown,
             used: None,
             bin_dir_len: None,
+            mount_path: None,
         }
     }
 
@@ -204,19 +214,37 @@ pub struct RecycleCandidate {
     pub volume: String,
     /// Logical size in bytes (directories: the whole subtree).
     pub size: u64,
+    /// Allocated size in bytes (directories: the whole subtree); 0 if unknown.
+    pub allocated: u64,
+    /// Files in the item (1 for a file; the files below a folder).
+    pub files: u32,
     /// For a directory: the length (UTF-16 units) of the longest path below it, relative to
     /// the directory (`sub\file.txt` = 12). `None` for files, empty or unknown subtrees.
     pub subtree_rel_len: Option<u32>,
 }
 
 impl RecycleCandidate {
-    /// A file (or a directory without subtree information).
+    /// A file (or a directory without subtree information) of `size` logical bytes.
     pub fn new(volume: impl Into<String>, size: u64) -> Self {
         Self {
             volume: volume.into(),
             size,
+            allocated: 0,
+            files: 1,
             subtree_rel_len: None,
         }
+    }
+
+    /// The estimated room the item takes in the Recycle Bin: the larger of its logical and
+    /// allocated sizes, plus [`ITEM_OVERHEAD`] per file and once for the `$I…` file, plus
+    /// [`COST_MARGIN_64THS`].
+    pub fn cost(&self) -> u64 {
+        let files = u64::from(self.files.max(1));
+        let base = self
+            .size
+            .max(self.allocated)
+            .saturating_add(ITEM_OVERHEAD.saturating_mul(files + 1));
+        base.saturating_add((base / 64).saturating_mul(COST_MARGIN_64THS))
     }
 }
 
@@ -284,7 +312,7 @@ pub fn assess(bin: &dyn RecycleBin, items: &[RecycleCandidate]) -> Assessment {
 /// | 4 | `nuke_on_delete` | `NukeOnDelete` |
 /// | 5 | folder contents too long inside the bin (needs `subtree_rel_len` and `bin_dir_len`): `bin_dir_len + 1 + 8 + 1 + subtree_rel_len > MAX_BIN_PATH − BIN_PATH_MARGIN` | `PathTooLong` |
 /// | 6 | capacity unknown | `CapacityUnknown` |
-/// | 7 | `size + ITEM_OVERHEAD > capacity` | `TooLarge` |
+/// | 7 | [`RecycleCandidate::cost`] `> capacity` | `TooLarge` |
 /// | 8 | usage unknown | `UsageUnknown` |
 /// | 9 | does not fit into the remaining room | `Overflow` |
 /// | – | otherwise | `Recyclable` (its cost is taken from the remaining room) |
@@ -368,7 +396,7 @@ fn decide(bin: &VolumeBin, it: &RecycleCandidate, remaining: &mut Option<u64>) -
     let Some(capacity) = bin.capacity else {
         return no(R::CapacityUnknown);
     };
-    let cost = it.size.saturating_add(ITEM_OVERHEAD);
+    let cost = it.cost();
     if cost > capacity {
         return no(R::TooLarge);
     }
@@ -414,6 +442,76 @@ impl StopReason {
             _ => NotRunReason::Aborted,
         }
     }
+}
+
+/// What an item must still be right before the executor acts on it (§10.1, M1): the
+/// scan-time state that re-validation already compared, checked again by the executor on the
+/// item itself immediately before the item is recycled or deleted (`PreDeleteItem` on
+/// Windows, or the handle the item is deleted through). Closes most of the window between
+/// re-validation of a batch and the action on each of its items (an atomic save replacing the
+/// file, a folder swapped for a junction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemIdentity {
+    /// Scan-time state.
+    pub expected: crate::pipeline::Expected,
+    /// Volume serial number of the scan (`VolumeInfo::serial`).
+    pub volume_serial: u64,
+    /// File ids are stable on this volume (compared only then).
+    pub fs_id_stable: bool,
+    /// Canonical path the item's handle must resolve to.
+    pub canonical: crate::canon::CanonicalPath,
+}
+
+impl ItemIdentity {
+    /// Compares what the item looks like now ([`Observed`](crate::pipeline::Observed)) with
+    /// the identity: [`check_observed`](crate::pipeline::check_observed) plus the final path.
+    pub fn check(&self, o: &crate::pipeline::Observed) -> Result<(), crate::pipeline::SkipCode> {
+        crate::pipeline::check_observed_with(
+            &self.expected,
+            o,
+            self.volume_serial,
+            self.fs_id_stable,
+        )?;
+        match &o.final_path {
+            None => Err(crate::pipeline::SkipCode::PathUnverified),
+            Some(p) if p.folded() != self.canonical.folded() => {
+                Err(crate::pipeline::SkipCode::PathChanged)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// One item handed to the executor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchItem {
+    /// The path (the journal's display path).
+    pub path: PathBuf,
+    /// Checked right before acting on the item; an item that no longer matches is skipped
+    /// with the [`SkipCode`](crate::pipeline::SkipCode) of the difference. `None`: not
+    /// checked (tests and tools only; the pipeline always sets it).
+    pub identity: Option<ItemIdentity>,
+}
+
+impl BatchItem {
+    /// An item without an identity check.
+    pub fn unchecked(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            identity: None,
+        }
+    }
+}
+
+impl From<PathBuf> for BatchItem {
+    fn from(path: PathBuf) -> Self {
+        Self::unchecked(path)
+    }
+}
+
+/// Items without identity checks (tests and tools).
+pub fn unchecked_items(paths: &[PathBuf]) -> Vec<BatchItem> {
+    paths.iter().cloned().map(BatchItem::unchecked).collect()
 }
 
 /// Result of executing one batch.
@@ -473,12 +571,52 @@ pub enum RestoreError {
     /// The original location is on a volume that is not available.
     #[error("the original volume is not available")]
     VolumeUnavailable,
+    /// The original location now resolves somewhere else than recorded in the journal (a
+    /// folder on the way was replaced by a junction or link): nothing was moved.
+    #[error("the original location now leads somewhere else")]
+    PathChanged,
+    /// The original location is on the system denylist or inside a sync folder: nothing was
+    /// moved.
+    #[error("the original location is protected")]
+    Protected,
     /// An OS call failed.
     #[error("restore failed with OS error {code:#x}")]
     Os {
         /// `HRESULT` or Win32 error code.
         code: u32,
     },
+}
+
+/// What [`RecycleBin::restore`] checks about where the original location resolves now
+/// (junctions in its parent folders are followed by the OS when moving back).
+#[derive(Clone, Copy)]
+pub struct RestoreCheck<'a> {
+    /// The journal's canonical form of the original location
+    /// ([`CanonicalPath::journal_form`](crate::canon::CanonicalPath::journal_form)), if
+    /// recorded.
+    pub canonical: Option<&'a str>,
+    /// The system denylist.
+    pub denylist: &'a crate::denylist::Denylist,
+    /// Detected sync folders.
+    pub sync_roots: &'a crate::cloud::SyncRoots,
+}
+
+impl RestoreCheck<'_> {
+    /// Checks the canonical path the original location resolves to now: equal to the
+    /// journal's (if recorded), not denied, not inside a sync folder.
+    pub fn check(&self, resolved: &crate::canon::CanonicalPath) -> Result<(), RestoreError> {
+        if let Some(c) = self.canonical
+            && crate::canon::fold(&resolved.journal_form()) != crate::canon::fold(c)
+        {
+            return Err(RestoreError::PathChanged);
+        }
+        if self.denylist.decide(resolved).is_denied()
+            || self.sync_roots.containing(&resolved.folded()).is_some()
+        {
+            return Err(RestoreError::Protected);
+        }
+        Ok(())
+    }
 }
 
 /// Recycle Bin operations of the platform. Implementations must be usable from any thread.
@@ -498,14 +636,19 @@ pub trait RecycleBin: Send + Sync {
     /// the batch is not run ([`StopReason::Refused`]). Successful items carry the recycle id
     /// for [`RecycleBin::restore`].
     ///
-    /// Cancellation is checked before each item.
-    fn recycle(&self, items: &[PathBuf], cancel: &CancelToken) -> BatchReport;
+    /// Cancellation is checked before each item. Each item's [`BatchItem::identity`] is
+    /// checked immediately before the item is recycled; a mismatch skips that item (with the
+    /// difference as reason) and the batch goes on. An item the OS removed without putting it
+    /// in the Recycle Bin is reported as
+    /// [`Outcome::deleted_not_recycled`](crate::journal::Outcome::deleted_not_recycled).
+    fn recycle(&self, items: &[BatchItem], cancel: &CancelToken) -> BatchReport;
 
-    /// Deletes `items` permanently, directories recursively. Only with explicit
-    /// per-operation consent. Cannot be undone.
+    /// Deletes `items` permanently, directories recursively (never following links, never
+    /// enumerating placeholders). Only with explicit per-operation consent. Cannot be undone.
+    /// Identities are checked on the handle the item is deleted through.
     fn delete_permanently(
         &self,
-        items: &[PathBuf],
+        items: &[BatchItem],
         consent: PermanentDeleteConsent,
         cancel: &CancelToken,
     ) -> BatchReport;
@@ -513,6 +656,11 @@ pub trait RecycleBin: Send + Sync {
     /// Restores the Recycle Bin item `recycle_id` (from [`Outcome::Succeeded`]) to its
     /// original location, which must be `original` (the journal's path of the item). Never
     /// overwrites: an existing item at the original path is a [`RestoreError::Conflict`].
-    /// Returns the restored path.
-    fn restore(&self, recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreError>;
+    /// Where the original location resolves now must pass `check`. Returns the restored path.
+    fn restore(
+        &self,
+        recycle_id: &str,
+        original: &Path,
+        check: &RestoreCheck<'_>,
+    ) -> Result<PathBuf, RestoreError>;
 }

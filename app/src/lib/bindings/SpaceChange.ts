@@ -9,6 +9,10 @@ export type SpaceChange = {
  */
 volume: string, 
 /**
+ * Where the volume is mounted (the scan root, e.g. `C:\`), for display.
+ */
+mountPath: string | null, 
+/**
  * Free bytes before the operation.
  */
 before: number | null, 

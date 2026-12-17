@@ -103,12 +103,13 @@ impl CloudState for MockCloudState {
     }
 }
 
-/// `true` if a node carries any cloud placeholder marker: a cloud reparse tag
-/// (`IO_REPARSE_TAG_CLOUD*`) or one of `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS`, `PINNED`,
-/// `UNPINNED`. Such a node belongs to some sync engine even if its folder was not detected,
-/// so it is `Keep` until M4 can read its real state.
+/// `true` if a node carries any cloud placeholder marker: a cloud or other placeholder
+/// reparse tag (`IO_REPARSE_TAG_CLOUD*`, ProjFS, HSM, …; [`ReparseTag::is_placeholder`]) or
+/// one of `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS`, `PINNED`, `UNPINNED`. Such a node belongs
+/// to some sync engine or placeholder provider even if its folder was not detected, so it is
+/// `Keep` (M4 reads the real state of Cloud Files placeholders).
 pub const fn has_cloud_markers(attrs: FileAttrs, tag: ReparseTag) -> bool {
-    tag.is_cloud()
+    tag.is_placeholder()
         || attrs.intersects(
             FileAttrs::RECALL_ON_OPEN
                 .union(FileAttrs::RECALL_ON_DATA_ACCESS)

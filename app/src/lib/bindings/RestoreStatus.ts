@@ -3,7 +3,7 @@
 /**
  * Result of restoring one item.
  */
-export type RestoreStatus = { "kind": "restored" } | { "kind": "simulated" } | { "kind": "conflict" } | { "kind": "notInRecycleBin" } | { "kind": "mismatch" } | { "kind": "invalidId" } | { "kind": "volumeUnavailable" } | { "kind": "failed", 
+export type RestoreStatus = { "kind": "restored" } | { "kind": "simulated" } | { "kind": "conflict" } | { "kind": "notInRecycleBin" } | { "kind": "mismatch" } | { "kind": "invalidId" } | { "kind": "volumeUnavailable" } | { "kind": "pathChanged" } | { "kind": "protected" } | { "kind": "failed", 
 /**
  * `HRESULT` / Win32 error code.
  */

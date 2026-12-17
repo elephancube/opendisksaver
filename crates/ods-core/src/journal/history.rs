@@ -52,6 +52,11 @@ pub struct OperationSummary {
     pub total: OutcomeTally,
     /// Done.
     pub succeeded: OutcomeTally,
+    /// Of those, deleted permanently: `permanentDelete` items and `recycle` items the OS
+    /// deleted without putting them in the Recycle Bin. Cannot be undone.
+    pub deleted_permanently: OutcomeTally,
+    /// Of those, `recycle` items the OS deleted without putting them in the Recycle Bin.
+    pub deleted_not_recycled: OutcomeTally,
     /// Dry run: would have been done.
     pub simulated: OutcomeTally,
     /// Skipped.
@@ -135,6 +140,7 @@ impl JournalIndex {
         op.items.iter().filter_map(move |i| match &i.outcome {
             Some(Outcome::Succeeded {
                 recycle_id: Some(id),
+                ..
             }) if matches!(
                 i.intent.action,
                 ActionKind::Recycle | ActionKind::HardlinkReplace
@@ -262,9 +268,17 @@ impl JournalIndex {
                     None => ("pending".to_owned(), String::new(), String::new()),
                     Some(oc) => {
                         let (detail, recycle) = match oc {
-                            Outcome::Succeeded { recycle_id } => {
-                                (String::new(), recycle_id.clone().unwrap_or_default())
-                            }
+                            Outcome::Succeeded {
+                                recycle_id,
+                                deleted_not_recycled,
+                            } => (
+                                if *deleted_not_recycled {
+                                    "deletedNotRecycled".to_owned()
+                                } else {
+                                    String::new()
+                                },
+                                recycle_id.clone().unwrap_or_default(),
+                            ),
                             Outcome::Simulated => (String::new(), String::new()),
                             Outcome::Skipped { reason } => (reason.clone(), String::new()),
                             Outcome::Failed { code, message } => (
@@ -321,6 +335,8 @@ fn summarize(o: &OperationEntry, restored: &HashSet<&str>) -> OperationSummary {
         end_status: o.end.map(|(_, s)| s),
         total: OutcomeTally::default(),
         succeeded: OutcomeTally::default(),
+        deleted_permanently: OutcomeTally::default(),
+        deleted_not_recycled: OutcomeTally::default(),
         simulated: OutcomeTally::default(),
         skipped: OutcomeTally::default(),
         failed: OutcomeTally::default(),
@@ -333,7 +349,15 @@ fn summarize(o: &OperationEntry, restored: &HashSet<&str>) -> OperationSummary {
         s.total.add(size);
         match &i.outcome {
             None => s.pending.add(size),
-            Some(Outcome::Succeeded { .. }) => s.succeeded.add(size),
+            Some(oc @ Outcome::Succeeded { .. }) => {
+                s.succeeded.add(size);
+                if oc.is_deleted_not_recycled() {
+                    s.deleted_not_recycled.add(size);
+                    s.deleted_permanently.add(size);
+                } else if i.intent.action == ActionKind::PermanentDelete {
+                    s.deleted_permanently.add(size);
+                }
+            }
             Some(Outcome::Simulated) => s.simulated.add(size),
             Some(Outcome::Skipped { .. }) => s.skipped.add(size),
             Some(Outcome::Failed { .. }) => s.failed.add(size),

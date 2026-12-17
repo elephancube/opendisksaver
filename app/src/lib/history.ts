@@ -44,18 +44,37 @@ export function hexCode(code: number): string {
   return `0x${(code >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
 }
 
+/**
+ * Short, path-free text of a failure: the executor's message key (`failure.<key>`) when it
+ * has one, else just the error code.
+ */
+export function failureMessage(code: number, message: string | null | undefined): Message {
+  const key = `failure.${message ?? ''}`;
+  if (message && known(key)) return { key, params: { code: hexCode(code) } };
+  return { key: 'history.reason.failed', params: { code: hexCode(code) } };
+}
+
+/** A recycle item Windows deleted instead of moving it to the Recycle Bin (not restorable). */
+export function isDeletedNotRecycled(outcome: Outcome | null): boolean {
+  return outcome?.status === 'succeeded' && outcome.deletedNotRecycled === true;
+}
+
 /** Why an item was skipped, failed or not run; `null` when there is nothing to explain. */
 export function reasonMessage(outcome: Outcome | null): Message | null {
   if (!outcome) return null;
   switch (outcome.status) {
+    case 'succeeded':
+      return outcome.deletedNotRecycled ? { key: 'history.reason.deletedNotRecycled' } : null;
     case 'skipped': {
       const key = `history.reason.${outcome.reason}`;
-      return known(key)
-        ? { key }
-        : { key: 'history.reason.other', params: { code: outcome.reason } };
+      if (known(key)) return { key };
+      // Re-validation codes share the action screen's texts.
+      const skip = `actions.skip.${outcome.reason}`;
+      if (known(skip)) return { key: skip };
+      return { key: 'history.reason.other', params: { code: outcome.reason } };
     }
     case 'failed':
-      return { key: 'history.reason.failed', params: { code: hexCode(outcome.code) } };
+      return failureMessage(outcome.code, outcome.message);
     case 'notRun':
       return { key: `history.reason.notRun.${outcome.reason}` };
     default:
@@ -86,6 +105,16 @@ export function outcomeCounts(
     { kind: 'pending', ...op.pending },
   ];
   return rows.filter((r) => r.count > 0);
+}
+
+/**
+ * Items deleted permanently within an operation that was not a permanent delete as a whole
+ * (a mixed operation, or recycle items Windows deleted); `null` when there are none.
+ */
+export function permanentInMixed(op: OperationSummary): { count: number; bytes: number } | null {
+  return op.kind !== 'permanentDelete' && op.deletedPermanently.count > 0
+    ? op.deletedPermanently
+    : null;
 }
 
 export function restoreStatusMessage(status: RestoreStatus): Message {

@@ -173,6 +173,17 @@ impl From<SkipCode> for RevalidationFailure {
 /// Compares one observation with the scan-time state (pure). See the
 /// [module docs](super#3-re-validation-revalidator-right-before-each-batch).
 pub fn check_observed(e: &Expected, o: &Observed, volume: &VolumeInfo) -> Result<(), SkipCode> {
+    check_observed_with(e, o, volume.serial, volume.fs_id_stable)
+}
+
+/// [`check_observed`] with the volume facts given separately (executors re-check identities
+/// without a [`VolumeInfo`]).
+pub fn check_observed_with(
+    e: &Expected,
+    o: &Observed,
+    volume_serial: u64,
+    fs_id_stable: bool,
+) -> Result<(), SkipCode> {
     if o.attrs.is_dir() != e.is_dir {
         return Err(SkipCode::TypeChanged);
     }
@@ -189,12 +200,10 @@ pub fn check_observed(e: &Expected, o: &Observed, volume: &VolumeInfo) -> Result
     }
     match o.volume_serial {
         None => return Err(SkipCode::IdentityUnknown),
-        Some(s) if s != volume.serial => return Err(SkipCode::VolumeChanged),
+        Some(s) if s != volume_serial => return Err(SkipCode::VolumeChanged),
         Some(_) => {}
     }
-    if volume.fs_id_stable
-        && let Some(want) = e.fs_id
-    {
+    if fs_id_stable && let Some(want) = e.fs_id {
         match o.fs_id {
             None => return Err(SkipCode::IdentityUnknown),
             Some(got) if got != want => return Err(SkipCode::IdentityChanged),
@@ -210,6 +219,16 @@ pub fn check_observed(e: &Expected, o: &Observed, volume: &VolumeInfo) -> Result
         }
     }
     Ok(())
+}
+
+/// The skip reason for an item that could not be observed (`None`: the volume is gone).
+pub fn observe_skip_code(e: ObserveError) -> Option<SkipCode> {
+    match e {
+        ObserveError::NotFound => Some(SkipCode::Missing),
+        ObserveError::AccessDenied => Some(SkipCode::AccessDenied),
+        ObserveError::VolumeGone => None,
+        ObserveError::Other(_) => Some(SkipCode::ObserveFailed),
+    }
 }
 
 fn item_observe_error(e: ObserveError) -> RevalidationFailure {

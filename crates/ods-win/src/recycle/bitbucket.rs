@@ -191,6 +191,7 @@ pub(crate) fn query_volume_bin(volume: &str) -> VolumeBin {
         .or_else(|| query_used(&guid_root));
     bin.bin_dir_len = super::restore::current_user_sid()
         .map(|sid| bin_dir_len(mount.as_deref().unwrap_or(&guid_root), sid));
+    bin.mount_path = mount;
     bin
 }
 

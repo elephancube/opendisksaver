@@ -13,7 +13,14 @@ export type Outcome = { "status": "succeeded",
  * `psiNewlyCreated` parsing name, e.g. the `$R…` path), used to undo. `None` when
  * nothing went to the Recycle Bin.
  */
-recycleId?: string | null, } | { "status": "simulated" } | { "status": "skipped", 
+recycleId?: string | null, 
+/**
+ * A `recycle` item that the OS removed **without** putting it in the Recycle Bin
+ * (the shell reported it done without a Recycle Bin item and it is gone): it was
+ * deleted permanently and cannot be undone. Written only when `true`; readers that do
+ * not know the field see a success without a Recycle Bin id (not restorable).
+ */
+deletedNotRecycled?: boolean, } | { "status": "simulated" } | { "status": "skipped", 
 /**
  * Stable machine-readable reason code (camelCase, mapped to UI text by the caller).
  */

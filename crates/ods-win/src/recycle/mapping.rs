@@ -8,8 +8,20 @@
 //! matter. Each notification is consumed by at most one item, in input order, so duplicate
 //! inputs stay distinct. Notifications for anything else (children of a folder, connected
 //! files) are ignored.
+//!
+//! The executor queues only items whose shell path has the **same key** as the requested path
+//! (`fileop`), so a key always names the item the pipeline re-validated.
+//!
+//! # Rounds
+//!
+//! The sink re-checks each top-level item's identity in `PreDeleteItem` (right before the
+//! engine moves it). Refusing one item makes the engine cancel the rest of the operation, so
+//! after such a refusal ([`SinkLog::restart`]) every later item is refused as
+//! [`Refusal::Deferred`] and reported as "retry"; the executor runs the remaining items in a
+//! new operation. Each round settles at least the refused item, so rounds end.
 
 use ods_core::journal::{NotRunReason, Outcome};
+use ods_core::pipeline::SkipCode;
 use ods_core::recycle::{BatchReport, SKIP_NOT_RECYCLABLE, StopReason};
 
 /// `COPYENGINE_E_USER_CANCELLED`: what the sink returns to refuse an item.
@@ -48,6 +60,9 @@ pub(crate) struct DeleteEvent {
     pub hr: i32,
     /// Identity of `psiNewlyCreated` (the item in the Recycle Bin), if any.
     pub new_item: Option<String>,
+    /// Reported after an identity refusal ([`SinkLog::restart`]): a cancel code here is the
+    /// engine winding down, not the user declining the nuke warning.
+    pub after_restart: bool,
 }
 
 /// Why the sink refused an item in `PreDeleteItem`.
@@ -57,6 +72,12 @@ pub(crate) enum Refusal {
     NotRecyclable,
     /// The batch had already stopped (cancel, earlier refusal, volume gone).
     Stopped,
+    /// The item is no longer what was re-validated (checked right before the engine moves
+    /// it): skipped with this code, and the rest of the batch goes to a new round.
+    Changed(SkipCode),
+    /// Refused only because an earlier item was refused as [`Refusal::Changed`] in this
+    /// round: retried in the next round.
+    Deferred,
 }
 
 /// Everything the sink observed.
@@ -68,6 +89,8 @@ pub(crate) struct SinkLog {
     pub refusals: Vec<(Option<String>, Refusal)>,
     /// First stop reason.
     pub stop: Option<StopReason>,
+    /// An item was refused as [`Refusal::Changed`]: the rest of this round is retried.
+    pub restart: bool,
 }
 
 /// One input item after preparation.
@@ -83,33 +106,39 @@ fn is_cancel_hr(hr: i32) -> bool {
     hr == HR_USER_CANCELLED || hr == HR_ABORT || hr == 0x8007_04C7_u32 as i32 // ERROR_CANCELLED
 }
 
-/// Builds the batch report. `perform` is the `HRESULT` of `PerformOperations` (`Err` when it
-/// failed). `gone(i)` tells whether input item `i` no longer exists; it is asked only for items
-/// the engine did not recycle, so that one deleted anyway is reported truthfully (as succeeded
-/// without a Recycle Bin id) instead of as skipped.
+/// Builds the batch report of one round, plus per item whether it must be **retried** in a
+/// new round (then its outcome in the report is a placeholder). `perform` is the `HRESULT` of
+/// `PerformOperations` (`Err` when it failed). `gone(i)` tells whether input item `i` no longer
+/// exists; it is asked only for items the engine did not recycle, so that one deleted anyway is
+/// reported truthfully (as deleted without a Recycle Bin item) instead of as skipped.
 ///
 /// Per queued item:
 /// 1. its own `PostDeleteItem` succeeded **with** a Recycle Bin item → succeeded (with the id);
-/// 2. not recycled: a `NotRecyclable` refusal of the item or of anything below it (a folder the
+/// 2. refused as changed → skipped with the re-validation code;
+/// 3. not recycled: a `NotRecyclable` refusal of the item or of anything below it (a folder the
 ///    engine could not recycle is deleted content by content, and the sink refuses those), its
 ///    own notification "done" without a Recycle Bin item (`COPYENGINE_S_NOT_HANDLED`), or a
 ///    cancel code we did not cause (the user answered "No" to the nuke warning) → skipped as
-///    not recyclable (or succeeded without id if it is gone);
-/// 3. refused because the batch had stopped → not run;
-/// 4. its own notification failed → failed with that `HRESULT`;
-/// 5. no notification: not run if the batch stopped, else failed.
+///    not recyclable (or deleted-not-recycled if it is gone);
+/// 4. deferred after a "changed" refusal (or cancelled by the engine because of it, or never
+///    reached) → retry, unless the batch stopped;
+/// 5. refused because the batch had stopped → not run;
+/// 6. its own notification failed → failed with that `HRESULT`;
+/// 7. no notification: not run if the batch stopped, else failed.
 pub(crate) fn map_outcomes(
     items: &[Prepared],
     log: &SinkLog,
     perform: Result<(), i32>,
     gone: &dyn Fn(usize) -> bool,
-) -> BatchReport {
+) -> (BatchReport, Vec<bool>) {
     let not_run = |stop: Option<StopReason>| Outcome::NotRun {
         reason: stop.map_or(NotRunReason::Aborted, StopReason::not_run_reason),
     };
+    let can_retry = log.restart && log.stop.is_none();
     let mut used_events = vec![false; log.events.len()];
     let mut unresolved = false;
     let mut outcomes = Vec::with_capacity(items.len());
+    let mut retry = vec![false; items.len()];
 
     for (idx, it) in items.iter().enumerate() {
         let key = match it {
@@ -130,19 +159,23 @@ pub(crate) fn map_outcomes(
         }) = ev
             && *hr >= 0
         {
-            outcomes.push(Outcome::Succeeded {
-                recycle_id: Some(id.clone()),
-            });
+            outcomes.push(Outcome::succeeded(Some(id.clone())));
             continue;
         }
         let refusal = refusal_for(log, key);
+        if let Some(Refusal::Changed(code)) = refusal {
+            outcomes.push(Outcome::Skipped {
+                reason: code.code().into(),
+            });
+            continue;
+        }
         let not_recyclable = refusal == Some(Refusal::NotRecyclable)
             || ev.is_some_and(|e| e.hr >= 0)
-            || (refusal.is_none() && ev.is_some_and(|e| is_cancel_hr(e.hr)));
+            || (refusal.is_none() && ev.is_some_and(|e| is_cancel_hr(e.hr) && !e.after_restart));
         if not_recyclable {
             outcomes.push(if gone(idx) {
                 tracing::error!("an item the engine did not recycle is gone");
-                Outcome::Succeeded { recycle_id: None }
+                Outcome::deleted_not_recycled()
             } else {
                 Outcome::Skipped {
                     reason: SKIP_NOT_RECYCLABLE.into(),
@@ -150,7 +183,14 @@ pub(crate) fn map_outcomes(
             });
             continue;
         }
-        if refusal == Some(Refusal::Stopped) {
+        let wound_down = refusal == Some(Refusal::Deferred)
+            || ev.is_none_or(|e| e.after_restart && is_cancel_hr(e.hr));
+        if can_retry && wound_down {
+            retry[idx] = true;
+            outcomes.push(not_run(None));
+            continue;
+        }
+        if matches!(refusal, Some(Refusal::Stopped | Refusal::Deferred)) {
             outcomes.push(not_run(log.stop));
             continue;
         }
@@ -184,23 +224,30 @@ pub(crate) fn map_outcomes(
             None
         }
     });
-    BatchReport { outcomes, stop }
+    (BatchReport { outcomes, stop }, retry)
 }
 
-/// The refusal concerning `key` or anything below it (`NotRecyclable` wins over `Stopped`).
+/// The refusal concerning `key` (or, for `NotRecyclable`, anything below it). Precedence:
+/// `NotRecyclable`, `Changed` (the item itself only), `Deferred`, `Stopped`.
 fn refusal_for(log: &SinkLog, key: &str) -> Option<Refusal> {
     let below = if key.ends_with('\\') {
         key.to_owned()
     } else {
         format!("{key}\\")
     };
-    let mut found = None;
+    let rank = |r: &Refusal| match r {
+        Refusal::NotRecyclable => 3,
+        Refusal::Changed(_) => 2,
+        Refusal::Deferred => 1,
+        Refusal::Stopped => 0,
+    };
+    let mut found: Option<Refusal> = None;
     for (k, why) in &log.refusals {
         let Some(k) = k.as_deref() else { continue };
-        if k == key || k.starts_with(&below) {
-            if *why == Refusal::NotRecyclable {
-                return Some(Refusal::NotRecyclable);
-            }
+        let own = k == key;
+        let applies = own
+            || (k.starts_with(&below) && matches!(why, Refusal::NotRecyclable | Refusal::Stopped));
+        if applies && found.is_none_or(|f| rank(why) > rank(&f)) {
             found = Some(*why);
         }
     }
@@ -248,6 +295,7 @@ mod tests {
             source: Some(path_key(src)),
             hr,
             new_item: new.map(str::to_owned),
+            after_restart: false,
         }
     }
 
@@ -277,21 +325,17 @@ mod tests {
             ],
             ..Default::default()
         };
-        let r = map_outcomes(&items, &log, Ok(()), &|_| false);
+        let (r, _) = map_outcomes(&items, &log, Ok(()), &|_| false);
         assert_eq!(r.stop, None);
         assert_eq!(
             r.outcomes,
             vec![
-                Outcome::Succeeded {
-                    recycle_id: Some(r"C:\$Recycle.Bin\S\$R1".into())
-                },
+                Outcome::succeeded(Some(r"C:\$Recycle.Bin\S\$R1".into())),
                 Outcome::Failed {
                     code: 0x8007_0020,
                     message: None
                 },
-                Outcome::Succeeded {
-                    recycle_id: Some("R3".into())
-                },
+                Outcome::succeeded(Some("R3".into())),
             ]
         );
     }
@@ -319,8 +363,9 @@ mod tests {
                 (Some(path_key(r"C:\c")), Refusal::Stopped),
             ],
             stop: Some(StopReason::Refused),
+            ..Default::default()
         };
-        let r = map_outcomes(&items, &log, Err(HR_USER_CANCELLED), &|_| false);
+        let (r, _) = map_outcomes(&items, &log, Err(HR_USER_CANCELLED), &|_| false);
         assert_eq!(r.stop, Some(StopReason::Refused));
         let aborted = Outcome::NotRun {
             reason: NotRunReason::Aborted,
@@ -332,9 +377,7 @@ mod tests {
                     code: 2,
                     message: None
                 },
-                Outcome::Succeeded {
-                    recycle_id: Some("R1".into())
-                },
+                Outcome::succeeded(Some("R1".into())),
                 Outcome::Skipped {
                     reason: SKIP_NOT_RECYCLABLE.into()
                 },
@@ -351,8 +394,9 @@ mod tests {
             events: vec![ev(r"C:\a", 0, Some("R1"))],
             refusals: vec![(Some(path_key(r"C:\b")), Refusal::Stopped)],
             stop: Some(StopReason::Cancelled),
+            ..Default::default()
         };
-        let r = map_outcomes(&items, &log, Err(HR_USER_CANCELLED), &|_| false);
+        let (r, _) = map_outcomes(&items, &log, Err(HR_USER_CANCELLED), &|_| false);
         assert_eq!(
             r.outcomes[1],
             Outcome::NotRun {
@@ -372,7 +416,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let r = map_outcomes(&items, &log, Ok(()), &|_| false);
+        let (r, _) = map_outcomes(&items, &log, Ok(()), &|_| false);
         assert!(matches!(r.outcomes[0], Outcome::Succeeded { .. }));
         assert!(matches!(
             r.outcomes[1],
@@ -385,7 +429,7 @@ mod tests {
 
     #[test]
     fn missing_notification_is_a_failure() {
-        let r = map_outcomes(&[q(r"C:\a")], &SinkLog::default(), Ok(()), &|_| false);
+        let (r, _) = map_outcomes(&[q(r"C:\a")], &SinkLog::default(), Ok(()), &|_| false);
         assert!(matches!(
             r.outcomes[0],
             Outcome::Failed {
@@ -394,7 +438,7 @@ mod tests {
             }
         ));
         assert_eq!(r.stop, None);
-        let r = map_outcomes(
+        let (r, _) = map_outcomes(
             &[q(r"C:\a")],
             &SinkLog::default(),
             Err(0x8007_0005_u32 as i32),
@@ -419,8 +463,9 @@ mod tests {
                 (Some(path_key(r"C:\t\other")), Refusal::Stopped),
             ],
             stop: Some(StopReason::Refused),
+            ..Default::default()
         };
-        let r = map_outcomes(&items, &log, Ok(()), &|_| false);
+        let (r, _) = map_outcomes(&items, &log, Ok(()), &|_| false);
         assert_eq!(
             r.outcomes,
             vec![
@@ -434,19 +479,20 @@ mod tests {
         );
         assert_eq!(r.stop, Some(StopReason::Refused));
         // Had it been deleted anyway, the report must say so.
-        let r = map_outcomes(&items, &log, Ok(()), &|i| i == 0);
-        assert_eq!(r.outcomes[0], Outcome::Succeeded { recycle_id: None });
+        let (r, _) = map_outcomes(&items, &log, Ok(()), &|i| i == 0);
+        assert_eq!(r.outcomes[0], Outcome::deleted_not_recycled());
         // A sibling whose name merely starts the same is not "below".
         let log2 = SinkLog {
             refusals: vec![(Some(path_key(r"C:\t\top2\z")), Refusal::NotRecyclable)],
             events: vec![ev(r"C:\t\top", 0, Some("R"))],
             ..Default::default()
         };
-        let r = map_outcomes(&items[..1], &log2, Ok(()), &|_| false);
+        let (r, _) = map_outcomes(&items[..1], &log2, Ok(()), &|_| false);
         assert!(matches!(
             r.outcomes[0],
             Outcome::Succeeded {
-                recycle_id: Some(_)
+                recycle_id: Some(_),
+                ..
             }
         ));
     }
@@ -457,13 +503,59 @@ mod tests {
             events: vec![ev(r"C:\a", HR_USER_CANCELLED, None)],
             ..Default::default()
         };
-        let r = map_outcomes(&[q(r"C:\a")], &log, Ok(()), &|_| false);
+        let (r, _) = map_outcomes(&[q(r"C:\a")], &log, Ok(()), &|_| false);
         assert_eq!(
             r.outcomes[0],
             Outcome::Skipped {
                 reason: SKIP_NOT_RECYCLABLE.into()
             }
         );
+    }
+
+    /// M1: an item that changed after re-validation is refused right before the move and
+    /// skipped with its code; the items the engine then cancelled (or never reached) are
+    /// retried, while finished ones keep their result.
+    #[test]
+    fn changed_item_is_skipped_and_the_rest_retried() {
+        let items = [q(r"C:\a"), q(r"C:\b"), q(r"C:\c"), q(r"C:\d")];
+        let mut cancelled_c = ev(r"C:\c", HR_USER_CANCELLED, None);
+        cancelled_c.after_restart = true;
+        let log = SinkLog {
+            events: vec![
+                ev(r"C:\a", 0, Some("R1")),
+                ev(r"C:\b", HR_USER_CANCELLED, None),
+                cancelled_c,
+            ],
+            refusals: vec![
+                (
+                    Some(path_key(r"C:\b")),
+                    Refusal::Changed(SkipCode::IdentityChanged),
+                ),
+                (Some(path_key(r"C:\c")), Refusal::Deferred),
+            ],
+            stop: None,
+            restart: true,
+        };
+        let (r, retry) = map_outcomes(&items, &log, Err(HR_USER_CANCELLED), &|_| false);
+        assert_eq!(r.stop, None);
+        assert_eq!(r.outcomes[0], Outcome::succeeded(Some("R1".into())));
+        assert_eq!(
+            r.outcomes[1],
+            Outcome::Skipped {
+                reason: SkipCode::IdentityChanged.code().into()
+            }
+        );
+        assert_eq!(retry, vec![false, false, true, true]);
+
+        // A stop in the same round wins: nothing is retried.
+        let log = SinkLog {
+            stop: Some(StopReason::Cancelled),
+            ..log
+        };
+        let (r, retry) = map_outcomes(&items, &log, Err(HR_USER_CANCELLED), &|_| false);
+        assert_eq!(retry, vec![false; 4]);
+        assert!(matches!(r.outcomes[3], Outcome::NotRun { .. }));
+        assert!(matches!(r.outcomes[1], Outcome::Skipped { .. }));
     }
 
     #[test]

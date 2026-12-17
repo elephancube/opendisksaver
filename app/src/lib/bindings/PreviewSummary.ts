@@ -97,4 +97,9 @@ hardlinkedItems: number,
 /**
  * `Review` / `Unclassified` items picked by hand.
  */
-manualReviewItems: number, };
+manualReviewItems: number, 
+/**
+ * Sync-folder discovery was incomplete: only a dry run may execute
+ * ([`PreviewWarning::SyncDiscoveryIncomplete`]).
+ */
+syncDiscoveryIncomplete: boolean, };

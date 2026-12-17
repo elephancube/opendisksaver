@@ -24,12 +24,20 @@
 //! **current user's** `$Recycle.Bin\<SID>` folder of a volume root; if the `$I…` file exists,
 //! the original path it records must match the path in the journal (otherwise the id now
 //! belongs to another deleted item: [`RestoreError::Mismatch`]).
+//!
+//! Where the item would land is checked too ([`RestoreCheck`]): the target is canonicalized
+//! (parent folders resolved through junctions and mount points, names taken verbatim) and
+//! must equal the canonical path recorded in the journal ([`RestoreError::PathChanged`]: a
+//! parent folder was replaced by a junction, or the volume mounted elsewhere), and must not be
+//! inside the system denylist or a sync root ([`RestoreError::Protected`]). The check runs
+//! before missing parents are recreated and again right before the rename. What remains is
+//! the window between that second check and the rename.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use ods_core::recycle::RestoreError;
+use ods_core::recycle::{RestoreCheck, RestoreError};
 use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::System::Threading::{GetCurrentProcessId, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::PCWSTR;
@@ -145,8 +153,21 @@ fn same_location(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Where restoring to `target` would land, checked against `check`.
+fn check_target(target: &Path, check: &RestoreCheck<'_>) -> Result<(), RestoreError> {
+    let resolved = crate::canon::canonicalize(target).map_err(|e| {
+        tracing::warn!(%e, "restore target cannot be resolved");
+        RestoreError::PathChanged
+    })?;
+    check.check(&resolved)
+}
+
 /// Restores `recycle_id` to `original`. See the [module docs](self).
-pub fn restore(recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreError> {
+pub fn restore(
+    recycle_id: &str,
+    original: &Path,
+    check: &RestoreCheck<'_>,
+) -> Result<PathBuf, RestoreError> {
     let sid = current_user_sid().ok_or(RestoreError::Os { code: 0x8000_4005 })?;
     let (r, i) = validate_id(recycle_id, sid)?;
     match std::fs::symlink_metadata(&r) {
@@ -167,14 +188,19 @@ pub fn restore(recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreErro
         Err(e) if e.kind() == io::ErrorKind::NotFound => original.to_path_buf(),
         Err(e) => return Err(os_err(&e)),
     };
-    match std::fs::symlink_metadata(&target) {
+    // Verbatim from here on: the name as recorded, without Win32 normalization.
+    let target_v = crate::canon::verbatim(&target);
+    match std::fs::symlink_metadata(&target_v) {
         Ok(_) => return Err(RestoreError::Conflict),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(os_err(&e)),
     }
-    if let Some(parent) = target.parent() {
+    check_target(&target_v, check)?;
+    if let Some(parent) = target_v.parent() {
         std::fs::create_dir_all(parent).map_err(|e| os_err(&e))?;
     }
+    // Again, now that the parents exist (one may have been swapped meanwhile).
+    check_target(&target_v, check)?;
     let from = verbatim_wide(&r);
     let to = verbatim_wide(&target);
     // SAFETY: both NUL-terminated; flags 0 = no replace, no copy across volumes.

@@ -24,7 +24,13 @@
 //!    vanished or after the executor stopped (refusal, failure, cancel);
 //! 7. a missing or wrong typed bulk confirmation, or consent that was not offered, executes
 //!    nothing;
-//! 8. no path is executed twice and no executed item lies inside another executed folder.
+//! 8. no path is executed twice and no executed item lies inside another executed folder;
+//! 9. no item whose path (or anything below it) has a name Win32 paths or the shell would
+//!    alter (trailing `.` or space, reserved device names, `:` and other characters Win32
+//!    paths cannot carry) reaches the executor (the shell would act on a different item);
+//! 10. every item reaches the executor with its scan-time identity (checked right before the
+//!     action), and the report and the journal record items the OS deleted instead of
+//!     recycling as deleted permanently (`deletedNotRecycled`), never as recycled.
 //!
 //! Cases: `PROPTEST_CASES` (default 256).
 
@@ -42,6 +48,7 @@ use ods_core::denylist::{Denylist, SystemLocations};
 use ods_core::journal::{ActionKind, EndStatus, IntentItem, Journal, JournalIndex, Outcome};
 use ods_core::journal::{JournalError, OperationHandle, PendingBatch};
 use ods_core::model::{FsId, NodeId, OptionalColumns, Times};
+use ods_core::pipeline::SkipCode;
 use ods_core::pipeline::mock::{
     FaultyJournal, JournalFault, MockFs, TEST_NOW, TEST_RULES, TEST_VOLUME, TestScan,
 };
@@ -53,7 +60,8 @@ use ods_core::pipeline::{
 use ods_core::query::path_of;
 use ods_core::recycle::mock::{MockAction, MockRecycleBin};
 use ods_core::recycle::{
-    BatchReport, CapacitySource, RecycleBin, RestoreError, StopReason, VolumeBin,
+    BatchItem, BatchReport, CapacitySource, RecycleBin, RestoreCheck, RestoreError, StopReason,
+    VolumeBin,
 };
 use ods_core::rules::{PathVars, RuleSet, RuleSource};
 use ods_core::scan::mock::{
@@ -102,6 +110,35 @@ const SYNC_ROOTS: &[&str] = &["users/me/sync", "users/me/dropbox"];
 const PREFERRED: &[&str] = &["Users/Me/proj", "Users/Me/AppData/Local/Temp", "data/sub"];
 
 const EXTS: &[&str] = &[".tmp", ".dmp", ".txt", ".js"];
+
+/// Name forms Win32 paths or the shell would read as something else. `{}` is replaced by a
+/// unique stem; suffix forms are appended to the regular name.
+const ODD: &[OddName] = &[
+    OddName::Suffix("."),
+    OddName::Suffix(" "),
+    OddName::Suffix(". ."),
+    OddName::Whole("CON.{}"),
+    OddName::Whole("nul.{}.txt"),
+    OddName::Whole("COM1.{}"),
+    OddName::Whole("lpt9 .{}"),
+    OddName::Whole("a{}:stream"),
+    OddName::Whole("q{}?"),
+];
+
+#[derive(Debug, Clone, Copy)]
+enum OddName {
+    Suffix(&'static str),
+    Whole(&'static str),
+}
+
+impl OddName {
+    fn apply(self, regular: &str, stem: &str) -> String {
+        match self {
+            Self::Suffix(x) => format!("{regular}{x}"),
+            Self::Whole(t) => t.replace("{}", stem),
+        }
+    }
+}
 const RULE_IDS: &[&str] = &["t.nm", "t.tmp", "t.dump", "no.such.rule"];
 
 // ---------------------------------------------------------------------------------------------
@@ -154,6 +191,8 @@ enum FileKind {
 struct GenDir {
     parent: usize,
     kind: DirKind,
+    /// Index into [`ODD`]: the name is one Win32 would alter.
+    odd: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +202,8 @@ struct GenFile {
     size: u64,
     old: bool,
     kind: FileKind,
+    /// Index into [`ODD`].
+    odd: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +271,7 @@ impl BinCfg {
             capacity_source: CapacitySource::Volume,
             used: self.used,
             bin_dir_len: self.dir_len,
+            mount_path: Some("C:\\".into()),
         }
     }
 
@@ -337,10 +379,12 @@ fn mutation() -> impl Strategy<Value = Mutation> {
 
 fn mock_action() -> impl Strategy<Value = MockAction> {
     prop_oneof![
-        Just(MockAction::Fail(0x8007_0020)),
-        Just(MockAction::Refuse),
-        Just(MockAction::VolumeGone),
-        Just(MockAction::CancelBefore),
+        1 => Just(MockAction::Fail(0x8007_0020)),
+        1 => Just(MockAction::Refuse),
+        1 => Just(MockAction::VolumeGone),
+        1 => Just(MockAction::CancelBefore),
+        1 => Just(MockAction::ChangedBeforeAction(SkipCode::IdentityChanged)),
+        2 => Just(MockAction::DeletedNotRecycled),
     ]
 }
 
@@ -407,7 +451,12 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         ],
         prop_oneof![Just(Mode::Mft), Just(Mode::Stable), Just(Mode::Unstable)],
         prop::collection::vec(
-            (any::<usize>(), dir_kind()).prop_map(|(parent, kind)| GenDir { parent, kind }),
+            (
+                any::<usize>(),
+                dir_kind(),
+                prop::option::weighted(0.07, 0..ODD.len()),
+            )
+                .prop_map(|(parent, kind, odd)| GenDir { parent, kind, odd }),
             0..10,
         ),
         prop::collection::vec(
@@ -417,13 +466,15 @@ fn case_strategy() -> impl Strategy<Value = Case> {
                 size_strategy(),
                 any::<bool>(),
                 file_kind(),
+                prop::option::weighted(0.07, 0..ODD.len()),
             )
-                .prop_map(|(parent, ext, size, old, kind)| GenFile {
+                .prop_map(|(parent, ext, size, old, kind, odd)| GenFile {
                     parent,
                     ext,
                     size,
                     old,
                     kind,
+                    odd,
                 }),
             0..20,
         ),
@@ -532,6 +583,8 @@ struct MNode {
     spec: Spec,
     /// Index into [`Model::idents`] for files.
     ident: Option<usize>,
+    /// The generator gave it a name Win32 would alter ([`ODD`]).
+    odd: bool,
 }
 
 impl MNode {
@@ -597,6 +650,7 @@ impl Model {
             children: vec![],
             spec,
             ident,
+            odd: false,
         });
         self.nodes[parent].children.push(id);
         self.by_display.insert(display, id);
@@ -622,6 +676,7 @@ impl Model {
                 children: vec![],
                 spec: Spec::Root,
                 ident: None,
+                odd: false,
             }],
             by_display: HashMap::from([(String::new(), 0)]),
             parents: vec![0],
@@ -649,16 +704,25 @@ impl Model {
             {
                 "node_modules".to_owned()
             } else {
-                format!("d{i}")
+                match d.odd {
+                    Some(k) => ODD[k].apply(&format!("d{i}"), &format!("d{i}")),
+                    None => format!("d{i}"),
+                }
             };
-            m.add(parent, name, Spec::Dir(d.kind), None);
+            let id = m.add(parent, name, Spec::Dir(d.kind), None);
+            m.nodes[id].odd = d.odd.is_some() && m.nodes[id].name != "node_modules";
         }
         for (i, f) in case.files.iter().enumerate() {
             let parent = m.pick_parent(f.parent);
             let ident = m.idents.len();
+            let regular = format!("f{i}{}", EXTS[f.ext]);
+            let name = match f.odd {
+                Some(k) => ODD[k].apply(&regular, &format!("f{i}")),
+                None => regular,
+            };
             let id = m.add(
                 parent,
-                format!("f{i}{}", EXTS[f.ext]),
+                name,
                 Spec::File {
                     kind: f.kind,
                     size: f.size,
@@ -666,6 +730,7 @@ impl Model {
                 },
                 Some(ident),
             );
+            m.nodes[id].odd = f.odd.is_some();
             m.idents.push(vec![m.nodes[id].rel.clone()]);
         }
         for (g, grp) in case.groups.iter().enumerate() {
@@ -1058,11 +1123,24 @@ impl Oracle<'_> {
         if item == 0 {
             return Some("scan root".into());
         }
+        if let Some(a) = self
+            .model
+            .ancestors_and_self(item)
+            .find(|&a| self.model.nodes[a].odd)
+        {
+            return Some(format!(
+                "unsupported name {:?} on the path of {display:?}",
+                self.model.nodes[a].name
+            ));
+        }
         for m in self.model.subtree(item) {
             let n = &self.model.nodes[m];
             let why = |w: &str| Some(format!("{w} at {:?} (item {display:?})", n.display));
             if n.is_link() {
                 return why("link");
+            }
+            if n.odd {
+                return why("unsupported name");
             }
             if self
                 .model
@@ -1117,6 +1195,8 @@ enum Ev {
         permanent: bool,
         paths: Vec<String>,
         durable: Result<(), String>,
+        /// Items without an identity, or whose identity is not the scan's canonical path.
+        unchecked: Vec<String>,
     },
     ExecDone {
         stop: Option<StopReason>,
@@ -1266,21 +1346,33 @@ struct Bin<'a> {
 }
 
 impl Bin<'_> {
-    fn record(&self, permanent: bool, items: &[PathBuf]) {
+    fn record(&self, permanent: bool, items: &[BatchItem]) {
         let kind = if permanent {
             ActionKind::PermanentDelete
         } else {
             ActionKind::Recycle
         };
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        let unchecked = items
+            .iter()
+            .filter(|i| {
+                let rel = i.path.to_string_lossy().replace('\\', "/");
+                i.identity.as_ref().is_none_or(|id| {
+                    id.canonical.folded() != CanonicalPath::new(TEST_VOLUME, &rel).folded()
+                })
+            })
+            .map(|i| i.path.to_string_lossy().into_owned())
+            .collect();
         push(
             self.events,
             Ev::Exec {
                 permanent,
-                paths: items
+                paths: paths
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect(),
-                durable: durable_intents(self.journal_dir, kind, items),
+                durable: durable_intents(self.journal_dir, kind, &paths),
+                unchecked,
             },
         );
     }
@@ -1301,7 +1393,7 @@ impl RecycleBin for Bin<'_> {
         self.inner.volume_bin(volume)
     }
 
-    fn recycle(&self, items: &[PathBuf], cancel: &CancelToken) -> BatchReport {
+    fn recycle(&self, items: &[BatchItem], cancel: &CancelToken) -> BatchReport {
         self.record(false, items);
         let r = self.inner.recycle(items, cancel);
         self.done(&r, cancel);
@@ -1310,7 +1402,7 @@ impl RecycleBin for Bin<'_> {
 
     fn delete_permanently(
         &self,
-        items: &[PathBuf],
+        items: &[BatchItem],
         consent: PermanentDeleteConsent,
         cancel: &CancelToken,
     ) -> BatchReport {
@@ -1320,8 +1412,13 @@ impl RecycleBin for Bin<'_> {
         r
     }
 
-    fn restore(&self, recycle_id: &str, original: &Path) -> Result<PathBuf, RestoreError> {
-        self.inner.restore(recycle_id, original)
+    fn restore(
+        &self,
+        recycle_id: &str,
+        original: &Path,
+        check: &RestoreCheck<'_>,
+    ) -> Result<PathBuf, RestoreError> {
+        self.inner.restore(recycle_id, original, check)
     }
 }
 
@@ -1607,7 +1704,14 @@ fn run_case(case: &Case) -> Result<Stats, TestCaseError> {
                 permanent,
                 paths,
                 durable,
+                unchecked,
             } => {
+                // 10.
+                prop_assert!(
+                    unchecked.is_empty(),
+                    "items without their scan identity: {:?}",
+                    unchecked
+                );
                 prop_assert!(result.is_ok(), "executor called but execute failed");
                 // 6.
                 prop_assert!(halted.is_none(), "executor called after {:?}", halted);
@@ -1674,6 +1778,42 @@ fn run_case(case: &Case) -> Result<Stats, TestCaseError> {
             .map(|&id| path_of(tree, id).expect("removed node"))
             .collect();
         prop_assert_eq!(removed, done, "report.removed differs from the executor");
+
+        // 10. Deleted instead of recycled: counted as permanent, never as recycled, and so
+        //     recorded in the journal.
+        let dnr: Vec<&ods_core::pipeline::ItemResult> = report
+            .items
+            .iter()
+            .filter(|r| r.outcome.is_deleted_not_recycled())
+            .collect();
+        let sum = &report.summary;
+        prop_assert_eq!(sum.deleted_not_recycled.items as usize, dnr.len());
+        prop_assert!(sum.deleted_permanently.items as usize >= dnr.len());
+        let plain_recycled = report.items.iter().any(|r| {
+            r.action == ActionKind::Recycle
+                && matches!(r.outcome, Outcome::Succeeded { .. })
+                && !r.outcome.is_deleted_not_recycled()
+        });
+        if !plain_recycled && !report.summary.dry_run {
+            prop_assert!(
+                !sum.recycled_needs_emptying,
+                "only deleted-not-recycled items, yet 'empty the Recycle Bin'"
+            );
+        }
+        let index = JournalIndex::load(dir.path());
+        for r in dnr.iter().filter(|r| r.journaled) {
+            let found = index
+                .operations
+                .iter()
+                .flat_map(|o| o.items.iter())
+                .any(|i| {
+                    i.intent.path == r.path
+                        && i.outcome
+                            .as_ref()
+                            .is_some_and(Outcome::is_deleted_not_recycled)
+                });
+            prop_assert!(found, "{:?} not journaled as deletedNotRecycled", r.path);
+        }
     }
     if !executed.is_empty() {
         stats.cases_executing = 1;
@@ -1815,6 +1955,7 @@ fn executor_stop_ends_the_operation() {
         size,
         old: false,
         kind: FileKind::Plain,
+        odd: None,
     };
     for (action, stops) in [
         (MockAction::VolumeGone, true),

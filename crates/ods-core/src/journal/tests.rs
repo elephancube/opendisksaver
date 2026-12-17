@@ -18,9 +18,7 @@ fn item(path: &str, size: u64) -> IntentItem {
 }
 
 fn ok(rid: &str) -> Outcome {
-    Outcome::Succeeded {
-        recycle_id: Some(rid.to_owned()),
-    }
+    Outcome::succeeded(Some(rid.to_owned()))
 }
 
 fn journal(dir: &Path, ms: u64, pid: u32) -> Journal {
@@ -471,11 +469,7 @@ fn journal_restore_candidates() {
     j.write_results(
         &mut op,
         b,
-        vec![
-            ok("$R-a"),
-            ok("$R-b"),
-            Outcome::Succeeded { recycle_id: None },
-        ],
+        vec![ok("$R-a"), ok("$R-b"), Outcome::succeeded(None)],
     )
     .unwrap();
     let id = op.id().clone();
@@ -492,7 +486,7 @@ fn journal_restore_candidates() {
     it.action = ActionKind::Restore;
     it.related = Some("$R-a".into());
     let b = j.write_intents(&mut r, vec![it]).unwrap();
-    j.write_results(&mut r, b, vec![Outcome::Succeeded { recycle_id: None }])
+    j.write_results(&mut r, b, vec![Outcome::succeeded(None)])
         .unwrap();
     j.end_operation(r, EndStatus::Completed).unwrap();
 

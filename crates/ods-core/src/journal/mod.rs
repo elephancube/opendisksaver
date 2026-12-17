@@ -48,6 +48,7 @@ pub use history::{
 };
 pub use record::{
     ActionKind, EndStatus, IntentItem, NotRunReason, OperationId, Outcome, SCHEMA_VERSION,
+    failure_key,
 };
 pub use retention::PruneReport;
 pub use writer::{Journal, OperationHandle, PendingBatch};

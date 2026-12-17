@@ -9,6 +9,12 @@
 //!   once. The effective dry run is re-read from the settings at execution time and ORed with
 //!   the preview's; release builds always run dry ([`dry_run_forced`]).
 //! - Removed nodes are recorded in the scan's `RemovedNodes`, so tree rows show them as removed.
+//! - One file-changing run at a time: an execution holds the [`ExecutionGate`] (shared with
+//!   undo) until its worker ends.
+//! - A panic on the worker is caught: the execution is marked finished (so later executions
+//!   are not refused as busy forever) and the UI gets a `failed` event. The journal is left as
+//!   the panic left it: a batch whose intent was written without results stays outstanding,
+//!   and the next launch's startup scan reports the operation as interrupted.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -30,6 +36,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 
+use crate::execution::ExecutionGate;
 use crate::journal_service::{JournalService, JournalServiceError};
 use crate::recycle_service::RecycleService;
 use crate::scan_service::{ErrorPayload, ScanId, ScanResult, ScanService};
@@ -357,6 +364,10 @@ pub async fn action_execute(
             .state::<RecycleService>()
             .get()
             .map_err(|_| err("actions.recycleUnavailable"))?;
+        let permit = app
+            .state::<ExecutionGate>()
+            .try_acquire()
+            .ok_or_else(|| err("actions.busy"))?;
         let cancel = CancelToken::new();
         service.start(preview_id, cancel.clone())?;
 
@@ -364,53 +375,21 @@ pub async fn action_execute(
         let spawned = std::thread::Builder::new()
             .name("ods-action".into())
             .spawn(move || {
-                let journal = app.state::<JournalService>();
-                let ctx = match context(&r) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = on_event.send(ActionEvent::Failed { error: e });
-                        app.state::<ActionService>().finish(preview_id, None);
-                        return;
-                    }
-                };
+                let _permit = permit;
                 let platform = Platform {
                     bin: bin.as_ref(),
                     fs: fs.as_ref(),
                     space: space.as_ref(),
                 };
-                let mut on_progress = |pr: &ExecProgress| {
-                    let _ = on_event.send(ActionEvent::Progress { progress: *pr });
-                };
-                let result = execute(
-                    &ctx,
-                    &p,
-                    &opts,
-                    platform,
-                    &ServiceJournal(&journal),
-                    &cancel,
-                    &mut on_progress,
-                );
-                match result {
-                    Ok(report) => {
-                        r.removed.insert_all(report.removed.iter().copied());
-                        let summary = report.summary.clone();
-                        tracing::info!(
-                            operation = ?summary.operation,
-                            dry_run = summary.dry_run,
-                            status = ?summary.status,
-                            "action finished"
-                        );
-                        app.state::<ActionService>()
-                            .finish(preview_id, Some(Arc::new(report)));
-                        let _ = on_event.send(ActionEvent::Finished { summary });
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "action did not start");
-                        app.state::<ActionService>().finish(preview_id, None);
-                        let _ = on_event.send(ActionEvent::Failed {
-                            error: err(e.code()),
-                        });
-                    }
+                let panicked = run_guarded(&app.state::<ActionService>(), preview_id, || {
+                    run_execution(
+                        &app, preview_id, &r, &p, &opts, platform, &cancel, &on_event,
+                    );
+                });
+                if panicked {
+                    let _ = on_event.send(ActionEvent::Failed {
+                        error: err("actions.failed"),
+                    });
                 }
             });
         if spawned.is_err() {
@@ -420,6 +399,75 @@ pub async fn action_execute(
         Ok(())
     })
     .await
+}
+
+/// Runs `f` (the worker of execution `preview_id`), catching a panic: the execution is then
+/// marked finished so that it does not stay "running" (refusing every later execution as
+/// busy). Returns whether `f` panicked.
+fn run_guarded(service: &ActionService, preview_id: u32, f: impl FnOnce()) -> bool {
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    if panicked {
+        tracing::error!("action worker panicked; execution ended");
+        service.finish(preview_id, None);
+    }
+    panicked
+}
+
+/// The worker of one execution: runs the pipeline and reports the end on `on_event`.
+#[allow(clippy::too_many_arguments)]
+fn run_execution(
+    app: &AppHandle,
+    preview_id: u32,
+    r: &ScanResult,
+    p: &Preview,
+    opts: &ExecuteOptions,
+    platform: Platform<'_>,
+    cancel: &CancelToken,
+    on_event: &Channel<ActionEvent>,
+) {
+    let journal = app.state::<JournalService>();
+    let ctx = match context(r) {
+        Ok(c) => c,
+        Err(e) => {
+            app.state::<ActionService>().finish(preview_id, None);
+            let _ = on_event.send(ActionEvent::Failed { error: e });
+            return;
+        }
+    };
+    let mut on_progress = |pr: &ExecProgress| {
+        let _ = on_event.send(ActionEvent::Progress { progress: *pr });
+    };
+    let result = execute(
+        &ctx,
+        p,
+        opts,
+        platform,
+        &ServiceJournal(&journal),
+        cancel,
+        &mut on_progress,
+    );
+    match result {
+        Ok(report) => {
+            r.removed.insert_all(report.removed.iter().copied());
+            let summary = report.summary.clone();
+            tracing::info!(
+                operation = ?summary.operation,
+                dry_run = summary.dry_run,
+                status = ?summary.status,
+                "action finished"
+            );
+            app.state::<ActionService>()
+                .finish(preview_id, Some(Arc::new(report)));
+            let _ = on_event.send(ActionEvent::Finished { summary });
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "action did not start");
+            app.state::<ActionService>().finish(preview_id, None);
+            let _ = on_event.send(ActionEvent::Failed {
+                error: err(e.code()),
+            });
+        }
+    }
 }
 
 /// Requests cancellation of the running execution (takes effect between batches, or inside
@@ -493,6 +541,18 @@ mod tests {
             s.store_preview(1, some_preview());
         }
         assert!(s.preview(first).is_err());
+    }
+
+    /// M5: a panicking worker does not leave the execution "running".
+    #[test]
+    fn a_panicking_worker_is_finished() {
+        let s = ActionService::default();
+        let a = s.store_preview(1, some_preview());
+        let b = s.store_preview(1, some_preview());
+        s.start(a, CancelToken::new()).unwrap();
+        assert!(run_guarded(&s, a, || panic!("executor bug")));
+        s.start(b, CancelToken::new()).unwrap();
+        assert!(!run_guarded(&s, b, || {}));
     }
 
     #[test]

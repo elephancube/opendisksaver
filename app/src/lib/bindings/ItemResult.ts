@@ -27,8 +27,8 @@ action: ActionKind,
  */
 outcome: Outcome, 
 /**
- * Recorded in the journal (items skipped as not recyclable without consent, and items of
- * batches that never started, are not).
+ * Recorded in the journal (items of batches that never started, or whose journal write
+ * failed, are not).
  */
 journaled: boolean, 
 /**
