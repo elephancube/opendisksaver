@@ -329,9 +329,9 @@ fn node_block(ctx: &ScanContext<'_>, id: NodeId) -> Option<Block> {
         Verdict::Keep => {
             return Some(match ctx.classification.reason(id) {
                 Reason::Denied(r) => (ExcludeReason::Denied, Some(r)),
-                Reason::SyncFolder(_) | Reason::UnregisteredSyncFolder(_) => {
-                    (ExcludeReason::SyncFolder, None)
-                }
+                Reason::SyncFolder(_)
+                | Reason::CloudFile { .. }
+                | Reason::UnregisteredSyncFolder(_) => (ExcludeReason::SyncFolder, None),
                 Reason::CloudPlaceholder => (ExcludeReason::CloudPlaceholder, None),
                 Reason::NotIndividuallyScanned => (ExcludeReason::NotIndividuallyScanned, None),
                 _ => (ExcludeReason::Keep, None),

@@ -9,6 +9,7 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 windows-core = { workspace = true }
+windows-collections = { workspace = true }
 ods-core = { path = "../ods-core" }
 ods-ipc = { path = "../ods-ipc" }
 ods-mft = { path = "../ods-mft" }

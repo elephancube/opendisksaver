@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ods_core::aggregate::SizeMode;
+use ods_core::cloud::CloudCaches;
 use ods_core::model::{FsKind, NodeId, VolumeInfo};
 use ods_core::query::{
     self, Crumb, MAX_PAGE, NodeDetails, NodeRow, Page, QueryError, SortKey, TreemapNode,
@@ -70,7 +71,7 @@ fn find_volume(volumes: Vec<VolumeEntry>, mount_path: &str) -> Result<VolumeEntr
         .ok_or_else(|| ErrorPayload::new("scan.volumeNotFound", serde_json::json!({})))
 }
 
-/// Volume to scan: must exist and must not be locked.
+/// Volume to scan: must exist, must not be locked and must not be a cloud virtual drive.
 fn pick_scannable(
     volumes: Vec<VolumeEntry>,
     mount_path: &str,
@@ -81,6 +82,11 @@ fn pick_scannable(
             "scan.volumeLocked",
             serde_json::json!({}),
         ));
+    }
+    // A cloud virtual drive lists cloud content on demand: scanning it would cause cloud
+    // traffic (§9.4).
+    if v.cloud_drive.is_some() {
+        return Err(ErrorPayload::new("scan.cloudDrive", serde_json::json!({})));
     }
     Ok(v)
 }
@@ -253,6 +259,15 @@ pub async fn get_verdict_summary(
     Ok(verdicts_of(&r)?.summary.clone())
 }
 
+/// Cloud caches outside sync folders with their sizes (Google Drive streaming cache and
+/// virtual drives, §9.4), information only.
+#[tauri::command]
+pub async fn get_cloud_caches() -> Result<CloudCaches, ErrorPayload> {
+    tauri::async_runtime::spawn_blocking(platform::cloud_caches)
+        .await
+        .map_err(|_| ErrorPayload::new("verdicts.unavailable", serde_json::json!({})))
+}
+
 /// Rules that decided files in this scan, largest first.
 #[tauri::command]
 pub async fn get_rule_groups(
@@ -330,7 +345,11 @@ mod tests {
         a[0].mount_path = "C:\\".into();
         locked.mount_path = "D:\\".into();
         locked.locked = true;
+        let mut cloud = a[0].clone();
+        cloud.mount_path = "G:\\".into();
+        cloud.cloud_drive = Some(ods_core::cloud::CloudService::GoogleDrive);
         a.push(locked);
+        a.push(cloud);
         a
     }
 
@@ -347,6 +366,10 @@ mod tests {
         assert_eq!(
             pick_scannable(volumes(), "Z:\\").unwrap_err().code,
             "scan.volumeNotFound"
+        );
+        assert_eq!(
+            pick_scannable(volumes(), "g:\\").unwrap_err().code,
+            "scan.cloudDrive"
         );
     }
 

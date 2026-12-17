@@ -3,4 +3,4 @@
 /**
  * Where a sync folder was found.
  */
-export type SyncRootSource = "cloudFiles" | "oneDriveEnvironment" | "dropboxInfo" | "googleDriveMirror";
+export type SyncRootSource = "cloudFiles" | "oneDriveEnvironment" | "dropboxInfo" | "googleDriveMirror" | "googleDriveStream";

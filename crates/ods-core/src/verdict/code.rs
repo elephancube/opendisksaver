@@ -2,8 +2,14 @@
 //!
 //! Layout of the `u16`: bits 0–2 verdict, bits 3–5 reason kind, bits 6–15 payload (deny
 //! reason, sync root or rule index). The all-zero code is `Unclassified` without a reason.
+//!
+//! The registered-sync-root kind splits its payload: bits 6–8 the cloud reason
+//! ([`CloudReason`], 0 = no per-file state, e.g. a directory) and bits 9–15 the sync root
+//! (0–126; 127 = root index too large, root unknown).
 
-use crate::cloud::SyncRootIndex;
+use serde::Serialize;
+
+use crate::cloud::{CloudFileState, SyncRootIndex};
 use crate::denylist::DenyReason;
 
 use super::Verdict;
@@ -15,6 +21,70 @@ const PAYLOAD_MAX: u16 = (1 << 10) - 1;
 /// Payload for a sync root whose index does not fit (more than 1022 roots): reason kept,
 /// root unknown.
 const ROOT_OVERFLOW: u16 = PAYLOAD_MAX;
+/// Root bits of the registered-sync-root kind (7 bits above the 3-bit cloud reason).
+const SYNC_ROOT_MAX: u16 = (1 << 7) - 1;
+
+/// Cloud state of a file inside a registered sync root (§7.1 step 3, §9.1).
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudReason {
+    /// Local, in sync, not pinned: `OnlineOnlyCandidate`.
+    Candidate,
+    /// Local and in sync but pinned: `Keep` (unpinning would free it).
+    Pinned,
+    /// Excluded from sync (`PINNED | UNPINNED`): `Keep`.
+    Excluded,
+    /// Not in sync: `Keep`.
+    NotInSync,
+    /// Sync state unknown (not a placeholder, partially local, ambiguous): `Keep`.
+    Unknown,
+    /// Already online-only: `Keep`, information only.
+    OnlineOnly,
+    /// Local and in sync, but online-only is not offered for this service: `Keep`.
+    ProviderNotSupported,
+}
+
+impl CloudReason {
+    /// The reason for a file of state `s` in a root whose service is `supported`.
+    pub const fn of(s: CloudFileState, supported: bool) -> Self {
+        match s {
+            CloudFileState::LocalInSync if supported => Self::Candidate,
+            CloudFileState::LocalInSync => Self::ProviderNotSupported,
+            CloudFileState::Pinned => Self::Pinned,
+            CloudFileState::Excluded => Self::Excluded,
+            CloudFileState::NotInSync => Self::NotInSync,
+            CloudFileState::Unknown => Self::Unknown,
+            CloudFileState::OnlineOnly => Self::OnlineOnly,
+        }
+    }
+
+    const fn bits(self) -> u16 {
+        match self {
+            Self::Candidate => 1,
+            Self::Pinned => 2,
+            Self::Excluded => 3,
+            Self::NotInSync => 4,
+            Self::Unknown => 5,
+            Self::OnlineOnly => 6,
+            Self::ProviderNotSupported => 7,
+        }
+    }
+
+    const fn from_bits(b: u16) -> Option<Self> {
+        Some(match b {
+            1 => Self::Candidate,
+            2 => Self::Pinned,
+            3 => Self::Excluded,
+            4 => Self::NotInSync,
+            5 => Self::Unknown,
+            6 => Self::OnlineOnly,
+            7 => Self::ProviderNotSupported,
+            _ => return None,
+        })
+    }
+}
 
 /// Why a node got its verdict (decoded [`VerdictCode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,8 +95,16 @@ pub enum Reason {
     Denied(DenyReason),
     /// Inside an unregistered sync folder (§9.5); the root if known.
     UnregisteredSyncFolder(Option<SyncRootIndex>),
-    /// Inside a registered sync root (§7.1 step 3); the root if known.
+    /// Inside a registered sync root (§7.1 step 3) without a per-file state (directories,
+    /// folder-only rows, hardlinked files); the root if known.
     SyncFolder(Option<SyncRootIndex>),
+    /// A file inside a registered sync root, by its cloud state; the root if known.
+    CloudFile {
+        /// The sync root, if its index fits the code.
+        root: Option<SyncRootIndex>,
+        /// The cloud state.
+        reason: CloudReason,
+    },
     /// Cloud placeholder markers on the node or a folder above it.
     CloudPlaceholder,
     /// A rule matched: index into [`Classification::rules`](super::Classification::rules).
@@ -113,6 +191,15 @@ const fn root_payload(i: SyncRootIndex) -> u16 {
     if i < ROOT_OVERFLOW { i } else { ROOT_OVERFLOW }
 }
 
+const fn sync_payload(root: SyncRootIndex, cloud: u16) -> u16 {
+    let r = if root < SYNC_ROOT_MAX {
+        root
+    } else {
+        SYNC_ROOT_MAX
+    };
+    (r << 3) | cloud
+}
+
 impl VerdictCode {
     /// `Unclassified`, no reason.
     pub const UNCLASSIFIED: Self = Self(0);
@@ -131,9 +218,19 @@ impl VerdictCode {
         Self::pack(Verdict::Keep, KIND_UNREGISTERED, root_payload(root))
     }
 
-    /// `Keep` inside a registered sync root (M3: before the cloud state is known).
+    /// `Keep` inside a registered sync root without a per-file state (directories, …).
     pub const fn sync_folder(root: SyncRootIndex) -> Self {
-        Self::pack(Verdict::Keep, KIND_SYNC, root_payload(root))
+        Self::pack(Verdict::Keep, KIND_SYNC, sync_payload(root, 0))
+    }
+
+    /// A file inside a registered sync root: `OnlineOnlyCandidate` for
+    /// [`CloudReason::Candidate`], `Keep` otherwise.
+    pub const fn cloud_file(root: SyncRootIndex, reason: CloudReason) -> Self {
+        let v = match reason {
+            CloudReason::Candidate => Verdict::OnlineOnlyCandidate,
+            _ => Verdict::Keep,
+        };
+        Self::pack(v, KIND_SYNC, sync_payload(root, reason.bits()))
     }
 
     /// `Keep` because of cloud placeholder markers.
@@ -182,12 +279,27 @@ impl VerdictCode {
                     .unwrap_or(DenyReason::NoKnownName),
             ),
             KIND_UNREGISTERED => Reason::UnregisteredSyncFolder(root()),
-            KIND_SYNC => Reason::SyncFolder(root()),
+            KIND_SYNC => {
+                let r = p >> 3;
+                let root = (r != SYNC_ROOT_MAX).then_some(r);
+                match CloudReason::from_bits(p & 0b111) {
+                    Some(reason) => Reason::CloudFile { root, reason },
+                    None => Reason::SyncFolder(root),
+                }
+            }
             KIND_CLOUD => Reason::CloudPlaceholder,
             KIND_RULE => Reason::Rule(usize::from(p)),
             KIND_REVIEW => Reason::ReviewCondition,
             KIND_SYNTHETIC => Reason::NotIndividuallyScanned,
             _ => Reason::None,
+        }
+    }
+
+    /// The cloud reason and sync root if this is a file in a registered sync root.
+    pub fn cloud(self) -> Option<(Option<SyncRootIndex>, CloudReason)> {
+        match self.reason() {
+            Reason::CloudFile { root, reason } => Some((root, reason)),
+            _ => None,
         }
     }
 
@@ -242,6 +354,44 @@ mod tests {
             VerdictCode::unregistered_sync(5000).reason(),
             Reason::UnregisteredSyncFolder(None)
         );
+        assert_eq!(
+            VerdictCode::sync_folder(126).reason(),
+            Reason::SyncFolder(Some(126))
+        );
+        assert_eq!(
+            VerdictCode::sync_folder(127).reason(),
+            Reason::SyncFolder(None)
+        );
+        for reason in [
+            CloudReason::Candidate,
+            CloudReason::Pinned,
+            CloudReason::Excluded,
+            CloudReason::NotInSync,
+            CloudReason::Unknown,
+            CloudReason::OnlineOnly,
+            CloudReason::ProviderNotSupported,
+        ] {
+            for (root, decoded) in [(0, Some(0)), (126, Some(126)), (500, None)] {
+                let c = VerdictCode::cloud_file(root, reason);
+                assert_eq!(
+                    c.reason(),
+                    Reason::CloudFile {
+                        root: decoded,
+                        reason
+                    }
+                );
+                assert_eq!(c.cloud(), Some((decoded, reason)));
+                assert_eq!(
+                    c.verdict(),
+                    if reason == CloudReason::Candidate {
+                        Verdict::OnlineOnlyCandidate
+                    } else {
+                        Verdict::Keep
+                    }
+                );
+                assert_eq!(c.rule_index(), None);
+            }
+        }
         let r = VerdictCode::rule(Verdict::Review, MAX_RULES - 1);
         assert_eq!(r.verdict(), Verdict::Review);
         assert_eq!(r.reason(), Reason::Rule(MAX_RULES - 1));

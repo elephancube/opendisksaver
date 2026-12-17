@@ -90,7 +90,12 @@ export function reset(): ScanState {
 
 /** The fast (MFT) scan reads NTFS metadata, so it is offered for unlocked NTFS drives only. */
 export function canFastScan(volume: VolumeEntry | undefined): boolean {
-  return volume !== undefined && !volume.locked && volume.info.fsKind === 'ntfs';
+  return (
+    volume !== undefined &&
+    !volume.locked &&
+    volume.cloudDrive === null &&
+    volume.info.fsKind === 'ntfs'
+  );
 }
 
 /** Reason codes the backend reports for a fast-scan fallback (`scan.fallback.<code>`). */

@@ -14,9 +14,33 @@ denied: SizeTally,
  */
 unregisteredSyncFolder: SizeTally, 
 /**
- * Registered sync roots (until M4 reads their state).
+ * Registered sync roots without a per-file state (folder-only rows, hardlinks).
  */
 syncFolder: SizeTally, 
+/**
+ * Cloud files: pinned (unpinning would free them).
+ */
+cloudPinned: SizeTally, 
+/**
+ * Cloud files: excluded from sync.
+ */
+cloudExcluded: SizeTally, 
+/**
+ * Cloud files: not in sync.
+ */
+cloudNotInSync: SizeTally, 
+/**
+ * Cloud files: sync state unknown.
+ */
+cloudUnknown: SizeTally, 
+/**
+ * Cloud files: already online-only.
+ */
+cloudOnlineOnly: SizeTally, 
+/**
+ * Cloud files: local and in sync, but the service is not supported for online-only.
+ */
+cloudProviderNotSupported: SizeTally, 
 /**
  * Cloud placeholder markers outside detected sync folders.
  */

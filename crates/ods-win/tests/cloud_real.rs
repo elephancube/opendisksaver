@@ -1,5 +1,6 @@
-//! Read-only sync-folder discovery on the real machine: reads the registry, the environment
-//! and Dropbox's `info.json`; writes nothing. Asserts only machine-independent properties.
+//! Read-only sync-folder discovery on the real machine: reads WinRT sync roots, the registry,
+//! the environment, Dropbox's `info.json` and Google Drive's settings; writes nothing. Asserts
+//! only machine-independent properties.
 
 #![cfg(windows)]
 
@@ -22,5 +23,18 @@ fn discovery_does_not_fail() {
         merged.roots().len(),
         merged.roots().iter().filter(|r| r.registered).count(),
         d.warnings.len()
+    );
+    // Services and capabilities only (no paths or account names).
+    let services: Vec<_> = merged
+        .roots()
+        .iter()
+        .map(|r| (r.service(), r.registered, r.supports_online_only()))
+        .collect();
+    println!("services (service, registered, online-only offered): {services:?}");
+    let caches = WinCloudState.local_caches();
+    println!(
+        "cloud caches: {}, warnings: {}",
+        caches.caches.len(),
+        caches.warnings.len()
     );
 }

@@ -1,28 +1,20 @@
-//! Cloud sync state (spec §9): the [`CloudState`] trait, discovered sync folders and the
-//! attribute markers of cloud placeholder files.
+//! Cloud sync state (spec §9): the [`CloudState`] trait, discovered sync folders, the
+//! services and their capabilities ([`service`]) and the per-file state of cloud placeholders
+//! ([`state`]).
 //!
-//! # Scope in M3
+//! The platform layer implements [`CloudState::discover_sync_roots`] (Windows: Cloud Files sync
+//! roots from `StorageProviderSyncRootManager` or the `SyncRootManager` registry key, the
+//! `OneDrive*` environment variables, Dropbox's `info.json` and Google Drive mirroring
+//! folders). Discovery never fails as a whole: what could not be read is reported as a
+//! [`DiscoveryWarning`] so the UI can say that some sync folders may have been missed.
 //!
-//! M3 only needs a **minimal sync-folder detection** (plan M3-04): every file inside a detected
-//! sync folder is `Keep` until M4 adds the per-file sync state (`OnlineOnlyCandidate`, pinned,
-//! not in sync, …). Deleting a file there by a rule would also delete it from the cloud.
+//! Classification (§7.1) then decides per file:
 //!
-//! The platform layer implements [`CloudState::discover_sync_roots`] (Windows: the
-//! `SyncRootManager` registry key, the `OneDrive*` environment variables and Dropbox's
-//! `info.json`; Google Drive mirroring is M4-05). Discovery never fails as a whole: what could
-//! not be read is reported as a [`DiscoveryWarning`] so the UI can say that some sync folders
-//! may have been missed.
-//!
-//! Because a sync folder may still be missed, classification adds a conservative fail-safe on
-//! top of the detected folders: any node carrying a cloud placeholder marker
-//! ([`has_cloud_markers`]) is `Keep` wherever it is.
-//!
-//! # M4
-//!
-//! M4 extends the trait with the per-file state derived from attributes and the reparse tag
-//! (read with `PHCM_EXPOSE_PLACEHOLDERS`, spec §9.1) and with `CfGetSyncRootInfoByPath` for
-//! the provider of a path; [`SyncRoot::registered`] already separates Cloud Files roots
-//! (§7.1 step 3) from unregistered ones (§9.5, always `Keep`).
+//! - inside an **unregistered** sync folder (§9.5): always `Keep`;
+//! - inside a **registered** sync root: by [`cloud_file_state`] and the service's capability
+//!   ([`SyncRoot::supports_online_only`]); never by rules;
+//! - anywhere else, any node carrying a cloud placeholder marker ([`has_cloud_markers`]) is
+//!   `Keep` as a fail-safe for sync folders that were not detected.
 
 use std::collections::HashMap;
 
@@ -30,6 +22,13 @@ use serde::Serialize;
 
 use crate::attrs::{FileAttrs, ReparseTag};
 use crate::canon::CanonicalPath;
+use crate::model::FsKind;
+
+pub mod service;
+pub mod state;
+
+pub use service::{CloudService, GOOGLE_DRIVE, SyncAdvice};
+pub use state::{CloudFileState, PlaceholderState, cloud_file_state, placeholder_state};
 
 /// Where a sync folder was found.
 #[derive(ts_rs::TS)]
@@ -43,8 +42,10 @@ pub enum SyncRootSource {
     OneDriveEnvironment,
     /// Dropbox `info.json` (`personal` / `business` path).
     DropboxInfo,
-    /// Google Drive (DriveFS) mirroring settings (M4-05).
+    /// Google Drive (DriveFS) mirroring settings.
     GoogleDriveMirror,
+    /// Google Drive (DriveFS) streaming: virtual drive and local cache (information only).
+    GoogleDriveStream,
 }
 
 /// A sync folder found on this machine.
@@ -86,11 +87,63 @@ pub struct SyncRootDiscovery {
     pub warnings: Vec<DiscoveryWarning>,
 }
 
+/// A cloud service's local data outside any sync folder, shown as information (spec §9.4:
+/// the Google Drive streaming cache). Never scanned for actions or touched.
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCacheInfo {
+    /// The service.
+    pub service: CloudService,
+    /// Folder of the cache, for display.
+    pub path: String,
+    /// Bytes on disk (allocated where known, else logical); `None` if it could not be measured.
+    pub bytes: Option<u64>,
+    /// Files counted.
+    pub files: u64,
+    /// The measurement stopped early (too many entries); `bytes` is a lower bound.
+    pub partial: bool,
+    /// Drive letters of the service's virtual drive (`G:\`), which are never scanned.
+    pub virtual_drives: Vec<String>,
+}
+
+/// Cloud data outside sync folders, with the problems met while looking for it.
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCaches {
+    /// Caches found.
+    pub caches: Vec<CloudCacheInfo>,
+    /// What could not be read.
+    pub warnings: Vec<DiscoveryWarning>,
+}
+
 /// Cloud sync state of the machine. Implemented by the platform layer; mockable for tests.
 pub trait CloudState: Send + Sync {
     /// Finds the current user's sync folders. Never fails as a whole; problems are reported
     /// as warnings.
     fn discover_sync_roots(&self) -> SyncRootDiscovery;
+
+    /// Measures cloud caches outside sync folders (may walk a cache folder: call off the UI
+    /// thread). Default: none.
+    fn local_caches(&self) -> CloudCaches {
+        CloudCaches::default()
+    }
+}
+
+/// The cloud service whose **virtual drive** a volume is, from its label and file system.
+/// Such a drive lists cloud content on demand, so scanning it would cause cloud traffic
+/// (§9.4: Google Drive streaming shows up as a FAT32 volume labelled "Google Drive"). Best
+/// effort: a renamed label is not recognized.
+pub fn cloud_virtual_drive(label: &str, fs: &FsKind) -> Option<CloudService> {
+    let label = label.trim();
+    let fat_like = matches!(
+        fs,
+        FsKind::Fat32 | FsKind::Fat | FsKind::ExFat | FsKind::Other(_)
+    );
+    (fat_like && label.eq_ignore_ascii_case("Google Drive")).then_some(CloudService::GoogleDrive)
 }
 
 /// A fixed set of sync folders, for tests and platforms without discovery.
@@ -107,7 +160,7 @@ impl CloudState for MockCloudState {
 /// reparse tag (`IO_REPARSE_TAG_CLOUD*`, ProjFS, HSM, …; [`ReparseTag::is_placeholder`]) or
 /// one of `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS`, `PINNED`, `UNPINNED`. Such a node belongs
 /// to some sync engine or placeholder provider even if its folder was not detected, so it is
-/// `Keep` (M4 reads the real state of Cloud Files placeholders).
+/// `Keep` outside registered sync roots (inside them [`cloud_file_state`] decides).
 pub const fn has_cloud_markers(attrs: FileAttrs, tag: ReparseTag) -> bool {
     tag.is_placeholder()
         || attrs.intersects(
@@ -263,6 +316,21 @@ mod tests {
         // Unregistered wins over a deeper registered root.
         let r = SyncRoots::new([root("A", false), root("A/B", true)]);
         assert_eq!(r.containing(&f("A/B/c")), Some(0));
+    }
+
+    #[test]
+    fn virtual_drives() {
+        assert_eq!(
+            cloud_virtual_drive("Google Drive", &FsKind::Fat32),
+            Some(CloudService::GoogleDrive)
+        );
+        assert_eq!(
+            cloud_virtual_drive(" google drive ", &FsKind::Other("FAT32".into())),
+            Some(CloudService::GoogleDrive)
+        );
+        assert_eq!(cloud_virtual_drive("Google Drive", &FsKind::Ntfs), None);
+        assert_eq!(cloud_virtual_drive("USB", &FsKind::Fat32), None);
+        assert!(MockCloudState::default().local_caches().caches.is_empty());
     }
 
     #[test]

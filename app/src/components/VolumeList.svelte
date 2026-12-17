@@ -18,14 +18,15 @@
 <ul role="radiogroup" aria-label={t('scan.heading')}>
   {#each volumes as v (v.mountPath)}
     {@const pct = Math.round(usedFraction(v.info.total, v.info.free) * 100)}
+    {@const blocked = v.locked || v.cloudDrive !== null}
     <li>
-      <label class:disabled={v.locked} class:selected={selected === v.mountPath}>
+      <label class:disabled={blocked} class:selected={selected === v.mountPath}>
         <input
           type="radio"
           name="volume"
           value={v.mountPath}
           checked={selected === v.mountPath}
-          disabled={v.locked}
+          disabled={blocked}
           onchange={() => onselect(v.mountPath)}
         />
         <span class="main">
@@ -36,6 +37,8 @@
         </span>
         {#if v.locked}
           <span class="locked">{t('scan.volume.locked')}</span>
+        {:else if v.cloudDrive !== null}
+          <span class="locked">{t('scan.volume.cloudDrive')}</span>
         {:else}
           <span class="usage">
             <span class="bar" aria-hidden="true">

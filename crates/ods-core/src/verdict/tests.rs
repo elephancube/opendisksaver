@@ -11,6 +11,7 @@ use crate::rules::{PathVars, RuleSet, RuleSource};
 use crate::scan::mock::*;
 use crate::scan::{BuildLimits, CancelToken, ScanProgress, ScanRoot, run_scan_with};
 use crate::settings::ReviewCondition;
+use crate::verdict::CloudReason;
 
 const C: &str = "{c0000000-0000-0000-0000-00000000000c}";
 const GIB: u64 = 1 << 30;
@@ -346,9 +347,19 @@ fn precedence_table() {
         (V::Keep, Reason::UnregisteredSyncFolder(Some(2)))
     );
 
-    // 3. Registered sync root: Keep in M3, never a rule.
+    // 3. Registered sync root: by cloud state, never a rule (b.js is no placeholder).
     assert_eq!(
         v("Users/Me/OneDrive/node_modules/b.js"),
+        (
+            V::Keep,
+            Reason::CloudFile {
+                root: Some(1),
+                reason: CloudReason::Unknown
+            }
+        )
+    );
+    assert_eq!(
+        v("Users/Me/OneDrive/node_modules"),
         (V::Keep, Reason::SyncFolder(Some(1)))
     );
     // Cloud markers outside detected sync folders.
@@ -498,7 +509,15 @@ fn sync_folder_subtree_is_keep_everywhere() {
     let mut stack = vec![root];
     let mut n = 0;
     while let Some(id) = stack.pop() {
-        assert_eq!(cls.reason(id), Reason::SyncFolder(Some(0)));
+        assert_eq!(cls.verdict(id), Verdict::Keep);
+        assert!(matches!(
+            cls.reason(id),
+            Reason::SyncFolder(Some(0))
+                | Reason::CloudFile {
+                    root: Some(0),
+                    reason: CloudReason::Unknown
+                }
+        ));
         stack.extend_from_slice(t.children(id, SizeMode::Allocated));
         n += 1;
     }
@@ -662,7 +681,14 @@ fn summary_counts_files_once() {
     // Keep breakdown.
     assert_eq!(s.keep.denied.files, 3); // k.dll, x, r
     assert_eq!(s.keep.unregistered_sync_folder.files, 3); // a.js, big.iso, l
-    assert_eq!(s.keep.sync_folder.files, 1); // b.js
+    assert_eq!(s.keep.sync_folder.files, 0);
+    assert_eq!(s.keep.cloud_unknown.files, 1); // b.js
+    assert_eq!(s.sync_roots[1].cloud.unknown.files, 1);
+    assert!(s.sync_roots[1].online_only_supported);
+    assert_eq!(
+        s.sync_roots[0].advice,
+        crate::cloud::SyncAdvice::DropboxLegacy
+    );
     assert_eq!(s.keep.cloud_placeholder.files, 4);
     // Sync roots: found ones carry the folder totals; the unscanned one is zero.
     assert_eq!(s.sync_roots.len(), 4);
@@ -894,4 +920,192 @@ fn perf_classify_2m() {
         g.groups().len()
     );
     assert!(tally(Verdict::Keep) > 0 && tally(Verdict::SafeToDelete) > 0);
+}
+
+/// Fully local, in-sync placeholder (`IO_REPARSE_TAG_CLOUD_6`).
+fn local(name: &str, size: u64) -> MockNode {
+    file(name, size).reparse(ReparseTag::cloud(6))
+}
+
+fn used(days_ago: i64) -> Times {
+    Times {
+        created: NOW - 2000 * DAY,
+        modified: NOW - days_ago * DAY,
+        accessed: 0,
+    }
+}
+
+fn provider_root(rel: &str, provider: &str) -> SyncRoot {
+    SyncRoot {
+        provider: provider.into(),
+        display_name: provider.into(),
+        ..sync_root(rel, true)
+    }
+}
+
+#[test]
+fn cloud_states_in_registered_roots() {
+    let pin = FileAttrs::PINNED;
+    let both = FileAttrs::PINNED | FileAttrs::UNPINNED;
+    let t = scan(dir(
+        "",
+        [dir(
+            "Users",
+            [dir(
+                "Me",
+                [
+                    dir(
+                        "OneDrive",
+                        [
+                            local("old.mp4", 3 * GIB).times(used(400)),
+                            local("mid.doc", 100).times(used(100)),
+                            local("new.doc", 10).times(used(1)),
+                            local("never", 7),
+                            local("unpinned", 5).attrs(FileAttrs::UNPINNED),
+                            local("pinned", 50).attrs(pin),
+                            local("excluded", 9).attrs(both),
+                            file("desktop.ini", 1).attrs(both),
+                            file("ph", 20).reparse(ReparseTag::cloud(2)),
+                            online_only("cloud", 1000),
+                            file("plain", 4),
+                            file("partial", 8).reparse(ReparseTag::cloud(4)),
+                            dir(
+                                "node_modules",
+                                [local("x.js", 2), dir("$RECYCLE.BIN", [local("r", 1)])],
+                            ),
+                            dir("sub", [local("y", 3)]).reparse(ReparseTag::cloud(6)),
+                            hardlink("hl", 9, 11).reparse(ReparseTag::cloud(6)),
+                        ],
+                    ),
+                    dir(
+                        "Other",
+                        [hardlink("hl", 9, 11).reparse(ReparseTag::cloud(6))],
+                    ),
+                    dir("Box", [local("b", 30), local("bp", 3).attrs(pin)]),
+                    dir("Dropbox", [local("d", 40)]),
+                ],
+            )],
+        )],
+    ));
+    let env = Env::new(vec![
+        sync_root("Users/Me/OneDrive", true),
+        provider_root("Users/Me/Box", "Box"),
+        provider_root("Users/Me/Dropbox", "Dropbox"),
+    ]);
+    let cls = env.classify(&t);
+    let v = |p: &str| (cls.verdict(find(&t, p)), cls.reason(find(&t, p)));
+    let cf = |root: u16, reason: CloudReason| Reason::CloudFile {
+        root: Some(root),
+        reason,
+    };
+    use CloudReason as R;
+    use Verdict as V;
+    let cand = (V::OnlineOnlyCandidate, cf(0, R::Candidate));
+    for p in [
+        "old.mp4",
+        "mid.doc",
+        "new.doc",
+        "never",
+        "unpinned",
+        "node_modules/x.js",
+        "sub/y",
+    ] {
+        assert_eq!(v(&format!("Users/Me/OneDrive/{p}")), cand, "{p}");
+    }
+    let keep = |p: &str, r: R| {
+        assert_eq!(
+            v(&format!("Users/Me/OneDrive/{p}")),
+            (V::Keep, cf(0, r)),
+            "{p}"
+        );
+    };
+    keep("pinned", R::Pinned);
+    keep("excluded", R::Excluded);
+    keep("desktop.ini", R::Excluded);
+    keep("ph", R::NotInSync);
+    keep("cloud", R::OnlineOnly);
+    keep("plain", R::Unknown);
+    keep("partial", R::Unknown);
+    // Hardlinked: never a candidate.
+    assert_eq!(v("Users/Me/OneDrive/hl").0, V::Keep);
+    assert_ne!(v("Users/Me/Other/hl").0, V::OnlineOnlyCandidate);
+    // Denylist still wins; directories are plain sync-folder Keep; rules never apply.
+    assert_eq!(
+        v("Users/Me/OneDrive/node_modules/$RECYCLE.BIN/r"),
+        (V::Keep, Reason::Denied(DenyReason::RecycleBin))
+    );
+    assert_eq!(
+        v("Users/Me/OneDrive/sub"),
+        (V::Keep, Reason::SyncFolder(Some(0)))
+    );
+    // Unknown provider: local in-sync files are kept, other states as usual.
+    assert_eq!(
+        v("Users/Me/Box/b"),
+        (V::Keep, cf(1, R::ProviderNotSupported))
+    );
+    assert_eq!(v("Users/Me/Box/bp"), (V::Keep, cf(1, R::Pinned)));
+    // Dropbox registered with Cloud Files is supported.
+    assert_eq!(
+        v("Users/Me/Dropbox/d"),
+        (V::OnlineOnlyCandidate, cf(2, R::Candidate))
+    );
+
+    let info = cls.info(find(&t, "Users/Me/OneDrive/pinned")).unwrap();
+    let json = serde_json::to_value(&info).unwrap();
+    assert_eq!(json["verdict"], "keep");
+    assert_eq!(json["reason"]["kind"], "cloudFile");
+    assert_eq!(json["reason"]["state"], "pinned");
+    assert_eq!(json["reason"]["provider"], "OneDrive");
+
+    let s = summarize(&t, &cls);
+    let od = &s.sync_roots[0].cloud;
+    assert_eq!(od.candidates.files, 7);
+    assert_eq!(od.candidates.allocated, 3 * GIB + 100 + 10 + 7 + 5 + 2 + 3);
+    let age = od.candidates_by_age;
+    assert_eq!(age.over_one_year.allocated, 3 * GIB);
+    assert_eq!(age.over_90_days.allocated, 100);
+    assert_eq!(age.recent.files, 1);
+    assert_eq!(age.unknown.files, 4);
+    assert_eq!(od.pinned.allocated, 50);
+    assert_eq!(od.excluded.files, 2);
+    assert_eq!(od.not_in_sync.files, 1);
+    assert_eq!(od.online_only.files, 1);
+    assert_eq!(od.online_only.allocated, 0);
+    assert_eq!(od.unknown.files, 3); // plain, partial, hl
+    assert!(s.sync_roots[0].online_only_supported);
+    assert_eq!(s.sync_roots[1].cloud.provider_not_supported.allocated, 30);
+    assert!(!s.sync_roots[1].online_only_supported);
+    assert_eq!(
+        s.sync_roots[1].advice,
+        crate::cloud::SyncAdvice::UseServiceSettings
+    );
+    let get = |v: Verdict| s.totals.iter().find(|x| x.verdict == v).unwrap().tally;
+    assert_eq!(get(Verdict::OnlineOnlyCandidate).files, 8);
+    assert_eq!(get(Verdict::SafeToDelete).files, 0);
+    assert_eq!(s.keep.cloud_pinned.files, 2);
+    assert_eq!(s.keep.cloud_online_only.files, 1);
+    assert_eq!(s.keep.cloud_provider_not_supported.files, 1);
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(json["syncRoots"][0]["service"], "oneDrive");
+    assert_eq!(json["syncRoots"][0]["advice"], "onlineOnlyHere");
+    assert!(json["syncRoots"][0]["cloud"]["candidatesByAge"]["over90Days"].is_object());
+}
+
+#[test]
+fn unregistered_and_unexposed_files_are_never_candidates() {
+    // An unregistered folder keeps even perfect placeholders; outside any root they are
+    // cloud-marker Keep.
+    let t = scan(dir(
+        "",
+        [
+            dir("Legacy", [local("a", 5)]),
+            dir("Stray", [local("b", 5)]),
+        ],
+    ));
+    let cls = Env::new(vec![sync_root("Legacy", false)]).classify(&t);
+    assert_eq!(
+        cls.reason(find(&t, "Legacy/a")),
+        Reason::UnregisteredSyncFolder(Some(0))
+    );
+    assert_eq!(cls.reason(find(&t, "Stray/b")), Reason::CloudPlaceholder);
 }

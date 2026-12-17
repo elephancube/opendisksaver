@@ -27,6 +27,7 @@ const volumes: VolumeEntry[] = [
     mountPath: 'C:\\',
     driveType: 'fixed',
     locked: false,
+    cloudDrive: null,
   },
   {
     info: {
@@ -41,6 +42,7 @@ const volumes: VolumeEntry[] = [
     mountPath: 'D:\\',
     driveType: 'fixed',
     locked: true,
+    cloudDrive: null,
   },
 ];
 
@@ -66,7 +68,7 @@ const rows: NodeRow[] = [
 const tally = (files: number, bytes: number) => ({ files, logical: bytes, allocated: bytes });
 const verdictSummary: VerdictSummary = {
   totals: [
-    { verdict: 'onlineOnlyCandidate', tally: tally(0, 0) },
+    { verdict: 'onlineOnlyCandidate', tally: tally(800, 6 * GB) },
     { verdict: 'safeToDelete', tally: tally(1200, 3 * GB) },
     { verdict: 'review', tally: tally(4, 6 * GB) },
     { verdict: 'keep', tally: tally(90000, 40 * GB) },
@@ -76,7 +78,13 @@ const verdictSummary: VerdictSummary = {
   keep: {
     denied: tally(80000, 30 * GB),
     unregisteredSyncFolder: tally(0, 0),
-    syncFolder: tally(10000, 10 * GB),
+    syncFolder: tally(0, 0),
+    cloudPinned: tally(200, 2 * GB),
+    cloudExcluded: tally(10, 1000),
+    cloudNotInSync: tally(3, 5000),
+    cloudUnknown: tally(0, 0),
+    cloudOnlineOnly: tally(9000, 0),
+    cloudProviderNotSupported: tally(0, 0),
     cloudPlaceholder: tally(0, 0),
     notIndividuallyScanned: tally(0, 0),
   },
@@ -87,8 +95,26 @@ const verdictSummary: VerdictSummary = {
       path: 'C:\\Users\\Me\\OneDrive',
       registered: true,
       source: 'cloudFiles',
+      service: 'oneDrive',
+      onlineOnlySupported: true,
+      advice: 'onlineOnlyHere',
       foundInScan: true,
-      tally: tally(10000, 10 * GB),
+      tally: tally(10013, 8 * GB),
+      cloud: {
+        candidates: tally(800, 6 * GB),
+        candidatesByAge: {
+          overOneYear: tally(500, 4 * GB),
+          over90Days: tally(200, 1.5 * GB),
+          recent: tally(100, 0.5 * GB),
+          unknown: tally(0, 0),
+        },
+        pinned: tally(200, 2 * GB),
+        onlineOnly: tally(9000, 0),
+        notInSync: tally(3, 5000),
+        excluded: tally(10, 1000),
+        unknown: tally(0, 0),
+        providerNotSupported: tally(0, 0),
+      },
     },
   ],
   discoveryWarnings: [],
@@ -238,6 +264,7 @@ export const mockApi: Api = {
   },
   getVerdictSummary: () => Promise.resolve(structuredClone(verdictSummary)),
   getRuleGroups: () => Promise.resolve(structuredClone(ruleGroups)),
+  getCloudCaches: () => Promise.resolve({ caches: [], warnings: [] }),
   getRuleFolders: (_scanId, ruleId, offset, limit) => {
     const items =
       ruleId === 'dev.node_modules'

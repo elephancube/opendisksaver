@@ -5,18 +5,20 @@
 //! path allocation). A directory that is denied as a whole
 //! ([`Denylist::subtree_denied`]) is marked without looking at its descendants' paths; inside a
 //! sync folder or below a directory with cloud markers, only the denylist is evaluated per
-//! node (it still has precedence). Large trees are split into tasks of similar size that run
-//! on the rayon pool.
+//! node (it still has precedence), plus the cloud state of files in registered sync roots.
+//! Large trees are split into tasks of similar size that run on the rayon pool.
 
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
-use super::code::{MAX_RULES, VerdictCode};
+use super::code::{CloudReason, MAX_RULES, VerdictCode};
 use super::{Classification, RuleInfo, Verdict};
 use crate::aggregate::{AggregatedTree, SizeMode};
 use crate::canon::{CanonicalPath, node_path};
-use crate::cloud::{DiscoveryWarning, SyncRootIndex, SyncRoots, has_cloud_markers};
+use crate::cloud::{
+    DiscoveryWarning, SyncRootIndex, SyncRoots, cloud_file_state, has_cloud_markers,
+};
 use crate::denylist::{DenyDecision, DenyReason, Denylist};
 use crate::model::{FileTime, NodeFlags, NodeId};
 use crate::rules::RuleSet;
@@ -73,6 +75,8 @@ enum Ctx {
     Sync {
         root: SyncRootIndex,
         registered: bool,
+        /// The service supports online-only (registered roots of verified services).
+        supported: bool,
     },
     /// Inside a subtree that is denied as a whole.
     Denied(DenyReason),
@@ -150,17 +154,40 @@ impl Worker<'_> {
         self.progress.fetch_add(u64::from(t.0), Ordering::Relaxed);
     }
 
+    /// The code of a directory or synthetic row inside a sync folder.
     fn sync_code(&self, ctx: Ctx) -> Option<VerdictCode> {
         match ctx {
             Ctx::Sync {
                 root,
                 registered: false,
+                ..
             } => Some(VerdictCode::unregistered_sync(root)),
             Ctx::Sync {
                 root,
                 registered: true,
+                ..
             } => Some(VerdictCode::sync_folder(root)),
             _ => None,
+        }
+    }
+
+    /// The code of node `id` inside a sync folder: a file in a registered root by its cloud
+    /// state, everything else by [`Self::sync_code`].
+    fn sync_node_code(&self, id: NodeId, is_dir: bool, ctx: Ctx) -> Option<VerdictCode> {
+        match ctx {
+            Ctx::Sync {
+                root,
+                registered: true,
+                supported,
+            } if !is_dir => {
+                let t = self.input.tree.table();
+                let state = cloud_file_state(t.attrs(id), t.reparse_tag(id));
+                Some(VerdictCode::cloud_file(
+                    root,
+                    CloudReason::of(state, supported),
+                ))
+            }
+            _ => self.sync_code(ctx),
         }
     }
 
@@ -236,10 +263,7 @@ impl Worker<'_> {
             )
             && let Some(i) = input.sync_roots.exact(f)
         {
-            ctx = Ctx::Sync {
-                root: i,
-                registered: input.sync_roots.roots()[usize::from(i)].registered,
-            };
+            ctx = sync_ctx(input.sync_roots, i);
             found = Some(i);
         }
 
@@ -256,7 +280,7 @@ impl Worker<'_> {
             return (VerdictCode::denied(r), child, found);
         }
         // 2./3. Sync folders.
-        if let Some(code) = self.sync_code(ctx) {
+        if let Some(code) = self.sync_node_code(id, is_dir, ctx) {
             return (code, ctx, found);
         }
         // 3. Cloud markers (fail-safe for undetected sync folders).
@@ -434,7 +458,15 @@ impl Worker<'_> {
         extras.sort_by_key(|e| e.node);
         for group in extras.chunk_by(|a, b| a.node == b.node) {
             let owner = group[0].node;
-            let primary = codes[owner.index()];
+            let mut primary = codes[owner.index()];
+            // A hardlinked file is never proposed for online-only (cloud placeholders do not
+            // take hardlinks; such a file is unexpected): keep it, state unknown.
+            if let Some((root, CloudReason::Candidate)) = primary.cloud() {
+                primary = VerdictCode::cloud_file(
+                    root.unwrap_or(SyncRootIndex::MAX),
+                    CloudReason::Unknown,
+                );
+            }
             let mut keep = primary.keep_rank().map(|r| (r, primary));
             let mut all_rule = primary.rule_index();
             for e in group {
@@ -505,10 +537,7 @@ pub fn classify(
         let root_ctx = match input.sync_roots.containing(&root_path) {
             Some(i) => {
                 found.push((i, tree.root()));
-                Ctx::Sync {
-                    root: i,
-                    registered: input.sync_roots.roots()[usize::from(i)].registered,
-                }
+                sync_ctx(input.sync_roots, i)
             }
             None => Ctx::Normal,
         };
@@ -546,7 +575,18 @@ pub fn classify(
         warnings: input.sync_warnings.to_vec(),
         disabled_rules: input.rules.disabled().len(),
         folder_only: tree.is_folder_only(),
+        now: input.now,
     })
+}
+
+/// The context inside sync root `i`.
+fn sync_ctx(roots: &SyncRoots, i: SyncRootIndex) -> Ctx {
+    let r = &roots.roots()[usize::from(i)];
+    Ctx::Sync {
+        root: i,
+        registered: r.registered,
+        supported: r.supports_online_only(),
+    }
 }
 
 fn cancel_check(cancel: &CancelToken) -> Result<(), ClassifyError> {

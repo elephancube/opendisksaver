@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { AppInfo } from './bindings/AppInfo';
+import type { CloudCaches } from './bindings/CloudCaches';
 import type { Crumb } from './bindings/Crumb';
 import type { NodeDetails } from './bindings/NodeDetails';
 import type { NodeRow } from './bindings/NodeRow';
@@ -75,6 +76,8 @@ export type { PreviewWarning } from './bindings/PreviewWarning';
 export type { NotRecyclableReason } from './bindings/NotRecyclableReason';
 export type { VolumeBin } from './bindings/VolumeBin';
 export type { SyncRootSource } from './bindings/SyncRootSource';
+export type { CloudCaches } from './bindings/CloudCaches';
+export type { SyncRootSummary } from './bindings/SyncRootSummary';
 
 /**
  * Backend API. Rejections are `{ code, params }` objects (see `errors.ts`); `scan.stale`
@@ -115,6 +118,8 @@ export interface Api {
   getVerdictSummary(scanId: ScanId): Promise<VerdictSummary>;
   /** Rules that decided files in the scan, largest first. */
   getRuleGroups(scanId: ScanId): Promise<RuleGroup[]>;
+  /** Cloud caches outside sync folders (Google Drive streaming), information only. */
+  getCloudCaches(): Promise<CloudCaches>;
   /** A page of the folders where `ruleId` decided files, largest first. */
   getRuleFolders(
     scanId: ScanId,
@@ -188,6 +193,7 @@ export const tauriApi: Api = {
   getBreadcrumbs: (scanId, node) => invoke<Crumb[]>('get_breadcrumbs', { scanId, node }),
   getVerdictSummary: (scanId) => invoke<VerdictSummary>('get_verdict_summary', { scanId }),
   getRuleGroups: (scanId) => invoke<RuleGroup[]>('get_rule_groups', { scanId }),
+  getCloudCaches: () => invoke<CloudCaches>('get_cloud_caches'),
   getRuleFolders: (scanId, ruleId, offset, limit) =>
     invoke<Page<RuleFolder>>('get_rule_folders', { scanId, ruleId, offset, limit }),
   getSettings: () => invoke<SettingsView>('get_settings'),

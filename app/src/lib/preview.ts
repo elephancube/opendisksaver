@@ -63,6 +63,7 @@ export function syncSourceLabel(source: SyncRootSource): string {
     case 'dropboxInfo':
       return 'Dropbox';
     case 'googleDriveMirror':
+    case 'googleDriveStream':
       return 'Google Drive';
   }
 }

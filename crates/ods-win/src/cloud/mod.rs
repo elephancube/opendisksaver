@@ -1,40 +1,55 @@
-//! Sync-folder discovery on Windows (plan M3-04, spec §9.1, §9.5).
+//! Sync-folder discovery on Windows (plans M3-04, M4-01, M4-05; spec §9.1, §9.4, §9.5).
 //!
-//! M3 only needs the folders, not the per-file state (M4). Sources, all read-only and in the
-//! user's (non-elevated) process:
+//! Sources, all read-only and in the user's (non-elevated) process:
 //!
-//! - **Cloud Files sync roots** (registered): the registry key
-//!   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\<id>` with the
-//!   value named after the current user's SID under `UserSyncRoots` (the folder). The service
-//!   is the prefix of `<id>` before `!` (`OneDrive!S-1-5-…!Personal|…`, `Dropbox!…`; spec
-//!   §9.1: the `ProviderId` of non-packaged callers is all zeros, so the id prefix is used);
-//!   the display name is `DisplayNameResource` unless it is an indirect `@…` resource string.
-//!   (`StorageProviderSyncRootManager.GetCurrentSyncRoots()` reads the same registration;
-//!   the registry avoids a WinRT dependency in M3.)
+//! - **Cloud Files sync roots** (registered): first
+//!   `StorageProviderSyncRootManager::GetCurrentSyncRoots()` (WinRT; works from a non-packaged
+//!   exe, M2-07), and when that fails (or an entry cannot be read) also the registry key
+//!   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\<id>` with
+//!   the value named after the current user's SID under `UserSyncRoots`. The service is the
+//!   prefix of `<id>` before `!` (`OneDrive!S-1-5-…!Personal|…`, `Dropbox!…`; the `ProviderId`
+//!   of non-packaged callers is all zeros), else the `ProviderName` reported by
+//!   `CfGetSyncRootInfoByPath`; the display name is `DisplayNameResource` unless it is an
+//!   indirect `@…` resource string.
 //! - **OneDrive** environment variables `OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`.
 //! - **Dropbox** `info.json` in `%APPDATA%\Dropbox` and `%LOCALAPPDATA%\Dropbox`: the `path`
-//!   of every account object (`personal`, `business`).
-//! - Google Drive (DriveFS) mirroring: TODO(M4-05).
+//!   of every account object (`personal`, `business`). Registered (new Cloud Files sync) if
+//!   `CfGetSyncRootInfoByPath` knows the folder, otherwise legacy sync = unregistered (§9.4).
+//! - **Google Drive** (DriveFS) mirroring folders ([`drivefs`]), always unregistered.
 //!
-//! A folder found only through the environment or `info.json` is **unregistered** (§9.5)
-//! unless the same canonical path is also a registered sync root ([`SyncRoots::new`] merges
-//! them). Every path is canonicalized with [`canonicalize_target`], so a sync root registered
-//! under a junction is recorded at the junction's target, where a scan finds its files; when
-//! the junction's own path differs it is recorded as well.
+//! A folder found only through the environment, `info.json` or DriveFS is **unregistered**
+//! (§9.5) unless the same canonical path is also a registered sync root ([`SyncRoots::new`]
+//! merges them). Every path is canonicalized with [`canonicalize_target`] (final path), so a
+//! sync root registered under a junction (e.g. Dropbox's `Dropbox (Personal)` link) is
+//! recorded at the junction's target, where a scan finds its files; when the junction's own
+//! path differs it is recorded as well.
 //!
-//! Nothing is written, no file is opened for data except Dropbox's `info.json` (a small
-//! settings file outside any sync folder), and no sync root folder is enumerated.
+//! Nothing is written, no file is opened for data except small settings files outside any
+//! sync folder (Dropbox's `info.json`, DriveFS's settings database), and no sync folder is
+//! enumerated.
 //!
 //! [`SyncRoots::new`]: ods_core::cloud::SyncRoots::new
 
+mod drivefs;
+mod sqlite;
+
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use ods_core::cloud::{CloudState, DiscoveryWarning, SyncRoot, SyncRootDiscovery, SyncRootSource};
+use ods_core::cloud::{
+    CloudCaches, CloudService, CloudState, DiscoveryWarning, SyncRoot, SyncRootDiscovery,
+    SyncRootSource,
+};
+use windows::Storage::IStorageItem;
+use windows::Storage::Provider::StorageProviderSyncRootManager;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Storage::CloudFilters::{
+    CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO, CfGetSyncRootInfoByPath,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegEnumKeyExW, RegOpenKeyExW,
 };
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::canon::{Key, canonicalize, canonicalize_target, current_user_sid, lossy, reg_string};
 
@@ -49,21 +64,29 @@ pub struct WinCloudState;
 impl CloudState for WinCloudState {
     fn discover_sync_roots(&self) -> SyncRootDiscovery {
         let mut d = SyncRootDiscovery::default();
-        registered_roots(&mut d);
+        if !winrt_roots(&mut d) {
+            registered_roots(&mut d);
+        }
         onedrive_env_roots(&mut d);
         dropbox_roots(&mut d);
-        // TODO(M4-05): Google Drive (DriveFS) mirroring folders (unregistered, §9.4).
+        drivefs::mirror_roots(&mut d);
         d
+    }
+
+    fn local_caches(&self) -> CloudCaches {
+        let mut c = CloudCaches::default();
+        drivefs::cache_info(&mut c);
+        c
     }
 }
 
-fn warn(d: &mut SyncRootDiscovery, source: SyncRootSource, message: String) {
+pub(crate) fn warn(d: &mut SyncRootDiscovery, source: SyncRootSource, message: String) {
     tracing::warn!("sync folder discovery ({source:?}): {message}");
     d.warnings.push(DiscoveryWarning { source, message });
 }
 
 /// Adds the folder at `path` (and its junction path, if different) as a sync root.
-fn add_root(
+pub(crate) fn add_root(
     d: &mut SyncRootDiscovery,
     path: &Path,
     provider: &str,
@@ -137,6 +160,131 @@ fn subkeys(key: &Key) -> Result<Vec<Vec<u16>>, u32> {
     Ok(out)
 }
 
+/// Fixed part of `CF_SYNC_ROOT_STANDARD_INFO` plus room for the variable identity blob.
+const SYNC_ROOT_INFO_BYTES: usize = 8192;
+/// `HRESULT_FROM_WIN32(ERROR_MORE_DATA)`: the fixed part was filled, the identity did not fit.
+const HR_MORE_DATA: i32 = 0x8007_00EA_u32 as i32;
+
+/// The `ProviderName` of the Cloud Files sync root containing `path`
+/// (`CfGetSyncRootInfoByPath`; follows links). `Err` if `path` is in no registered sync root
+/// (or cannot be opened).
+pub fn sync_root_provider(path: &Path) -> windows::core::Result<String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // u64 elements: aligned for the struct.
+    let mut buf = vec![0u64; SYNC_ROOT_INFO_BYTES / 8];
+    let mut returned = 0u32;
+    // SAFETY: `wide` is NUL-terminated; `buf` is writable for the length passed and aligned
+    // for `CF_SYNC_ROOT_STANDARD_INFO`; `returned` is a valid out pointer.
+    let r = unsafe {
+        CfGetSyncRootInfoByPath(
+            PCWSTR(wide.as_ptr()),
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buf.as_mut_ptr().cast(),
+            SYNC_ROOT_INFO_BYTES as u32,
+            Some(&mut returned),
+        )
+    };
+    if let Err(e) = r
+        && e.code().0 != HR_MORE_DATA
+    {
+        return Err(e);
+    }
+    const _: () = assert!(size_of::<CF_SYNC_ROOT_STANDARD_INFO>() <= SYNC_ROOT_INFO_BYTES);
+    // SAFETY: the buffer is large enough and aligned (checked above) and was filled by the
+    // call; every bit pattern is a valid value of this plain-data struct.
+    let info = unsafe { &*buf.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>() };
+    let name = &info.ProviderName;
+    let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Ok(String::from_utf16_lossy(&name[..n]))
+}
+
+/// Service string of a registered root: the id prefix, or the Cloud Files provider name when
+/// the prefix is not a known service.
+fn provider_for(id: &str, path: &Path) -> String {
+    let p = provider_of(id);
+    if CloudService::from_provider(p) != CloudService::Other {
+        return p.to_owned();
+    }
+    match sync_root_provider(path) {
+        Ok(name) if !name.trim().is_empty() => name,
+        _ => p.to_owned(),
+    }
+}
+
+/// One entry of `GetCurrentSyncRoots()`.
+struct WinRtRoot {
+    id: String,
+    display: String,
+    path: PathBuf,
+}
+
+/// Lists the current user's sync roots through WinRT. `Err` if the call fails; entries that
+/// cannot be read are reported in the second value.
+fn list_winrt_roots() -> windows::core::Result<(Vec<WinRtRoot>, Vec<String>)> {
+    let v = StorageProviderSyncRootManager::GetCurrentSyncRoots()?;
+    let mut roots = Vec::new();
+    let mut errors = Vec::new();
+    for i in 0..v.Size()? {
+        let entry = (|| -> windows::core::Result<WinRtRoot> {
+            let info = v.GetAt(i)?;
+            let id = info.Id()?.to_string_lossy();
+            let display = info
+                .DisplayNameResource()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let path = info
+                .Path()?
+                .cast::<IStorageItem>()?
+                .Path()?
+                .to_string_lossy();
+            Ok(WinRtRoot {
+                id,
+                display,
+                path: PathBuf::from(path),
+            })
+        })();
+        match entry {
+            Ok(r) if !r.path.as_os_str().is_empty() => roots.push(r),
+            Ok(r) => errors.push(format!("sync root {} has no folder", r.id)),
+            Err(e) => errors.push(format!("cannot read sync root #{i}: {e}")),
+        }
+    }
+    Ok((roots, errors))
+}
+
+/// Adds the sync roots from `GetCurrentSyncRoots()`. Returns `false` if the registry must be
+/// read as well (the call failed or an entry could not be read).
+fn winrt_roots(d: &mut SyncRootDiscovery) -> bool {
+    let src = SyncRootSource::CloudFiles;
+    // A thread of its own: WinRT runs in the implicit MTA there, whatever COM apartment the
+    // caller's thread is in.
+    let result = std::thread::spawn(list_winrt_roots).join();
+    let (roots, errors) = match result {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::info!("GetCurrentSyncRoots failed ({e}); reading the registry instead");
+            return false;
+        }
+        Err(_) => {
+            tracing::warn!("GetCurrentSyncRoots panicked; reading the registry instead");
+            return false;
+        }
+    };
+    for r in &roots {
+        let provider = provider_for(&r.id, &r.path);
+        let display = display_name_of(Some(r.display.clone()), &provider);
+        add_root(d, &r.path, &provider, &display, true, src);
+    }
+    for e in &errors {
+        tracing::info!("{e}; reading the registry as well");
+    }
+    errors.is_empty()
+}
+
 /// Service name of a sync root id: the part before the first `!`.
 fn provider_of(id: &str) -> &str {
     id.split('!').next().unwrap_or(id)
@@ -179,7 +327,6 @@ fn registered_roots(d: &mut SyncRootDiscovery) {
     };
     for name in names {
         let id = lossy(&name);
-        let provider = provider_of(&id).to_owned();
         let mut sub: Vec<u16> = name.clone();
         sub.extend(r"\UserSyncRoots".encode_utf16());
         let path = match reg_string(&key, Some(&sub), &sid) {
@@ -200,6 +347,7 @@ fn registered_roots(d: &mut SyncRootDiscovery) {
             .ok()
             .flatten()
             .map(|p| p.to_string_lossy().into_owned());
+        let provider = provider_for(&id, &path);
         let display = display_name_of(resource, &provider);
         add_root(d, &path, &provider, &display, true, src);
     }
@@ -263,7 +411,10 @@ fn dropbox_roots(d: &mut SyncRootDiscovery) {
                         || format!("Dropbox ({account})"),
                         |n| n.to_string_lossy().into_owned(),
                     );
-                    add_root(d, &path, "Dropbox", &name, false, src);
+                    // New Dropbox sync registers the folder with Cloud Files; legacy sync
+                    // does not (§9.4) and is never touched (§9.5).
+                    let registered = sync_root_provider(&path).is_ok();
+                    add_root(d, &path, "Dropbox", &name, registered, src);
                 }
             }
             Err(e) => warn(d, src, format!("cannot parse {}: {e}", file.display())),
@@ -289,6 +440,59 @@ mod tests {
             "OneDrive"
         );
         assert_eq!(display_name_of(None, "P"), "P");
+    }
+
+    #[test]
+    fn placeholder_state_matches_the_real_api() {
+        use ods_core::attrs::{FileAttrs, ReparseTag};
+        use ods_core::cloud::placeholder_state;
+        use windows::Win32::Storage::CloudFilters::CfGetPlaceholderStateFromAttributeTag;
+        // Every cloud tag, a few other tags, and attribute sets built from the bits that
+        // matter plus some that must not.
+        let tags = (0..16u32).map(|n| 0x9000_001A | (n << 12)).chain([
+            0,
+            0xA000_0003,
+            0xA000_000C,
+            0x9000_001C,
+            0x8000_0017,
+            0x9001_001A,
+        ]);
+        let bits = [
+            0x400, 0x40000, 0x400000, 0x80000, 0x100000, 0x1000, 0x10, 0x20, 0x200, 0x800,
+        ];
+        let mut checked = 0;
+        for tag in tags {
+            for m in 0u32..(1 << bits.len()) {
+                let attrs = bits
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| m & (1 << i) != 0)
+                    .fold(0u32, |a, (_, b)| a | b);
+                // SAFETY: a pure function of its two integer arguments.
+                let real = unsafe { CfGetPlaceholderStateFromAttributeTag(attrs, tag) }.0;
+                let ours = placeholder_state(FileAttrs(attrs), ReparseTag(tag)).0;
+                assert_eq!(ours, real, "attrs {attrs:#x} tag {tag:#x}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 22 * 1024);
+    }
+
+    #[test]
+    fn plain_folder_is_not_a_sync_root() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sync_root_provider(dir.path()).is_err());
+        assert!(sync_root_provider(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn discovery_runs_read_only() {
+        // WinRT / registry / environment / settings files of this machine; never fails.
+        let d = WinCloudState.discover_sync_roots();
+        for r in &d.roots {
+            assert!(!r.provider.is_empty());
+        }
+        let _ = WinCloudState.local_caches();
     }
 
     #[test]

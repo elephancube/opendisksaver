@@ -110,19 +110,22 @@ fn query(letter: char) -> Option<VolumeEntry> {
         FsKind::from_fs_name(&fs_name)
     };
     let fs_id_stable = fs_id_stable_for(drive_type, &fs_kind, locked, is_subst(letter));
+    let label = wide_to_string(&label_buf);
+    let cloud_drive = ods_core::cloud::cloud_virtual_drive(&label, &fs_kind);
     Some(VolumeEntry {
         info: VolumeInfo {
             guid,
             serial: u64::from(serial),
             fs_kind,
             fs_id_stable,
-            label: wide_to_string(&label_buf),
+            label,
             total,
             free,
         },
         mount_path: root_s,
         drive_type,
         locked,
+        cloud_drive,
     })
 }
 

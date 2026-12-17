@@ -36,6 +36,20 @@ pub fn list_volumes() -> Result<Vec<VolumeEntry>, VolumeError> {
     }
 }
 
+/// Cloud caches outside sync folders (Google Drive streaming cache, §9.4). May walk a cache
+/// folder: call off the async workers.
+pub fn cloud_caches() -> ods_core::cloud::CloudCaches {
+    #[cfg(windows)]
+    {
+        use ods_core::cloud::CloudState;
+        ods_win::cloud::WinCloudState.local_caches()
+    }
+    #[cfg(not(windows))]
+    {
+        ods_core::cloud::CloudCaches::default()
+    }
+}
+
 /// The directory-walk scanner for `volume` mounted at `mount`.
 pub fn walk_scanner(volume: VolumeInfo, mount: &Path) -> Arc<dyn Scanner> {
     #[cfg(windows)]

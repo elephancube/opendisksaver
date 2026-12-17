@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type RuleGroup, type VerdictSummary } from '../lib/api';
+  import { api, type CloudCaches, type RuleGroup, type VerdictSummary } from '../lib/api';
   import type { SizeTally } from '../lib/bindings/SizeTally';
   import type { KeepBreakdown } from '../lib/bindings/KeepBreakdown';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
@@ -17,6 +17,12 @@
     'denied',
     'unregisteredSyncFolder',
     'syncFolder',
+    'cloudPinned',
+    'cloudExcluded',
+    'cloudNotInSync',
+    'cloudUnknown',
+    'cloudOnlineOnly',
+    'cloudProviderNotSupported',
     'cloudPlaceholder',
     'notIndividuallyScanned',
   ];
@@ -25,6 +31,21 @@
   let groups = $state.raw<RuleGroup[]>([]);
   let error = $state<unknown>(null);
   let open = $state({ onlineOnly: false, safeToDelete: true, review: false });
+  let caches = $state.raw<CloudCaches | null>(null);
+
+  // Cloud caches outside sync folders (Google Drive streaming): information only, once.
+  $effect(() => {
+    let stale = false;
+    api.getCloudCaches().then(
+      (c) => {
+        if (!stale) caches = c;
+      },
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  });
 
   $effect(() => {
     const scanId = results.scanId;
@@ -59,6 +80,9 @@
   const safe = $derived(totalOf('safeToDelete'));
   const review = $derived(totalOf('review'));
   const online = $derived(totalOf('onlineOnlyCandidate'));
+  const cloudRoots = $derived(
+    summary?.syncRoots.filter((r) => r.foundInScan && r.registered) ?? [],
+  );
   const safeGroups = $derived(groupsOf(groups, 'safeToDelete'));
   const reviewGroups = $derived(groupsOf(groups, 'review'));
 </script>
@@ -101,10 +125,53 @@
         <p class="muted">
           {t('summary.online.candidates', {
             count: online.files,
-            size: fmt.bytes(size(online)),
+            size: fmt.bytes(online.allocated),
           })}
         </p>
       {/if}
+      {#if cloudRoots.length > 0}
+        <ul class="sync">
+          {#each cloudRoots as root (root.path + root.provider)}
+            <li>
+              <span class="strong">{root.name}</span>
+              {#if root.onlineOnlySupported}
+                <span class="num">
+                  {t('summary.online.root', {
+                    size: fmt.bytes(root.cloud.candidates.allocated),
+                    old: fmt.bytes(root.cloud.candidatesByAge.overOneYear.allocated),
+                  })}
+                </span>
+                {#if root.cloud.pinned.files > 0}
+                  <span class="muted">
+                    {t('summary.online.pinned', { size: fmt.bytes(root.cloud.pinned.allocated) })}
+                  </span>
+                {/if}
+              {:else}
+                <span class="muted">{t('verdicts.syncRoots.advice.useServiceSettings')}</span>
+              {/if}
+              {#if root.cloud.onlineOnly.files > 0}
+                <span class="muted">
+                  {t('summary.online.alreadyOnline', {
+                    count: fmt.number(root.cloud.onlineOnly.files),
+                  })}
+                </span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#each caches?.caches ?? [] as cache, i (i)}
+        {#if cache.bytes !== null}
+          <p class="muted">
+            {t('summary.cache.googleDrive', { size: fmt.bytes(cache.bytes) })}
+          </p>
+        {/if}
+        {#if cache.virtualDrives.length > 0}
+          <p class="muted">
+            {t('summary.cache.virtualDrive', { drives: cache.virtualDrives.join(', ') })}
+          </p>
+        {/if}
+      {/each}
     </section>
 
     <!-- 2. Safe to delete -->
@@ -210,6 +277,9 @@
                   ? t('verdicts.syncRoots.registered')
                   : t('verdicts.syncRoots.unregistered')}
               </span>
+              {#if root.advice !== 'onlineOnlyHere'}
+                <span class="muted">{t(`verdicts.syncRoots.advice.${root.advice}`)}</span>
+              {/if}
               {#if root.foundInScan}
                 <span class="num">{fmt.bytes(size(root.tally))}</span>
               {:else}

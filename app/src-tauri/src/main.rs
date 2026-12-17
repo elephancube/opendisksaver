@@ -70,6 +70,7 @@ fn main() {
             commands::get_node,
             commands::get_breadcrumbs,
             commands::get_verdict_summary,
+            commands::get_cloud_caches,
             commands::get_rule_groups,
             commands::get_rule_folders,
             settings::get_settings,

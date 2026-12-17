@@ -5,15 +5,23 @@
 //! out), each hardlinked entity once through its owner row (link-extra rows add nothing; the
 //! owner carries the largest size of its names), and a folder-only synthetic row counts the
 //! files it stands for.
+//!
+//! # Sync roots (§9.2)
+//!
+//! Per registered sync root, [`CloudRootTally`] splits its files by cloud state. The freeable
+//! size of a root is the **allocated** size of its `OnlineOnlyCandidate` files
+//! ([`CloudRootTally::candidates`]). Candidates are further split by when they were last used
+//! ([`AgeBuckets`]) so the UI can offer to free the unused ones first; pinned files are counted
+//! separately ("unpin to free N more").
 
 use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::{Classification, Reason, Verdict};
+use super::{Classification, CloudReason, Reason, Verdict};
 use crate::aggregate::AggregatedTree;
-use crate::cloud::{DiscoveryWarning, SyncRootSource};
-use crate::model::{NodeFlags, NodeId};
+use crate::cloud::{CloudService, DiscoveryWarning, SyncAdvice, SyncRootSource};
+use crate::model::{FileTime, NodeFlags, NodeId, Times};
 use crate::rules::Risk;
 
 /// File count and bytes.
@@ -60,12 +68,88 @@ pub struct KeepBreakdown {
     pub denied: SizeTally,
     /// Unregistered sync folders.
     pub unregistered_sync_folder: SizeTally,
-    /// Registered sync roots (until M4 reads their state).
+    /// Registered sync roots without a per-file state (folder-only rows, hardlinks).
     pub sync_folder: SizeTally,
+    /// Cloud files: pinned (unpinning would free them).
+    pub cloud_pinned: SizeTally,
+    /// Cloud files: excluded from sync.
+    pub cloud_excluded: SizeTally,
+    /// Cloud files: not in sync.
+    pub cloud_not_in_sync: SizeTally,
+    /// Cloud files: sync state unknown.
+    pub cloud_unknown: SizeTally,
+    /// Cloud files: already online-only.
+    pub cloud_online_only: SizeTally,
+    /// Cloud files: local and in sync, but the service is not supported for online-only.
+    pub cloud_provider_not_supported: SizeTally,
     /// Cloud placeholder markers outside detected sync folders.
     pub cloud_placeholder: SizeTally,
     /// Folder-only synthetic rows.
     pub not_individually_scanned: SizeTally,
+}
+
+/// Files by when they were last used: the later of the last-write and last-access times
+/// (last-access updates may be disabled on the volume, so the write time also counts).
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgeBuckets {
+    /// Not used for at least 365 days.
+    pub over_one_year: SizeTally,
+    /// Not used for at least 90 days (but less than 365).
+    pub over_90_days: SizeTally,
+    /// Used within the last 90 days (or a time in the future).
+    pub recent: SizeTally,
+    /// No time known.
+    pub unknown: SizeTally,
+}
+
+/// Days of the [`AgeBuckets`] boundaries.
+const ONE_YEAR_DAYS: i64 = 365;
+const NINETY_DAYS: i64 = 90;
+const TICKS_PER_DAY: i64 = 864_000_000_000;
+
+impl AgeBuckets {
+    fn bucket(&mut self, times: Times, now: FileTime) -> &mut SizeTally {
+        let last = times.modified.max(times.accessed);
+        if last <= 0 {
+            return &mut self.unknown;
+        }
+        let age = now.saturating_sub(last);
+        if age >= ONE_YEAR_DAYS * TICKS_PER_DAY {
+            &mut self.over_one_year
+        } else if age >= NINETY_DAYS * TICKS_PER_DAY {
+            &mut self.over_90_days
+        } else {
+            &mut self.recent
+        }
+    }
+}
+
+/// A sync root's files by cloud state (registered roots; zero elsewhere).
+#[derive(ts_rs::TS)]
+#[ts(export)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRootTally {
+    /// `OnlineOnlyCandidate` files; their allocated bytes are what making them online-only
+    /// frees.
+    pub candidates: SizeTally,
+    /// The candidates by last use.
+    pub candidates_by_age: AgeBuckets,
+    /// Pinned files ("unpin to free N more", not proposed by default).
+    pub pinned: SizeTally,
+    /// Already online-only files (information).
+    pub online_only: SizeTally,
+    /// Files not in sync.
+    pub not_in_sync: SizeTally,
+    /// Files excluded from sync.
+    pub excluded: SizeTally,
+    /// Files whose sync state is unknown.
+    pub unknown: SizeTally,
+    /// Local, in-sync files of a service not supported for online-only.
+    pub provider_not_supported: SizeTally,
 }
 
 /// One detected sync folder and what the scan found in it.
@@ -84,10 +168,18 @@ pub struct SyncRootSummary {
     pub registered: bool,
     /// Where it was found.
     pub source: SyncRootSource,
+    /// The service.
+    pub service: CloudService,
+    /// Online-only is offered for this folder (registered root of a supported service).
+    pub online_only_supported: bool,
+    /// What the UI advises for this folder.
+    pub advice: SyncAdvice,
     /// The folder lies in the scanned tree (otherwise the tally is zero).
     pub found_in_scan: bool,
     /// Files and bytes below it (from the folder totals).
     pub tally: SizeTally,
+    /// Its files by cloud state (registered roots).
+    pub cloud: CloudRootTally,
 }
 
 /// The results summary.
@@ -132,8 +224,11 @@ pub fn summarize(tree: &AggregatedTree, c: &Classification) -> VerdictSummary {
     let mut totals = [SizeTally::default(); 5];
     let mut review_condition = SizeTally::default();
     let mut keep = KeepBreakdown::default();
+    let mut cloud = vec![CloudRootTally::default(); c.sync_roots().len()];
+    let now = c.now();
     for (i, code) in c.codes().iter().enumerate() {
-        let Some((files, logical, allocated)) = counted(tree, NodeId(i as u32)) else {
+        let id = NodeId(i as u32);
+        let Some((files, logical, allocated)) = counted(tree, id) else {
             continue;
         };
         let v = code.verdict();
@@ -144,11 +239,39 @@ pub fn summarize(tree: &AggregatedTree, c: &Classification) -> VerdictSummary {
             Reason::Denied(_) => Some(&mut keep.denied),
             Reason::UnregisteredSyncFolder(_) => Some(&mut keep.unregistered_sync_folder),
             Reason::SyncFolder(_) => Some(&mut keep.sync_folder),
+            Reason::CloudFile { reason, .. } => match reason {
+                CloudReason::Candidate => None,
+                CloudReason::Pinned => Some(&mut keep.cloud_pinned),
+                CloudReason::Excluded => Some(&mut keep.cloud_excluded),
+                CloudReason::NotInSync => Some(&mut keep.cloud_not_in_sync),
+                CloudReason::Unknown => Some(&mut keep.cloud_unknown),
+                CloudReason::OnlineOnly => Some(&mut keep.cloud_online_only),
+                CloudReason::ProviderNotSupported => Some(&mut keep.cloud_provider_not_supported),
+            },
             Reason::CloudPlaceholder => Some(&mut keep.cloud_placeholder),
             Reason::NotIndividuallyScanned => Some(&mut keep.not_individually_scanned),
             Reason::None | Reason::Rule(_) => None,
         };
         if let Some(b) = bucket {
+            b.add(files, logical, allocated);
+        }
+        if let Some((Some(root), reason)) = code.cloud()
+            && let Some(r) = cloud.get_mut(usize::from(root))
+        {
+            let b = match reason {
+                CloudReason::Candidate => {
+                    r.candidates_by_age
+                        .bucket(tree.table().times(id), now)
+                        .add(files, logical, allocated);
+                    &mut r.candidates
+                }
+                CloudReason::Pinned => &mut r.pinned,
+                CloudReason::Excluded => &mut r.excluded,
+                CloudReason::NotInSync => &mut r.not_in_sync,
+                CloudReason::Unknown => &mut r.unknown,
+                CloudReason::OnlineOnly => &mut r.online_only,
+                CloudReason::ProviderNotSupported => &mut r.provider_not_supported,
+            };
             b.add(files, logical, allocated);
         }
     }
@@ -176,8 +299,12 @@ pub fn summarize(tree: &AggregatedTree, c: &Classification) -> VerdictSummary {
                 path: r.display_path.clone(),
                 registered: r.registered,
                 source: r.source,
+                service: r.service(),
+                online_only_supported: r.supports_online_only(),
+                advice: SyncAdvice::for_root(r),
                 found_in_scan: node.is_some(),
                 tally,
+                cloud: cloud[i],
             }
         })
         .collect();

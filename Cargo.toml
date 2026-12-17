@@ -26,13 +26,20 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 # Needed by name by `#[windows::core::implement]` (COM interface implementations).
 windows-core = "0.101"
+# `IVectorView` returned by WinRT APIs (sync root enumeration, M4-01).
+windows-collections = "0.101"
 windows = { version = "0.101", features = [
+    "Foundation",
+    "Storage",
+    "Storage_Provider",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_CorrelationVector",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",

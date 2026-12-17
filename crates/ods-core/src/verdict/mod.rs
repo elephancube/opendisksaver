@@ -8,10 +8,16 @@
 //!    with several hardlink names is denied if **any** name known in the tree is denied. A
 //!    denylist *exception* only lifts the denial, so that rules may classify the path.
 //! 2. **Unregistered sync folder** (§9.5) → `Keep`.
-//! 3. **Cloud state.** In M3 every node inside a registered sync root is `Keep` (M4 refines
-//!    this to `OnlineOnlyCandidate` / pinned / not in sync, never `SafeToDelete`). As a
-//!    fail-safe for sync folders that were not detected, any node with a cloud placeholder
-//!    marker ([`has_cloud_markers`](crate::cloud::has_cloud_markers), the online-only and
+//! 3. **Cloud state.** A file inside a registered sync root is classified by its scan-time
+//!    state ([`cloud_file_state`](crate::cloud::cloud_file_state), attributes and reparse tag
+//!    only) and the service's capability ([`SyncRoot::supports_online_only`]): local, in sync
+//!    and not pinned → `OnlineOnlyCandidate`; pinned, excluded, not in sync, unknown, already
+//!    online-only or an unsupported service → `Keep`, each with its own [`CloudReason`]. Never
+//!    `SafeToDelete` (deleting would delete in the cloud too). Directories and folder-only
+//!    rows there are `Keep` ([`Reason::SyncFolder`]); a hardlinked file there is `Keep`
+//!    ([`CloudReason::Unknown`]). As a fail-safe for sync folders that were not detected, any
+//!    node with a cloud placeholder marker
+//!    ([`has_cloud_markers`](crate::cloud::has_cloud_markers), the online-only and
 //!    unexpanded flags), and everything below a directory with such a marker, is `Keep` too.
 //!    Inside sync folders, steps 4 and 5 never run.
 //! 4. **Rule DB** (§7.3): `SafeToDelete` or `Review`, the winning rule recorded.
@@ -68,14 +74,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloud::{SyncRoot, SyncRootIndex};
 use crate::denylist::DenyReason;
+use crate::model::FileTime;
 use crate::model::NodeId;
 use crate::rules::{Risk, Rule, RuleCategory};
 
 pub use classify::{ClassifyError, ClassifyInput, classify};
-pub use code::{MAX_RULES, Reason, VerdictCode};
+pub use code::{CloudReason, MAX_RULES, Reason, VerdictCode};
 pub use summary::{
-    KeepBreakdown, RuleFolder, RuleFolderHit, RuleGroup, RuleGroups, SizeTally, SyncRootSummary,
-    VerdictSummary, VerdictTotals, rule_groups, summarize,
+    AgeBuckets, CloudRootTally, KeepBreakdown, RuleFolder, RuleFolderHit, RuleGroup, RuleGroups,
+    SizeTally, SyncRootSummary, VerdictSummary, VerdictTotals, rule_groups, summarize,
 };
 
 /// The verdict of a node (§7).
@@ -167,9 +174,19 @@ pub enum ReasonInfo {
         /// Display name of the folder.
         name: Option<String>,
     },
-    /// Inside a registered sync root (`Keep` until the cloud state is read, M4).
+    /// Inside a registered sync root, without a per-file state (directories, …).
     #[serde(rename_all = "camelCase")]
     SyncFolder {
+        /// Service, if the folder is known.
+        provider: Option<String>,
+        /// Display name of the folder.
+        name: Option<String>,
+    },
+    /// A file inside a registered sync root, by its cloud state.
+    #[serde(rename_all = "camelCase")]
+    CloudFile {
+        /// The cloud state.
+        state: CloudReason,
         /// Service, if the folder is known.
         provider: Option<String>,
         /// Display name of the folder.
@@ -216,6 +233,8 @@ pub struct Classification {
     warnings: Vec<crate::cloud::DiscoveryWarning>,
     disabled_rules: usize,
     folder_only: bool,
+    /// The classification's "now" (for age buckets).
+    now: FileTime,
 }
 
 impl Classification {
@@ -279,6 +298,11 @@ impl Classification {
         self.disabled_rules
     }
 
+    /// The current time the classification used.
+    pub fn now(&self) -> FileTime {
+        self.now
+    }
+
     /// `true` for a folder-only (degraded) scan.
     pub fn is_folder_only(&self) -> bool {
         self.folder_only
@@ -304,6 +328,14 @@ impl Classification {
             Reason::SyncFolder(i) => {
                 let (provider, name) = root(i);
                 ReasonInfo::SyncFolder { provider, name }
+            }
+            Reason::CloudFile { root: i, reason } => {
+                let (provider, name) = root(i);
+                ReasonInfo::CloudFile {
+                    state: reason,
+                    provider,
+                    name,
+                }
             }
             Reason::CloudPlaceholder => ReasonInfo::CloudPlaceholder,
             Reason::Rule(i) => match self.rules.get(i) {

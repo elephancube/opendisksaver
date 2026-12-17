@@ -53,6 +53,10 @@ pub struct VolumeEntry {
     pub drive_type: DriveType,
     /// `true` if the volume is locked (BitLocker) or otherwise unreadable; `info` is partial.
     pub locked: bool,
+    /// The cloud service whose virtual drive this is (Google Drive streaming, §9.4). Such a
+    /// drive lists cloud content on demand and is never scanned.
+    #[serde(default)]
+    pub cloud_drive: Option<crate::cloud::CloudService>,
 }
 
 /// Error from volume enumeration.
@@ -99,6 +103,7 @@ impl VolumeProvider for StdVolumeProvider {
             mount_path: "/".into(),
             drive_type: DriveType::Fixed,
             locked: false,
+            cloud_drive: None,
         }])
     }
 }
