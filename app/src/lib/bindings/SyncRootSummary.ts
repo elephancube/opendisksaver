@@ -34,9 +34,15 @@ source: SyncRootSource,
  */
 service: CloudService, 
 /**
- * Online-only is offered for this folder (registered root of a supported service).
+ * Its files can be online-only candidates (registered root of a supported service): the
+ * space that could be freed is shown.
  */
 onlineOnlySupported: boolean, 
+/**
+ * This app may make its files online-only itself (false for Dropbox: advice only, see
+ * [`CloudService::app_can_unpin`]).
+ */
+appCanUnpin: boolean, 
 /**
  * What the UI advises for this folder.
  */

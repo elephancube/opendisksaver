@@ -18,6 +18,16 @@
 //!   `PINNED | UNPINNED` means excluded); an unknown provider may give them other meanings.
 //!
 //! A provider is added here once it has been checked on a real machine.
+//!
+//! # Estimate vs. action
+//!
+//! [`CloudService::supports_online_only`] decides the classification (the file *could* be
+//! made online-only, and its size counts as space that can be freed).
+//! [`CloudService::app_can_unpin`] decides whether **this app** may act on it. They differ
+//! for Dropbox: on a real machine (2026-12) Dropbox reset a pin state set by another app
+//! (`CfSetPinState(UNPINNED)`, also `attrib -P +U`) to unspecified within ~2 s and never
+//! dehydrated the file. So in v1.0 Dropbox is advice-only: its sizes are shown, and the user
+//! is pointed to Dropbox's own "Make online-only" command ([`SyncAdvice::DropboxMenu`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +80,13 @@ impl CloudService {
     pub const fn supports_online_only(self, registered: bool) -> bool {
         registered && matches!(self, Self::OneDrive | Self::Dropbox)
     }
+
+    /// Whether this app itself may unpin files of this service (see the
+    /// [module docs](self#estimate-vs-action)): only OneDrive honours another app's unpin.
+    /// Implies nothing about registration; see [`SyncRoot::app_can_unpin`].
+    pub const fn app_can_unpin(self) -> bool {
+        matches!(self, Self::OneDrive)
+    }
 }
 
 impl SyncRoot {
@@ -85,6 +102,12 @@ impl SyncRoot {
     pub fn supports_online_only(&self) -> bool {
         self.service().supports_online_only(self.registered)
     }
+
+    /// `true` if this app may make this folder's files online-only itself (a supported folder
+    /// whose service honours another app's unpin). Gates every online-only action.
+    pub fn app_can_unpin(&self) -> bool {
+        self.supports_online_only() && self.service().app_can_unpin()
+    }
 }
 
 /// Advice shown for a sync folder this app does not touch (§9.4, §9.5).
@@ -95,6 +118,10 @@ impl SyncRoot {
 pub enum SyncAdvice {
     /// Registered sync root of a supported service: this app proposes online-only.
     OnlineOnlyHere,
+    /// Registered Dropbox folder: the space that could be freed is shown, but Dropbox undoes
+    /// another app's unpin, so the user should use Dropbox's own "Make online-only" command in
+    /// Explorer.
+    DropboxMenu,
     /// Registered sync root of a service not verified yet: use the service's own
     /// "free up space" / "online-only" setting.
     UseServiceSettings,
@@ -113,8 +140,10 @@ impl SyncAdvice {
     pub fn for_root(root: &SyncRoot) -> Self {
         let service = root.service();
         if root.registered {
-            return if service.supports_online_only(true) {
+            return if root.app_can_unpin() {
                 Self::OnlineOnlyHere
+            } else if service == CloudService::Dropbox && root.supports_online_only() {
+                Self::DropboxMenu
             } else {
                 Self::UseServiceSettings
             };
@@ -167,9 +196,25 @@ mod tests {
     }
 
     #[test]
+    fn only_onedrive_is_actionable_by_this_app() {
+        use CloudService as S;
+        assert!(S::OneDrive.app_can_unpin());
+        assert!(!S::Dropbox.app_can_unpin());
+        assert!(!S::GoogleDrive.app_can_unpin());
+        assert!(!S::Other.app_can_unpin());
+        assert!(root("OneDrive", "o", true).app_can_unpin());
+        assert!(!root("OneDrive", "o", false).app_can_unpin());
+        // Dropbox: still a candidate (sizes shown), but never acted on.
+        assert!(root("Dropbox", "d", true).supports_online_only());
+        assert!(!root("Dropbox", "d", true).app_can_unpin());
+        assert!(!root("Box", "b", true).app_can_unpin());
+    }
+
+    #[test]
     fn advice() {
         use SyncAdvice as A;
         assert_eq!(A::for_root(&root("OneDrive", "o", true)), A::OnlineOnlyHere);
+        assert_eq!(A::for_root(&root("Dropbox", "d", true)), A::DropboxMenu);
         assert_eq!(A::for_root(&root("Box", "b", true)), A::UseServiceSettings);
         assert_eq!(A::for_root(&root("Dropbox", "d", false)), A::DropboxLegacy);
         assert_eq!(

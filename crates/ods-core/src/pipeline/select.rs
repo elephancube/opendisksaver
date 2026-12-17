@@ -89,6 +89,9 @@ pub enum ExcludeReason {
     AlreadyOnlineOnly,
     /// Make online-only: the service of this sync folder is not supported yet.
     ProviderNotSupported,
+    /// Make online-only: the service frees space only through its own command (Dropbox
+    /// undoes another app's unpin); its files are shown as freeable but never acted on.
+    ProviderManaged,
     /// Make online-only: a file with several names (hardlinks).
     Hardlinked,
     /// Make online-only: a folder with no file that can be made online-only.

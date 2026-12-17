@@ -102,6 +102,7 @@ function summaryOf(rows: PreviewRow[], excluded: Excluded[], dryRun: boolean): P
       overflowBytes: 0,
       otherItems: 0,
       otherBytes: 0,
+      noBin: null,
     });
   }
   if (bad.length > 0) {
@@ -114,6 +115,7 @@ function summaryOf(rows: PreviewRow[], excluded: Excluded[], dryRun: boolean): P
       overflowBytes: 0,
       otherItems: bad.length,
       otherBytes: sum((r) => r.logical, bad),
+      noBin: binD.drive === 'fixed' ? null : 'removable',
     });
   }
   return {

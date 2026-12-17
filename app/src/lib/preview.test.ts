@@ -14,6 +14,7 @@ import {
   resultRows,
   typedConfirmation,
   volumeLabel,
+  volumeLead,
   volumeName,
   warningMessage,
 } from './preview';
@@ -264,6 +265,9 @@ describe('bins and volumes', () => {
     expect(volumeName('{abc}', 'C:\\Mount\\Data\\')).toBe('C:\\Mount\\Data');
     expect(volumeName('{abc}', null)).toBe('{abc}');
     expect(volumeName('c:', undefined)).toBe('C:');
+    expect(volumeLead('{abc}', 'X:\\')).toBe('X');
+    expect(volumeLead('c:', null)).toBe('C');
+    expect(volumeLead('{abc}', 'C:\\Mount\\Data\\')).toBe('C:\\Mount\\Data');
   });
   it('computes free space change', () => {
     expect(freeSpaceDelta({ before: 10, after: 25 })).toBe(15);

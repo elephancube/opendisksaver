@@ -3,4 +3,4 @@
 /**
  * Advice shown for a sync folder this app does not touch (§9.4, §9.5).
  */
-export type SyncAdvice = "onlineOnlyHere" | "useServiceSettings" | "dropboxLegacy" | "googleDriveMirror" | "unregistered";
+export type SyncAdvice = "onlineOnlyHere" | "dropboxMenu" | "useServiceSettings" | "dropboxLegacy" | "googleDriveMirror" | "unregistered";

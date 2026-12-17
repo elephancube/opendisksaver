@@ -134,6 +134,20 @@ impl VolumeBin {
     pub fn free(&self) -> Option<u64> {
         Some(self.capacity?.saturating_sub(self.used?))
     }
+
+    /// Why this volume has no Recycle Bin at all (rules 1–3 of [`assess_with`]): a network,
+    /// removable or other non-fixed drive. `None` for a fixed drive, even one set to delete
+    /// immediately (`NukeOnDelete`: it has a bin setting).
+    pub fn no_bin_reason(&self) -> Option<NotRecyclableReason> {
+        if self.volume.starts_with(NETWORK_VOLUME_PREFIX) || self.drive == DriveType::Network {
+            return Some(NotRecyclableReason::Network);
+        }
+        match self.drive {
+            DriveType::Fixed => None,
+            DriveType::Removable => Some(NotRecyclableReason::Removable),
+            _ => Some(NotRecyclableReason::UnsupportedDrive),
+        }
+    }
 }
 
 /// Windows' default Recycle Bin capacity for a volume of `volume_size` bytes, when neither a
@@ -270,6 +284,10 @@ pub struct VolumeSummary {
     pub other_items: u32,
     /// Bytes of those items.
     pub other_bytes: u64,
+    /// Set when the volume has no Recycle Bin at all ([`VolumeBin::no_bin_reason`]): the
+    /// preview shows that instead of the bin's capacity and usage.
+    #[serde(default)]
+    pub no_bin: Option<NotRecyclableReason>,
 }
 
 /// Result of [`assess`].
@@ -333,6 +351,7 @@ pub fn assess_with(items: &[RecycleCandidate], bins: &HashMap<String, VolumeBin>
         let summary = summaries.entry(it.volume.clone()).or_insert_with(|| {
             order.push(it.volume.clone());
             VolumeSummary {
+                no_bin: bin.no_bin_reason(),
                 bin: bin.clone(),
                 items: 0,
                 recyclable_items: 0,
@@ -379,10 +398,8 @@ fn decide(bin: &VolumeBin, it: &RecycleCandidate, remaining: &mut Option<u64>) -
     if it.volume.starts_with(NETWORK_VOLUME_PREFIX) || bin.drive == DriveType::Network {
         return no(R::Network);
     }
-    match bin.drive {
-        DriveType::Fixed => {}
-        DriveType::Removable => return no(R::Removable),
-        _ => return no(R::UnsupportedDrive),
+    if let Some(r) = bin.no_bin_reason() {
+        return no(r);
     }
     if bin.nuke_on_delete {
         return no(R::NukeOnDelete);

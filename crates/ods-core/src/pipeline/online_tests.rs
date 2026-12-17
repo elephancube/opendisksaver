@@ -1146,8 +1146,9 @@ fn intents_carry_the_undo_record_and_history_falls_back_to_it() {
     }
 }
 
-/// L7: files already unpinned (Dropbox's default) are counted apart, not as space this
-/// action frees, and the follow-up does not wait for them.
+/// L7: files already unpinned (Dropbox's default; Dropbox itself is advice-only now, but any
+/// provider may mark files so) are counted apart, not as space this action frees, and the
+/// follow-up does not wait for them.
 #[test]
 fn already_unpinned_files_are_reported_apart() {
     let t = TestScan::with(
@@ -1168,7 +1169,7 @@ fn already_unpinned_files_are_reported_apart() {
             )],
         ),
         true,
-        vec![root("Users/Me/OneDrive", "Dropbox", true)],
+        vec![root("Users/Me/OneDrive", "OneDrive", true)],
         super::mock::TEST_RULES,
     );
     let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
@@ -1203,4 +1204,187 @@ fn already_unpinned_files_are_reported_apart() {
     assert_eq!(pr.freed.items, 1);
     assert_eq!(pr.provider_schedule, 1);
     assert_eq!(pr.pending.items, 1);
+}
+
+/// OneDrive and a registered (Cloud Files) Dropbox folder side by side.
+fn dropbox_tree() -> MockNode {
+    dir(
+        "",
+        [dir(
+            "Users",
+            [dir(
+                "Me",
+                [
+                    dir("OneDrive", [local("a.doc", 100, 1)]),
+                    dir(
+                        "Dropbox",
+                        [local("d.doc", 400, 2), dir("sub", [local("e.doc", 70, 3)])],
+                    ),
+                ],
+            )],
+        )],
+    )
+}
+
+fn dropbox_scan(dropbox_provider: &str) -> TestScan {
+    TestScan::with(
+        dropbox_tree(),
+        true,
+        vec![
+            root("Users/Me/OneDrive", "OneDrive", true),
+            root("Users/Me/Dropbox", dropbox_provider, true),
+        ],
+        super::mock::TEST_RULES,
+    )
+}
+
+#[test]
+fn dropbox_is_advice_only_never_unpinned() {
+    let t = dropbox_scan("Dropbox");
+    let ctx = t.ctx();
+    // Still a candidate: the space it could free is shown.
+    assert_eq!(
+        ctx.classification.verdict(t.find("Users/Me/Dropbox/d.doc")),
+        crate::verdict::Verdict::OnlineOnlyCandidate
+    );
+    // A mixed pick: the Dropbox file and folder are excluded with their own reason.
+    let sel = pick(
+        &t,
+        &[
+            "Users/Me/OneDrive/a.doc",
+            "Users/Me/Dropbox/d.doc",
+            "Users/Me/Dropbox/sub",
+        ],
+    );
+    let p = pview(&t, &sel);
+    assert_eq!(p.summary.files, 1);
+    assert_eq!(p.summary.expected_freed, 100);
+    assert_eq!(
+        t_reason(&p, t.find("Users/Me/Dropbox/d.doc").0),
+        ExcludeReason::ProviderManaged
+    );
+    assert_eq!(
+        t_reason(&p, t.find("Users/Me/Dropbox/sub").0),
+        ExcludeReason::ProviderManaged
+    );
+    assert_eq!(
+        t_reason(
+            &pview(&t, &pick(&t, &["Users/Me/Dropbox"])),
+            t.find("Users/Me/Dropbox").0
+        ),
+        ExcludeReason::ProviderManaged
+    );
+    let ops = online_ops_from_scan(&ctx);
+    let r = run(&t, &p, &ops, false, &CancelToken::new());
+    assert_eq!(r.exec.unwrap().report.summary.succeeded.items, 1);
+    assert_eq!(ops.unpin_calls(), [od("a.doc")]);
+}
+
+#[test]
+fn dropbox_is_refused_again_at_execution() {
+    // A preview made while the folder looked like OneDrive (e.g. a stale preview) must still
+    // never unpin once the folder is known to be Dropbox: the re-validation checks it again.
+    let before = dropbox_scan("OneDrive");
+    let p = pview(&before, &pick(&before, &["Users/Me/Dropbox"]));
+    assert_eq!(p.summary.files, 2);
+    let now = dropbox_scan("Dropbox");
+    assert!(p.matches(&now.ctx()));
+    let ops = online_ops_from_scan(&now.ctx());
+    let r = run(&now, &p, &ops, false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    assert!(ops.unpin_calls().is_empty());
+    assert_eq!(exec.report.summary.succeeded.items, 0);
+    for i in &exec.report.items {
+        assert_eq!(i.outcome, skipped(SkipCode::SyncFolder.code()));
+    }
+}
+
+/// A follow-up that ended with pending files (app closed, time up) is caught up later: the
+/// history re-checks the pending files read-only and records the final states.
+#[test]
+fn stale_follow_ups_are_rechecked_and_recorded() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let r = run(&t, &p, &ops, false, &CancelToken::new());
+    let exec = r.exec.unwrap();
+    let op = exec.report.summary.operation.clone().unwrap();
+    assert_eq!(exec.follow_up.len(), 3);
+    // The app closed right away: every file recorded as pending.
+    let mut fu = FollowUp::new(
+        op.clone(),
+        exec.follow_up,
+        PollConfig::default(),
+        Duration::ZERO,
+        None,
+    );
+    fu.stop();
+    let mut j = Journal::open(r.dir.path()).unwrap();
+    j.record_follow_up(&op, &fu.final_statuses()).unwrap();
+    let index = JournalIndex::load(r.dir.path());
+    assert_eq!(
+        index.summary(&op).unwrap().follow_up.unwrap().pending.count,
+        3
+    );
+
+    // Later: a.doc freed by the provider, b.doc pinned again by the user, c.doc on a volume
+    // that is not connected now.
+    assert!(ops.provider_dehydrate(&od("a.doc")));
+    ops.set_pin(&od("b.doc"), PinState::Pinned);
+    ops.insert(
+        od(r"sub\c.doc"),
+        crate::online_only::mock::MockNode::new(Err(OnlineOnlyError::Observe(
+            ObserveError::VolumeGone,
+        ))),
+    );
+    let stale = index.stale_follow_ups(|_| true, RECHECK_MAX_ITEMS);
+    assert_eq!(stale.len(), 3);
+    assert!(index.stale_follow_ups(|_| false, 10).is_empty());
+    assert_eq!(index.stale_follow_ups(|_| true, 1).len(), 1);
+    let before = ops.unpin_calls().len();
+    let found = recheck_stale(&stale, &ops);
+    assert_eq!(
+        ops.unpin_calls().len(),
+        before,
+        "re-check never changes anything"
+    );
+    assert_eq!(
+        found,
+        vec![(
+            op.clone(),
+            vec![
+                (stale[0].index, DehydrationStatus::Freed),
+                (
+                    stale[1].index,
+                    DehydrationStatus::Failed(FailReason::PinChanged)
+                ),
+            ]
+        )]
+    );
+    for (o, st) in &found {
+        j.record_follow_up(o, st).unwrap();
+    }
+    let index = JournalIndex::load(r.dir.path());
+    let f = index.summary(&op).unwrap().follow_up.unwrap();
+    assert_eq!((f.freed.count, f.failed.count, f.pending.count), (1, 1, 1));
+    // Only c.doc is left to check on a later load.
+    let stale = index.stale_follow_ups(|_| true, RECHECK_MAX_ITEMS);
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].path, od(r"sub\c.doc").to_string_lossy());
+
+    // A still-pending file is left as recorded.
+    let pending_ops = online_ops_from_scan(&t.ctx());
+    pending_ops.set_pin(&od(r"sub\c.doc"), PinState::Unpinned);
+    assert!(recheck_stale(&stale, &pending_ops).is_empty());
+}
+
+#[test]
+fn stale_follow_ups_skip_dry_runs() {
+    let t = scan();
+    let ops = online_ops_from_scan(&t.ctx());
+    let p = pview(&t, &pick(&t, &["Users/Me/OneDrive"]));
+    let r = run(&t, &p, &ops, true, &CancelToken::new());
+    r.exec.unwrap();
+    let index = JournalIndex::load(r.dir.path());
+    assert!(index.stale_follow_ups(|_| true, 10).is_empty());
 }

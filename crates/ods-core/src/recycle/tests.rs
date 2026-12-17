@@ -241,6 +241,44 @@ fn other_reasons_are_counted_separately() {
 }
 
 #[test]
+fn volumes_without_a_bin_are_flagged_in_the_summary() {
+    use NotRecyclableReason as R;
+    let fixed_nuke = {
+        let mut v = fixed("{a}", 10 * MIB, 0);
+        v.nuke_on_delete = true;
+        v
+    };
+    let mut usb = fixed("{u}", 10 * MIB, 0);
+    usb.drive = DriveType::Removable;
+    let mut net = fixed("{n}", 10 * MIB, 0);
+    net.drive = DriveType::Network;
+    let mut cd = fixed("{c}", 10 * MIB, 0);
+    cd.drive = DriveType::CdRom;
+    let a = assess_with(
+        &[
+            cand("{a}", 1),
+            cand("{u}", 1),
+            cand("{n}", 1),
+            cand("{c}", 1),
+            cand("unc:\\\\srv\\s", 1),
+        ],
+        &bins(&[fixed_nuke, usb, net, cd]),
+    );
+    let got: Vec<_> = a.volumes.iter().map(|v| v.no_bin).collect();
+    assert_eq!(
+        got,
+        [
+            None, // NukeOnDelete still has a bin setting
+            Some(R::Removable),
+            Some(R::Network),
+            Some(R::UnsupportedDrive),
+            Some(R::Network),
+        ]
+    );
+    assert_eq!(fixed("{f}", 1, 0).no_bin_reason(), None);
+}
+
+#[test]
 fn free_room() {
     assert_eq!(fixed("{a}", 10, 4).free(), Some(6));
     assert_eq!(fixed("{a}", 10, 40).free(), Some(0));

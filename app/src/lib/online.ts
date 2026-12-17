@@ -136,7 +136,10 @@ export function ageChoices(root: SyncRootSummary): AgeChoice[] {
 
 /** Sync folders of the scan by what the proposal does with them. */
 export interface RootGroups {
-  /** Registered, supported: proposed. */
+  /**
+   * Registered, supported: what could be freed is shown. Only roots with `appCanUnpin` get
+   * the buttons; the others (Dropbox) get advice to use the service's own command.
+   */
   offered: SyncRootSummary[];
   /** Registered but online-only is not offered for the service: information only. */
   infoOnly: SyncRootSummary[];
@@ -155,21 +158,29 @@ export function groupRoots(roots: SyncRootSummary[]): RootGroups {
   return g;
 }
 
+/**
+ * This app may act on the folder itself. `false` for Dropbox: it undoes another app's
+ * unpin, so the proposal only shows the size and points to Dropbox's own command.
+ */
+export function canActOnRoot(root: SyncRootSummary): boolean {
+  return root.appCanUnpin;
+}
+
 /** A folder can be launched when the scan has its node and something to free. */
 export function canLaunchRoot(root: SyncRootSummary): boolean {
-  return root.node !== null && root.cloud.candidates.files > 0;
+  return canActOnRoot(root) && root.node !== null && root.cloud.candidates.files > 0;
 }
 
 /** The pinned box ("Unpin to free N GB more") is shown when pinned files exist. */
 export function canLaunchPinned(root: SyncRootSummary): boolean {
-  return root.node !== null && root.cloud.pinned.files > 0;
+  return canActOnRoot(root) && root.node !== null && root.cloud.pinned.files > 0;
 }
 
 export function launchRoot(
   root: SyncRootSummary,
   opts: { minAgeDays?: number; allowPinned?: boolean } = {},
 ): OnlineLaunch | null {
-  if (root.node === null) return null;
+  if (root.node === null || !canActOnRoot(root)) return null;
   return {
     nodes: [root.node],
     minAgeDays: opts.minAgeDays ?? null,
@@ -202,10 +213,11 @@ export function pathInRoot(path: string, root: string): boolean {
 
 /**
  * Whether "Make online-only…" is offered for the picked nodes (their display paths): at
- * least one lies in a registered sync folder whose service supports it. Only a hint for the
- * button; the backend still applies every gate to every file and reports what it left out.
+ * least one lies in a registered sync folder this app may act on (not Dropbox). Only a hint
+ * for the button; the backend still applies every gate to every file and reports what it
+ * left out (Dropbox files of a mixed pick as `providerManaged`).
  */
 export function onlineActionOffered(paths: string[], roots: SyncRootSummary[]): boolean {
-  const offered = groupRoots(roots).offered;
+  const offered = groupRoots(roots).offered.filter(canActOnRoot);
   return paths.some((p) => offered.some((r) => pathInRoot(p, r.path)));
 }

@@ -155,6 +155,20 @@ impl RepinCandidate {
     }
 }
 
+/// An unpinned item whose follow-up state is not final yet
+/// ([`JournalIndex::stale_follow_ups`]): what a later read-only re-check needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleFollowUp {
+    /// Operation the item belongs to.
+    pub op: OperationId,
+    /// Item index.
+    pub index: u32,
+    /// Display path.
+    pub path: String,
+    /// The unpin record (file identity checked by the re-check).
+    pub record: PinRecord,
+}
+
 /// The `related` value of a `repin` item: which unpin item it undoes.
 pub fn repin_ref(op: &OperationId, index: u32) -> String {
     item_ref(op, index)
@@ -306,6 +320,43 @@ impl JournalIndex {
                 && !done.contains(repin_ref(&op.id, i.index).as_str()))
             .then_some((i, record))
         })
+    }
+
+    /// Unpinned items whose dehydration follow-up never reached a final state: the recorded
+    /// state is pending (or none was recorded, e.g. the app ended before the follow-up wrote
+    /// it), the item was really unpinned (a result with its [`PinRecord`]) and not pinned again.
+    /// Only real, ended `unpin` operations for which `include` returns `true` (callers leave
+    /// out operations whose follow-up is still running). Newest operations first, at most
+    /// `limit` items.
+    pub fn stale_follow_ups(
+        &self,
+        include: impl Fn(&OperationEntry) -> bool,
+        limit: usize,
+    ) -> Vec<StaleFollowUp> {
+        let done = self.repinned_refs();
+        self.operations
+            .iter()
+            .filter(|op| {
+                op.kind == ActionKind::Unpin && !op.dry_run && op.end.is_some() && include(op)
+            })
+            .flat_map(|op| {
+                let done = &done;
+                op.items.iter().filter_map(move |i| {
+                    let record = i.outcome.as_ref()?.pin_record()?;
+                    let stale = matches!(i.follow_up, None | Some(DehydrationStatus::Pending(_)));
+                    (stale
+                        && i.intent.action == ActionKind::Unpin
+                        && !done.contains(repin_ref(&op.id, i.index).as_str()))
+                    .then(|| StaleFollowUp {
+                        op: op.id.clone(),
+                        index: i.index,
+                        path: i.intent.path.clone(),
+                        record: *record,
+                    })
+                })
+            })
+            .take(limit)
+            .collect()
     }
 
     /// Unpinned items of an `unpin` operation that were not pinned again yet.

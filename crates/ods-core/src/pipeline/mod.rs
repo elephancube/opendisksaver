@@ -155,7 +155,10 @@ pub use execute::{
     ItemResult, Platform, ResultFilter, SkipCount, SpaceChange, StopCause, Tally, check_execute,
     execute,
 };
-pub use follow_up::{FollowUp, FollowUpCount, FollowUpFilter, FollowUpProgress, FollowUpRow};
+pub use follow_up::{
+    FollowUp, FollowUpCount, FollowUpFilter, FollowUpProgress, FollowUpRow, RECHECK_MAX_ITEMS,
+    recheck_stale,
+};
 pub use hardlink::{
     HardlinkExclude, HardlinkExcludeCount, HardlinkExcluded, HardlinkGroup, HardlinkItem,
     HardlinkPlatform, HardlinkPreview, HardlinkRecoveryResult, HardlinkRow, HardlinkSelection,

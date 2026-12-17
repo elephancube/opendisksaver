@@ -17,6 +17,7 @@
     notRecyclableMessage,
     resultRows,
     typedConfirmation,
+    volumeLead,
     volumeName,
     warningMessage,
   } from '../lib/preview';
@@ -210,17 +211,21 @@
               {@const fill = binFill(v.bin)}
               <li>
                 <strong title={v.bin.volume}>{volumeName(v.bin.volume, v.bin.mountPath)}</strong>
-                <span>{txt.capacity}</span>
-                <span>{txt.used}</span>
-                {#if fill !== null}
-                  <meter value={fill} min="0" max="1" low="0.7" high="0.9" optimum="0"></meter>
+                {#if v.noBin !== null}
+                  <span>{t('actions.volume.noBin')}</span>
+                {:else}
+                  <span>{txt.capacity}</span>
+                  <span>{txt.used}</span>
+                  {#if fill !== null}
+                    <meter value={fill} min="0" max="1" low="0.7" high="0.9" optimum="0"></meter>
+                  {/if}
+                  <span>
+                    {t('actions.volume.fit', {
+                      count: fmt.number(v.recyclableItems),
+                      size: fmt.bytes(v.recyclableBytes),
+                    })}
+                  </span>
                 {/if}
-                <span>
-                  {t('actions.volume.fit', {
-                    count: fmt.number(v.recyclableItems),
-                    size: fmt.bytes(v.recyclableBytes),
-                  })}
-                </span>
                 {#if v.overflowItems > 0}
                   <span class="bad">
                     {t('actions.volume.overflow', {
@@ -451,13 +456,13 @@
               <li>
                 {#if sp.before !== null && sp.after !== null}
                   {t('actions.result.spaceRow', {
-                    volume: volumeName(sp.volume, sp.mountPath),
+                    volume: volumeLead(sp.volume, sp.mountPath),
                     before: fmt.bytes(sp.before),
                     after: fmt.bytes(sp.after),
                   })}
                 {:else}
                   {t('actions.result.spaceUnknown', {
-                    volume: volumeName(sp.volume, sp.mountPath),
+                    volume: volumeLead(sp.volume, sp.mountPath),
                   })}
                 {/if}
               </li>

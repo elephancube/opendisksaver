@@ -4,6 +4,7 @@
   import {
     AGE_DAYS_QUARTER,
     ageChoices,
+    canActOnRoot,
     canLaunchPinned,
     canLaunchRoot,
     groupRoots,
@@ -74,16 +75,21 @@
             <span>
               {t(`proposal.age.${ageLabel(c.days)}`, { size: fmt.bytes(c.tally.allocated) })}
             </span>
-            <button
-              type="button"
-              class="act"
-              disabled={root.node === null}
-              onclick={() => open(root, { minAgeDays: c.days })}
-            >
-              {t('proposal.age.free', { size: fmt.bytes(c.tally.allocated) })}
-            </button>
+            {#if canActOnRoot(root)}
+              <button
+                type="button"
+                class="act"
+                disabled={root.node === null}
+                onclick={() => open(root, { minAgeDays: c.days })}
+              >
+                {t('proposal.age.free', { size: fmt.bytes(c.tally.allocated) })}
+              </button>
+            {/if}
           </p>
         {/each}
+        {#if !canActOnRoot(root)}
+          <p class="advice">{t(`verdicts.syncRoots.advice.${root.advice}`)}</p>
+        {/if}
         {#if canLaunchRoot(root)}
           <p class="line sub">
             <button type="button" class="act" onclick={() => open(root, {})}>
@@ -218,6 +224,10 @@
     white-space: nowrap;
   }
   .act {
+    font-size: 0.85rem;
+  }
+  .advice {
+    margin: 0.25rem 0 0.15rem 1rem;
     font-size: 0.85rem;
   }
 </style>

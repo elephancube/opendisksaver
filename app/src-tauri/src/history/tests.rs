@@ -367,7 +367,7 @@ fn selection_reports_unsupported_and_unrestorable_items() {
     assert!(r.restore_operation.is_none(), "nothing journaled");
     assert_eq!(restore_calls(&bin), 1);
 
-    let rows = items(&js, &hl, 0, 10).unwrap();
+    let rows = items(&js, &hl, 0, 10, None).unwrap();
     let row = &rows.items[0];
     assert!(!row.restorable && !row.undo_unsupported && !row.hardlink_undoable);
     assert_eq!(
@@ -392,7 +392,7 @@ fn item_rows_flag_restorable_items() {
     let bin = MockRecycleBin::new();
     bin.script("C:/b", MockAction::Fail(5));
     let op = recycle_op(&js, &bin, &["C:/a", "C:/b", "C:/c"]);
-    let page = items(&js, &op, 0, 2).unwrap();
+    let page = items(&js, &op, 0, 2, None).unwrap();
     assert_eq!(page.total, 3);
     assert_eq!(page.items.len(), 2);
     assert!(page.items[0].restorable && !page.items[0].undo_unsupported);
@@ -401,7 +401,7 @@ fn item_rows_flag_restorable_items() {
         page.items[1].outcome,
         Some(Outcome::Failed { .. })
     ));
-    let page = list(&js, 0, 10).unwrap();
+    let page = list(&js, 0, 10, None).unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].restorable, 2);
 }
@@ -478,7 +478,7 @@ fn unavailable_journal_is_an_error() {
     std::fs::write(&file, "x").unwrap();
     let js = JournalService::open(&file);
     assert_eq!(
-        list(&js, 0, 10).unwrap_err().code,
+        list(&js, 0, 10, None).unwrap_err().code,
         "history.journalUnavailable"
     );
     assert!(
@@ -736,7 +736,7 @@ mod repin_tests {
         assert_eq!(s.repinnable, 2);
         assert_eq!(s.repin_downloads.count, 1);
 
-        let rows = items(&js, &op, 0, 10).unwrap().items;
+        let rows = items(&js, &op, 0, 10, None).unwrap().items;
         assert!(rows.iter().all(|r| r.repinnable && !r.restorable));
         assert_eq!(rows[0].previous_pin, Some(PinState::Unspecified));
         assert_eq!(rows[1].previous_pin, Some(PinState::Pinned));
@@ -918,5 +918,52 @@ mod repin_tests {
         assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Pinned);
         // Final refusals are not offered again.
         assert_eq!(summary(&js, &op).repinnable, 0);
+    }
+
+    /// A follow-up that ended with pending files (app closed) is caught up when the history
+    /// is loaded: the files are re-checked read-only and final states are recorded.
+    #[test]
+    fn history_catches_up_on_stale_follow_ups() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = JournalService::open(dir.path());
+        let ops = MockOnlineOnly::new();
+        let op = unpin_op(&js, &ops, &[("C:/s/a", false), ("C:/s/b", false)]);
+        let pending =
+            DehydrationStatus::Pending(ods_core::online_only::PendingReason::AwaitingProvider);
+        js.with(|j| j.record_follow_up(&op, &[(0, pending), (1, pending)]))
+            .unwrap();
+        // Later the provider freed `a`.
+        assert!(ops.provider_dehydrate(Path::new("C:/s/a")));
+        let tally = |js: &JournalService| summary(js, &op).follow_up.unwrap();
+
+        // Without the re-check (or while its follow-up still runs) nothing changes.
+        list(&js, 0, 10, None).unwrap();
+        let active = [op.clone()];
+        let busy = FollowUpRecheck {
+            ops: &ops,
+            active: &active,
+        };
+        list(&js, 0, 10, Some(busy)).unwrap();
+        items(&js, &op, 0, 10, Some(busy)).unwrap();
+        assert_eq!((tally(&js).freed.count, tally(&js).pending.count), (0, 2));
+
+        let recheck = FollowUpRecheck {
+            ops: &ops,
+            active: &[],
+        };
+        // Later pages do not re-check.
+        list(&js, 1, 10, Some(recheck)).unwrap();
+        assert_eq!(tally(&js).freed.count, 0);
+        let page = list(&js, 0, 10, Some(recheck)).unwrap();
+        let f = page.items[0].follow_up.unwrap();
+        assert_eq!((f.freed.count, f.pending.count), (1, 1));
+        let rows = items(&js, &op, 0, 10, Some(recheck)).unwrap().items;
+        assert_eq!(rows[0].follow_up, Some(DehydrationStatus::Freed));
+        assert_eq!(rows[1].follow_up, Some(pending));
+        // Nothing was changed on disk, and `b` stays pending until it is freed.
+        assert_eq!(pin_of(&ops, "C:/s/b"), PinState::Unpinned);
+        assert!(ops.provider_dehydrate(Path::new("C:/s/b")));
+        let rows = items(&js, &op, 0, 10, Some(recheck)).unwrap().items;
+        assert_eq!(rows[1].follow_up, Some(DehydrationStatus::Freed));
     }
 }

@@ -144,6 +144,14 @@ export function volumeName(key: string, mountPath: string | null | undefined): s
   return volumeLabel(key);
 }
 
+/**
+ * `volumeName` for a message that puts its own `:` after the volume (`{volume}: …`): a
+ * drive letter loses its colon so the line reads `X: …`, not `X:: …`.
+ */
+export function volumeLead(key: string, mountPath: string | null | undefined): string {
+  return volumeName(key, mountPath).replace(/:$/, '');
+}
+
 /** Display name of a volume key: the drive letter when the key has one, else the key. */
 export function volumeLabel(key: string): string {
   const m = /^(?:\\\\\?\\)?([a-z]:)/i.exec(key);

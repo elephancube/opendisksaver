@@ -177,8 +177,12 @@ pub struct SyncRootSummary {
     pub source: SyncRootSource,
     /// The service.
     pub service: CloudService,
-    /// Online-only is offered for this folder (registered root of a supported service).
+    /// Its files can be online-only candidates (registered root of a supported service): the
+    /// space that could be freed is shown.
     pub online_only_supported: bool,
+    /// This app may make its files online-only itself (false for Dropbox: advice only, see
+    /// [`CloudService::app_can_unpin`]).
+    pub app_can_unpin: bool,
     /// What the UI advises for this folder.
     pub advice: SyncAdvice,
     /// The folder lies in the scanned tree (otherwise the tally is zero).
@@ -310,6 +314,7 @@ pub fn summarize(tree: &AggregatedTree, c: &Classification) -> VerdictSummary {
                 source: r.source,
                 service: r.service(),
                 online_only_supported: r.supports_online_only(),
+                app_can_unpin: r.app_can_unpin(),
                 advice: SyncAdvice::for_root(r),
                 found_in_scan: node.is_some(),
                 node: node.map(|n| n.0),

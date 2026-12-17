@@ -9,7 +9,8 @@
 //!
 //! - a picked file is taken if it passes the file gates below;
 //! - a picked folder must lie inside a sync root registered with the Cloud Files API whose
-//!   service supports online-only ([`SyncRoot::supports_online_only`]); it is expanded into
+//!   service supports online-only and that this app may act on ([`SyncRoot::app_can_unpin`];
+//!   Dropbox is advice-only, [`ExcludeReason::ProviderManaged`]); it is expanded into
 //!   the files below it **as the scan saw them** that pass the file gates. Files that do not
 //!   pass are left alone and counted by reason ([`OnlineOnlySummary::left_below`]); a folder
 //!   with no such file is excluded ([`ExcludeReason::NoCandidates`]).
@@ -26,7 +27,8 @@
 //! 2. the classification: `OnlineOnlyCandidate`, or `Keep` because it is pinned
 //!    ([`CloudReason::Pinned`]); every other verdict or `Keep` reason excludes it;
 //! 3. defence in depth, independent of the classification: no name of the file on the
-//!    denylist, the deepest sync root containing it registered and supported (an unregistered
+//!    denylist, the deepest sync root containing it registered, supported and actionable by
+//!    this app ([`ExcludeReason::ProviderManaged`] for Dropbox) (an unregistered
 //!    root around or inside a registered one wins, §9.5), and its scan attributes say
 //!    "local and in sync" ([`cloud_file_state`] is `LocalInSync`, or `Pinned`);
 //! 4. pinned files only with [`OnlineOnlyOptions::allow_pinned`] (§9.2: offered separately,
@@ -342,6 +344,9 @@ fn supported_root(
     }
     if !r.supports_online_only() {
         return Err(ExcludeReason::ProviderNotSupported);
+    }
+    if !r.app_can_unpin() {
+        return Err(ExcludeReason::ProviderManaged);
     }
     Ok(i)
 }

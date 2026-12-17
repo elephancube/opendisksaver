@@ -24,6 +24,13 @@
 //!   item is refused and nothing changes. Restoring `PINNED` makes the provider download the
 //!   file again (the UI warns before). Dry runs journal `simulated` and change nothing.
 //!
+//! - **Late follow-up states**: a "make online-only" follow-up that ended before the provider
+//!   freed every file (time up, app closed) leaves "pending" states. Loading the history list
+//!   (first page) or an operation's items re-checks those files read-only
+//!   ([`refresh_follow_ups`]: attributes and placeholder state only, never file data) and
+//!   records the ones that are now final, so the history catches up. Bounded per load
+//!   ([`RECHECK_MAX_ITEMS`]); operations whose follow-up is still running are left to it.
+//!
 //! CSV export writes into the user's Downloads folder under a new, unique name and returns the
 //! path. This needs no save-dialog plugin (no new dependency, permission or capability), and
 //! the app never overwrites an existing file.
@@ -43,6 +50,7 @@ use ods_core::journal::{
     utc_stamp,
 };
 use ods_core::online_only::{DehydrationStatus, OnlineOnlyError, OnlineOnlyOps, PinState};
+use ods_core::pipeline::{RECHECK_MAX_ITEMS, recheck_stale};
 use ods_core::query::{MAX_PAGE, Page};
 use ods_core::recycle::{RecycleBin, RestoreCheck, RestoreError};
 use serde::Serialize;
@@ -295,23 +303,85 @@ fn load_index(journal: &JournalService) -> Result<JournalIndex, ErrorPayload> {
     Ok(JournalIndex::load(&dir))
 }
 
-/// Operations, newest first.
+/// What [`refresh_follow_ups`] needs: the platform probe and the operations whose follow-up
+/// is still running in this process (left to it).
+#[derive(Clone, Copy)]
+pub struct FollowUpRecheck<'a> {
+    /// Read-only Cloud Files probe.
+    pub ops: &'a dyn OnlineOnlyOps,
+    /// Operations with a live follow-up.
+    pub active: &'a [OperationId],
+}
+
+/// Re-checks unpinned files whose recorded follow-up state is still pending (of `only`, or of
+/// every operation) and records the states that are now final. Returns `true` if anything was
+/// recorded. Failures are logged and ignored: the history still shows what was recorded.
+pub fn refresh_follow_ups(
+    journal: &JournalService,
+    index: &JournalIndex,
+    recheck: FollowUpRecheck<'_>,
+    only: Option<&OperationId>,
+) -> bool {
+    let stale = index.stale_follow_ups(
+        |op| only.is_none_or(|o| *o == op.id) && !recheck.active.contains(&op.id),
+        RECHECK_MAX_ITEMS,
+    );
+    if stale.is_empty() {
+        return false;
+    }
+    let found = recheck_stale(&stale, recheck.ops);
+    let mut recorded = false;
+    for (op, statuses) in &found {
+        match journal.with(|j| j.record_follow_up(op, statuses)) {
+            Ok(()) => {
+                recorded = true;
+                tracing::info!(operation = %op.0, items = statuses.len(), "late follow-up recorded");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "late follow-up not recorded");
+                break;
+            }
+        }
+    }
+    recorded
+}
+
+/// Loads the index, first catching up on stale follow-ups when `recheck` is given.
+fn load_index_rechecked(
+    journal: &JournalService,
+    recheck: Option<FollowUpRecheck<'_>>,
+    only: Option<&OperationId>,
+) -> Result<JournalIndex, ErrorPayload> {
+    let index = load_index(journal)?;
+    match recheck {
+        Some(r) if refresh_follow_ups(journal, &index, r, only) => load_index(journal),
+        _ => Ok(index),
+    }
+}
+
+/// Operations, newest first. With `recheck`, the first page first catches up on stale
+/// follow-up states ([`refresh_follow_ups`]).
 pub fn list(
     journal: &JournalService,
     offset: u32,
     limit: u32,
+    recheck: Option<FollowUpRecheck<'_>>,
 ) -> Result<Page<OperationSummary>, ErrorPayload> {
-    Ok(load_index(journal)?.list_operations(offset, limit.min(MAX_PAGE)))
+    let recheck = recheck.filter(|_| offset == 0);
+    Ok(load_index_rechecked(journal, recheck, None)?.list_operations(offset, limit.min(MAX_PAGE)))
 }
 
 /// A page of one operation's items.
+///
+/// With `recheck`, the operation's stale follow-up states are caught up on first.
 pub fn items(
     journal: &JournalService,
     op: &OperationId,
     offset: u32,
     limit: u32,
+    recheck: Option<FollowUpRecheck<'_>>,
 ) -> Result<Page<HistoryItemRow>, ErrorPayload> {
-    let index = load_index(journal)?;
+    let index = load_index_rechecked(journal, recheck, Some(op))?;
     let page = index
         .operation_items(op, offset, limit.min(MAX_PAGE))
         .ok_or_else(|| err("history.unknownOperation"))?;
@@ -898,9 +968,26 @@ pub async fn history_list(
     limit: u32,
 ) -> Result<Page<OperationSummary>, ErrorPayload> {
     blocking(app, move |app| {
-        list(&app.state::<JournalService>(), offset, limit)
+        with_recheck(app, |r| {
+            list(&app.state::<JournalService>(), offset, limit, r)
+        })
     })
     .await
+}
+
+/// Runs `f` with the follow-up re-check of this platform (`None` where Cloud Files is not
+/// available).
+fn with_recheck<T>(app: &AppHandle, f: impl FnOnce(Option<FollowUpRecheck<'_>>) -> T) -> T {
+    let active = app
+        .state::<crate::online_actions::OnlineActionService>()
+        .following();
+    match crate::online_actions::online_platform() {
+        Ok((ops, _)) => f(Some(FollowUpRecheck {
+            ops: ops.as_ref(),
+            active: &active,
+        })),
+        Err(_) => f(None),
+    }
 }
 
 /// A page of an operation's items.
@@ -912,7 +999,9 @@ pub async fn history_items(
     limit: u32,
 ) -> Result<Page<HistoryItemRow>, ErrorPayload> {
     blocking(app, move |app| {
-        items(&app.state::<JournalService>(), &op_id, offset, limit)
+        with_recheck(app, |r| {
+            items(&app.state::<JournalService>(), &op_id, offset, limit, r)
+        })
     })
     .await
 }

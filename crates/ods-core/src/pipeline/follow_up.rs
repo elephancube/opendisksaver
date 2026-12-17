@@ -8,6 +8,11 @@
 //! and placeholder information on an attribute-only handle (no data is read, nothing is
 //! recalled). The final states go to the journal ([`FollowUp::final_statuses`],
 //! [`Journal::record_follow_up`](crate::journal::Journal::record_follow_up)).
+//!
+//! A follow-up that ended before the provider freed everything (time up, app closed) leaves
+//! pending states in the journal. [`recheck_stale`] looks at those files again later (when the
+//! history is shown) with the same read-only check, so the history catches up with what the
+//! provider did meanwhile.
 
 use std::path::Path;
 use std::time::Duration;
@@ -15,10 +20,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::online::FollowUpItem;
-use crate::journal::OperationId;
+use crate::journal::{OperationId, StaleFollowUp};
 use crate::online_only::{
-    DehydrationStatus, DehydrationTracker, OnlineOnlyOps, PendingReason, PollConfig,
+    DehydrationStatus, DehydrationTracker, FailReason, OnlineOnlyError, OnlineOnlyOps,
+    PendingReason, PollConfig, classify_dehydration,
 };
+use crate::pipeline::ObserveError;
 use crate::query::{MAX_PAGE, Page};
 
 /// Items and bytes with one follow-up state.
@@ -273,4 +280,47 @@ impl FollowUp {
             .map(|(&i, &st)| (self.items[i].index, st))
             .collect()
     }
+}
+
+/// Most files [`recheck_stale`] is given per history load (bounds the time spent opening
+/// files; the rest is re-checked on a later load).
+pub const RECHECK_MAX_ITEMS: usize = 100;
+
+/// Re-checks unpinned files whose recorded follow-up state was not final
+/// ([`JournalIndex::stale_follow_ups`](crate::journal::JournalIndex::stale_follow_ups)), with
+/// the follow-up's own read-only probe ([`OnlineOnlyOps::check`]: attributes and placeholder
+/// information on an attribute-only handle; no data is read, nothing is recalled).
+///
+/// Returns, per operation (in input order), the files that reached a state worth recording:
+/// freed, or failed for a lasting reason. Files still pending are left as recorded, and so are
+/// files whose state could not be read now ([`FailReason::CheckFailed`]) or whose volume is
+/// not connected: these may change, and the next history load checks them again.
+pub fn recheck_stale(
+    stale: &[StaleFollowUp],
+    ops: &dyn OnlineOnlyOps,
+) -> Vec<(OperationId, Vec<(u32, DehydrationStatus)>)> {
+    let mut out: Vec<(OperationId, Vec<(u32, DehydrationStatus)>)> = Vec::new();
+    for s in stale {
+        let check = ops.check(Path::new(&s.path));
+        if matches!(
+            check,
+            Err(OnlineOnlyError::Observe(ObserveError::VolumeGone))
+        ) {
+            continue;
+        }
+        let status = classify_dehydration(&check, &s.record);
+        let record = match status {
+            DehydrationStatus::Freed => true,
+            DehydrationStatus::Failed(r) => r != FailReason::CheckFailed,
+            DehydrationStatus::Pending(_) => false,
+        };
+        if !record {
+            continue;
+        }
+        match out.last_mut() {
+            Some((op, v)) if *op == s.op => v.push((s.index, status)),
+            _ => out.push((s.op.clone(), vec![(s.index, status)])),
+        }
+    }
+    out
 }

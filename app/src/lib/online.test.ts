@@ -13,6 +13,7 @@ import { resetMockHistory } from './history.mock';
 import type { SyncRootSummary } from './api';
 import {
   ageChoices,
+  canActOnRoot,
   canLaunchPinned,
   canLaunchRoot,
   canExecuteOnline,
@@ -122,6 +123,7 @@ describe('online-only preview', () => {
       'cloudStateUnknown',
       'alreadyOnlineOnly',
       'providerNotSupported',
+      'providerManaged',
       'hardlinked',
       'noCandidates',
     ];
@@ -276,6 +278,7 @@ function root(over: Partial<SyncRootSummary> = {}): SyncRootSummary {
     source: 'cloudFiles',
     service: 'oneDrive',
     onlineOnlySupported: true,
+    appCanUnpin: true,
     advice: 'onlineOnlyHere',
     foundInScan: true,
     node: 30,
@@ -315,7 +318,12 @@ describe('proposal helpers', () => {
   it('groups sync folders and ignores those outside the scan', () => {
     const g = groupRoots([
       root(),
-      root({ name: 'Box', onlineOnlySupported: false, advice: 'useServiceSettings' }),
+      root({
+        name: 'Box',
+        onlineOnlySupported: false,
+        appCanUnpin: false,
+        advice: 'useServiceSettings',
+      }),
       root({ name: 'Dropbox', registered: false, advice: 'dropboxLegacy' }),
       root({ name: 'Elsewhere', foundInScan: false }),
     ]);
@@ -347,6 +355,34 @@ describe('proposal helpers', () => {
     expect(onlineActionOffered(['Users\\Me\\Documents'], roots)).toBe(false);
     expect(onlineActionOffered(['Dropbox\\x'], roots)).toBe(false);
     expect(onlineActionOffered([], roots)).toBe(false);
+  });
+
+  it('shows Dropbox sizes but offers no action for it (advice only)', () => {
+    const dropbox = root({
+      name: 'Dropbox',
+      provider: 'Dropbox',
+      service: 'dropbox',
+      path: 'C:\\Users\\Me\\Dropbox',
+      node: 40,
+      appCanUnpin: false,
+      advice: 'dropboxMenu',
+    });
+    const g = groupRoots([root(), dropbox]);
+    expect(g.offered.map((r) => r.name)).toEqual(['OneDrive', 'Dropbox']);
+    expect(totalFreeable(g.offered)).toBe(160);
+    expect(ageChoices(dropbox).length).toBe(2);
+    expect(canActOnRoot(dropbox)).toBe(false);
+    expect(canLaunchRoot(dropbox)).toBe(false);
+    expect(canLaunchPinned(dropbox)).toBe(false);
+    expect(launchRoot(dropbox, { minAgeDays: 365 })).toBeNull();
+    expect(onlineActionOffered(['Users\\Me\\Dropbox\\a.txt'], [root(), dropbox])).toBe(false);
+    expect(
+      onlineActionOffered(
+        ['Users\\Me\\Dropbox\\a.txt', 'Users\\Me\\OneDrive\\b.txt'],
+        [root(), dropbox],
+      ),
+    ).toBe(true);
+    expect('verdicts.syncRoots.advice.dropboxMenu' in en).toBe(true);
   });
 
   it('the mock applies the age selection', async () => {

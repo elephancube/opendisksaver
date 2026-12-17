@@ -99,6 +99,7 @@ const verdictSummary: VerdictSummary = {
       source: 'cloudFiles',
       service: 'oneDrive',
       onlineOnlySupported: true,
+      appCanUnpin: true,
       advice: 'onlineOnlyHere',
       foundInScan: true,
       node: 30,

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ods_core::journal::{ActionKind, JournalError};
+use ods_core::journal::{ActionKind, JournalError, OperationId};
 use ods_core::journal::{EndStatus, IntentItem, Journal, OperationHandle, Outcome, PendingBatch};
 use ods_core::online_only::OnlineOnlyOps;
 use ods_core::pipeline::{
@@ -204,6 +204,19 @@ impl OnlineActionService {
                 }
             }
         }
+    }
+
+    /// Operations whose follow-up is still running (the history leaves them to it).
+    pub fn following(&self) -> Vec<OperationId> {
+        self.lock()
+            .done
+            .iter()
+            .filter_map(|t| t.follow_up.as_ref())
+            .filter_map(|f| {
+                let g = f.lock().unwrap_or_else(|e| e.into_inner());
+                (!g.is_finished()).then(|| g.operation().clone())
+            })
+            .collect()
     }
 
     fn cancel(&self) {

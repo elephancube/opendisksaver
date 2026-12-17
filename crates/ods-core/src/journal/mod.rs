@@ -61,7 +61,7 @@ use crate::online_only::DehydrationStatus;
 pub use history::{
     FollowUpTally, HardlinkRecoveryCandidate, HardlinkUndoCandidate, HistoryItem, OperationSummary,
     OutcomeTally, RepinCandidate, RestoreCandidate, SKIP_HARDLINK_UNDO_FINAL,
-    SKIP_NOT_IN_RECYCLE_BIN, SKIP_REPIN_FINAL, item_ref, repin_ref,
+    SKIP_NOT_IN_RECYCLE_BIN, SKIP_REPIN_FINAL, StaleFollowUp, item_ref, repin_ref,
 };
 pub use record::{
     ActionKind, EndStatus, IntentItem, NotRunReason, OperationId, Outcome, SCHEMA_VERSION,
