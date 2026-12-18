@@ -304,8 +304,10 @@
     flex-direction: column;
     gap: 0.4rem;
     width: 100%;
-    height: 100%;
-    min-height: 240px;
+    /* Fill the pane and never push the legend out of it: only the tile area shrinks. */
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
   }
   .area {
     position: relative;
@@ -319,6 +321,7 @@
     gap: 0.45rem 1.1rem;
     margin: 0;
     padding: 0.5rem 0.6rem 0.4rem;
+    flex-shrink: 0;
     list-style: none;
     font-size: 0.78rem;
     opacity: 0.9;
