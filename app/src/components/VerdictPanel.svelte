@@ -1,5 +1,6 @@
 <script lang="ts">
   import { itemMenu } from '../lib/itemMenu';
+  import FolderLink from './FolderLink.svelte';
   import { api, type CloudCaches, type RuleGroup, type VerdictSummary } from '../lib/api';
   import type { SizeTally } from '../lib/bindings/SizeTally';
   import type { KeepBreakdown } from '../lib/bindings/KeepBreakdown';
@@ -224,7 +225,7 @@
           {#each summary.syncRoots as root (root.path + root.provider)}
             <li use:itemMenu={{ scanId: results.scanId, node: root.node }}>
               <span class="strong">{root.name}</span>
-              <span class="muted path" title={root.path}>{root.path}</span>
+              <span class="path"><FolderLink node={root.node} path={root.path} /></span>
               <span class="muted">
                 {root.registered
                   ? t('verdicts.syncRoots.registered')

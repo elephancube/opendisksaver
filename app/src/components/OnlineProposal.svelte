@@ -1,5 +1,6 @@
 <script lang="ts">
   import { itemMenu } from '../lib/itemMenu';
+  import FolderLink from './FolderLink.svelte';
   import type { CloudCaches, SyncRootSummary, VerdictSummary } from '../lib/api';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import {
@@ -62,7 +63,7 @@
       <div class="root" use:itemMenu={{ scanId: results.scanId, node: root.node }}>
         <p class="line">
           <span class="strong">{root.name}</span>
-          <span class="muted path" title={root.path}>({root.path})</span>
+          <span class="path"><FolderLink node={root.node} path={root.path} parens /></span>
           {#if root.cloud.candidates.files > 0}
             <span class="num">
               {t('proposal.root.freeable', { size: fmt.bytes(root.cloud.candidates.allocated) })}
@@ -124,7 +125,7 @@
       <div class="root" use:itemMenu={{ scanId: results.scanId, node: root.node }}>
         <p class="line">
           <span class="strong">{root.name}</span>
-          <span class="muted path" title={root.path}>({root.path})</span>
+          <span class="path"><FolderLink node={root.node} path={root.path} parens /></span>
           <span class="num">{fmt.bytes(root.tally.allocated)}</span>
         </p>
         <p class="muted">{t(`verdicts.syncRoots.advice.${root.advice}`)}</p>
@@ -135,7 +136,7 @@
       <div class="root" use:itemMenu={{ scanId: results.scanId, node: root.node }}>
         <p class="line">
           <span class="strong">{root.name}</span>
-          <span class="muted path" title={root.path}>({root.path})</span>
+          <span class="path"><FolderLink node={root.node} path={root.path} parens /></span>
           <span class="muted">{t('verdicts.syncRoots.unregistered')}</span>
           <span class="num">
             {fmt.bytes(results.sizeMode === 'logical' ? root.tally.logical : root.tally.allocated)}
