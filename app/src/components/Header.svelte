@@ -4,21 +4,9 @@
   import { dialogs } from '../lib/stores/dialogs.svelte';
   import { formatStamp, truncateTarget } from '../lib/resultsLabel';
   import { locale } from '../lib/i18n/index.svelte';
-  import { scan } from '../lib/scan.svelte';
   import { results } from '../lib/stores/results.svelte';
   import { settings } from '../lib/stores/settings.svelte';
   import type { Settings } from '../lib/api';
-
-  // The UI process itself never runs elevated (spec 4.1); only the MFT helper does, so the
-  // privilege badge reflects the app and the method badge shows how the drive is being read.
-  const elevated = false;
-  const method = $derived<'walk' | 'mft'>(
-    scan.state.phase === 'scanning'
-      ? scan.state.fast && !scan.state.fallbackReason
-        ? 'mft'
-        : 'walk'
-      : (results.summary?.method ?? 'walk'),
-  );
 
   const views: ViewName[] = ['scan', 'results'];
   const languages: Settings['language'][] = ['system', 'en', 'ja'];
@@ -82,10 +70,6 @@
     </ol>
   </nav>
   <div class="badges">
-    <span class="badge">
-      {t(elevated ? 'header.privilege.admin' : 'header.privilege.standard')}
-    </span>
-    <span class="badge">{t(method === 'walk' ? 'header.method.walk' : 'header.method.mft')}</span>
     {#if dryRun}
       <button
         type="button"
@@ -106,26 +90,50 @@
         {/each}
       </select>
     </label>
+    <!-- Icon-only buttons: the name is the accessible label and the tooltip explains it. -->
     <button
       type="button"
-      class="gear"
+      class="icon"
+      aria-label={t('nav.history')}
+      title={t('header.tip.history')}
       aria-current={view.value === 'history' ? 'page' : undefined}
       onclick={() => view.show('history')}
     >
-      {t('nav.history')}
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 12a9 9 0 1 0 3-6.7" />
+        <path d="M3 4v5h5" />
+        <path d="M12 7v5l3 2" />
+      </svg>
     </button>
     <button
       type="button"
-      class="gear"
+      class="icon"
+      aria-label={t('nav.settings')}
+      title={t('header.tip.settings')}
       aria-haspopup="dialog"
       onclick={() => dialogs.show('settings')}
     >
-      <span aria-hidden="true">⚙</span>
-      {t('nav.settings')}
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path
+          d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"
+        />
+        <circle cx="12" cy="12" r="6.5" />
+      </svg>
     </button>
-    <button type="button" class="gear" aria-haspopup="dialog" onclick={() => dialogs.show('help')}>
-      <span aria-hidden="true">?</span>
-      {t('nav.help')}
+    <button
+      type="button"
+      class="icon"
+      aria-label={t('nav.help')}
+      title={t('header.tip.help')}
+      aria-haspopup="dialog"
+      onclick={() => dialogs.show('help')}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6" />
+        <path d="M12 17h.01" />
+      </svg>
     </button>
   </div>
 </header>
@@ -221,16 +229,32 @@
     border-color: var(--danger-fg);
     font-weight: 600;
   }
-  .gear {
-    font: inherit;
+  .icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
     color: inherit;
     background: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 0.2rem 0.7rem;
     cursor: pointer;
   }
-  .gear[aria-current='page'] {
+  .icon svg {
+    width: 1.15rem;
+    height: 1.15rem;
+    fill: none;
+    stroke: currentcolor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .icon:hover {
+    background: var(--bg);
+  }
+  .icon[aria-current='page'] {
     background: var(--accent);
     color: var(--accent-fg);
   }

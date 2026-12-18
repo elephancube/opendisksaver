@@ -889,7 +889,7 @@
   "history.recover": "中断された置き換えを確認",
   "history.recover.heading": "中断されたハードリンク置き換え",
   "history.recover.none": "中断された処理はありません。対応するものはありません。",
-  "header.language.system": "言語（システム設定）",
+  "header.language.system": "言語（システム）",
   "header.dryRun.on": "ドライラン：ON",
   "header.dryRun.off": "ドライラン：OFF",
   "header.dryRun.onTitle": "ドライランON：操作は模擬実行のみで、ファイルは変更されません。クリックで設定を開きます。",
@@ -918,5 +918,8 @@
   "help.features.6": "全ての操作を記録し、元に戻せます。",
   "help.features.7": "ネットワークアクセスなし。「AIに聞く」はブラウザを開くだけです。",
   "help.version": "バージョン {version}",
-  "help.github": "GitHubのプロジェクトページ"
+  "help.github": "GitHubのプロジェクトページ",
+  "header.tip.history": "履歴：これまでの操作と取り消し",
+  "header.tip.settings": "設定",
+  "header.tip.help": "ヘルプ：使い方とアプリについて"
 }

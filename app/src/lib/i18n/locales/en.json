@@ -918,5 +918,8 @@
   "help.features.6": "Every action is journaled and can be undone.",
   "help.features.7": "No network access: Ask AI only opens your browser.",
   "help.version": "Version {version}",
-  "help.github": "Project page on GitHub"
+  "help.github": "Project page on GitHub",
+  "header.tip.history": "History: past operations and undo",
+  "header.tip.settings": "Settings",
+  "header.tip.help": "Help: how to use OpenDiskSaver"
 }
