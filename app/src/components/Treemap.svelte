@@ -9,11 +9,15 @@
     hitTest,
     layoutNested,
     leafDirColor,
+    LEGEND,
     rectFileColor,
+    textOn,
+    tileColor,
     type LayoutRect,
+    type TileTheme,
   } from '../lib/treemap/nested';
 
-  const HEADER = 16;
+  const HEADER = 20;
 
   let wrap: HTMLDivElement;
   let canvas: HTMLCanvasElement;
@@ -82,22 +86,34 @@
     return t(`treemap.kind.${r.kind}`);
   }
 
-  function fill(r: LayoutRect): string {
+  function fill(r: LayoutRect, theme: TileTheme): string {
     switch (r.kind) {
       case 'file':
       case 'folderFiles':
-        return rectFileColor(r);
-      case 'linkExtra':
-        return '#56b4e9';
-      case 'unexpanded':
-      case 'notFollowed':
-        return '#cc79a7';
+        return rectFileColor(r, theme);
       case 'dir':
-        return leafDirColor(r);
+        return leafDirColor(r, theme);
+      case 'linkExtra':
+        return tileColor('otherFile', theme);
       default:
-        return '#8a8f98';
+        // Unscanned mount points, links not followed and the "other" bucket: neutral + hatch.
+        return tileColor('folder', theme);
     }
   }
+
+  /** Hatched tiles: online-only files, and tiles that are not plain data. */
+  function hatched(r: LayoutRect): boolean {
+    return (
+      (r.kind === 'file' && r.onlineOnly) ||
+      r.kind === 'linkExtra' ||
+      r.kind === 'unexpanded' ||
+      r.kind === 'notFollowed'
+    );
+  }
+
+  const theme = $derived<TileTheme>(
+    (void themeTick, window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light',
+  );
 
   $effect(() => {
     void themeTick;
@@ -115,7 +131,10 @@
     const border = css.getPropertyValue('--border').trim() || '#888';
     const accent = css.getPropertyValue('--accent').trim() || '#06f';
     ctx.clearRect(0, 0, width, height);
-    ctx.font = `12px ${css.fontFamily || 'sans-serif'}`;
+    const family = css.fontFamily || 'sans-serif';
+    const nameFont = `600 13px ${family}`;
+    const sizeFont = `12px ${family}`;
+    const headFont = `600 12px ${family}`;
     ctx.textBaseline = 'middle';
 
     for (const r of rects) {
@@ -125,21 +144,33 @@
         ctx.strokeStyle = border;
         ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
         ctx.fillStyle = fg;
-        drawText(ctx, label(r), r.x + 4, r.y + HEADER / 2, r.w - 8);
+        ctx.font = headFont;
+        drawText(ctx, `${label(r)}  ${fmt.bytes(r.size)}`, r.x + 5, r.y + HEADER / 2, r.w - 10);
         continue;
       }
-      ctx.fillStyle = fill(r);
-      ctx.globalAlpha = r.kind === 'other' ? 0.55 : 0.9;
+      const color = fill(r, theme);
+      const other = r.kind === 'other';
+      ctx.fillStyle = color;
+      ctx.globalAlpha = other ? 0.55 : 1;
       ctx.fillRect(r.x, r.y, r.w, r.h);
       ctx.globalAlpha = 1;
-      if (r.kind === 'other') hatch(ctx, r, fg);
+      // Text sits on the opaque fill, so its colour is picked against that fill.
+      const ink = other ? fg : textOn(color);
+      if (other || hatched(r)) hatch(ctx, r, ink);
       ctx.strokeStyle = surface;
-      ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
-      if (r.h >= 18) {
-        ctx.fillStyle = '#000';
-        ctx.globalAlpha = 0.85;
-        drawText(ctx, label(r), r.x + 4, r.y + 9 + 2, r.w - 8, '#fff');
-        ctx.globalAlpha = 1;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      ctx.lineWidth = 1;
+      if (r.h >= 22) {
+        ctx.fillStyle = ink;
+        ctx.font = nameFont;
+        drawText(ctx, label(r), r.x + 6, r.y + 13, r.w - 12);
+        if (r.h >= 42) {
+          ctx.font = sizeFont;
+          ctx.globalAlpha = 0.85;
+          drawText(ctx, fmt.bytes(r.size), r.x + 6, r.y + 30, r.w - 12);
+          ctx.globalAlpha = 1;
+        }
       }
     }
     for (const r of rects) {
@@ -158,7 +189,6 @@
     x: number,
     y: number,
     maxW: number,
-    color?: string,
   ): void {
     if (maxW < 24) return;
     let s = text;
@@ -166,13 +196,7 @@
       while (s.length > 1 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
       s += '…';
     }
-    if (color) {
-      ctx.fillStyle = color;
-      ctx.shadowColor = 'rgba(0,0,0,0.6)';
-      ctx.shadowBlur = 2;
-    }
     ctx.fillText(s, x, y);
-    ctx.shadowBlur = 0;
   }
 
   function hatch(ctx: CanvasRenderingContext2D, r: LayoutRect, color: string): void {
@@ -181,7 +205,7 @@
     ctx.rect(r.x, r.y, r.w, r.h);
     ctx.clip();
     ctx.strokeStyle = color;
-    ctx.globalAlpha = 0.35;
+    ctx.globalAlpha = 0.3;
     ctx.beginPath();
     for (let d = -r.h; d < r.w; d += 8) {
       ctx.moveTo(r.x + d, r.y + r.h);
@@ -223,27 +247,42 @@
   }
 </script>
 
-<div class="treemap" bind:this={wrap}>
-  <canvas
-    bind:this={canvas}
-    style:width="{width}px"
-    style:height="{height}px"
-    aria-label={t('treemap.aria')}
-    onmousemove={onMove}
-    onmouseleave={() => (hover = null)}
-    onclick={onClick}
-    oncontextmenu={onContext}
-  ></canvas>
-  {#if hover}
-    <div
-      class="tip"
-      style:left="{Math.min(hover.x + 12, Math.max(0, width - 220))}px"
-      style:top="{Math.min(hover.y + 12, Math.max(0, height - 60))}px"
-    >
-      <strong>{label(hover.rect)}</strong>
-      <div>{fmt.bytes(hover.rect.size)} · {kindLabel(hover.rect)}</div>
-    </div>
-  {/if}
+<div class="treemap">
+  <div class="area" bind:this={wrap}>
+    <canvas
+      bind:this={canvas}
+      style:width="{width}px"
+      style:height="{height}px"
+      aria-label={t('treemap.aria')}
+      onmousemove={onMove}
+      onmouseleave={() => (hover = null)}
+      onclick={onClick}
+      oncontextmenu={onContext}
+    ></canvas>
+    {#if hover}
+      <div
+        class="tip"
+        style:left="{Math.min(hover.x + 12, Math.max(0, width - 220))}px"
+        style:top="{Math.min(hover.y + 12, Math.max(0, height - 60))}px"
+      >
+        <strong>{label(hover.rect)}</strong>
+        <div>{fmt.bytes(hover.rect.size)} · {kindLabel(hover.rect)}</div>
+      </div>
+    {/if}
+  </div>
+  <ul class="legend" aria-label={t('treemap.legend')}>
+    {#each LEGEND as key (key)}
+      <li>
+        <span
+          class="swatch"
+          class:hatch={key === 'onlineOnly'}
+          style:background-color={tileColor(key, theme)}
+          aria-hidden="true"
+        ></span>
+        {t(`treemap.legend.${key}`)}
+      </li>
+    {/each}
+  </ul>
   <ul class="sr-only" aria-label={t('treemap.list')}>
     {#each data?.children ?? [] as child, i (child.id ?? `other-${i}`)}
       <li>
@@ -261,11 +300,45 @@
 
 <style>
   .treemap {
-    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
     width: 100%;
     height: 100%;
     min-height: 240px;
+  }
+  .area {
+    position: relative;
+    flex: 1;
+    min-height: 0;
     overflow: hidden;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem 0.8rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 0.78rem;
+    opacity: 0.9;
+  }
+  .legend li {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+  .swatch {
+    width: 0.8rem;
+    height: 0.8rem;
+    border-radius: 2px;
+  }
+  .swatch.hatch {
+    background-image: repeating-linear-gradient(
+      -45deg,
+      rgb(255 255 255 / 0.55) 0 2px,
+      transparent 2px 4px
+    );
   }
   canvas {
     display: block;

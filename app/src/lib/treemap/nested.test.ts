@@ -6,8 +6,10 @@ import {
   hitTest,
   leafDirColor,
   layoutNested,
-  ONLINE_ONLY_COLOR,
   rectFileColor,
+  fileCategory,
+  textOn,
+  tileColor,
   type LayoutRect,
 } from './nested';
 
@@ -126,16 +128,16 @@ describe('cloud colouring', () => {
     expect(byName('a.jpg').cloud).toBe(true);
     expect(byName('b.jpg').onlineOnly).toBe(true);
     expect(rectFileColor(byName('a.jpg'))).toBe(CLOUD_COLOR);
-    expect(rectFileColor(byName('b.jpg'))).toBe(ONLINE_ONLY_COLOR);
+    expect(rectFileColor(byName('b.jpg'))).toBe(CLOUD_COLOR);
     expect(rectFileColor(byName('c.jpg'))).toBe(fileColor('c.jpg'));
   });
 });
 
 describe('leaf directory colouring', () => {
   it('is neutral without cloud data and tints toward cloud proportionally', () => {
-    expect(leafDirColor({ size: 100, cloudBytes: 0 })).toBe('rgb(140, 127, 112)');
-    expect(leafDirColor({ size: 100, cloudBytes: 100 })).toBe('rgb(86, 180, 233)');
-    expect(leafDirColor({ size: 100, cloudBytes: 500 })).toBe('rgb(86, 180, 233)');
+    expect(leafDirColor({ size: 100, cloudBytes: 0 })).toBe('rgb(201, 191, 178)');
+    expect(leafDirColor({ size: 100, cloudBytes: 100 })).toBe('rgb(37, 125, 224)');
+    expect(leafDirColor({ size: 100, cloudBytes: 500 })).toBe('rgb(37, 125, 224)');
     const half = leafDirColor({ size: 100, cloudBytes: 50 });
     expect(half).not.toBe(leafDirColor({ size: 100, cloudBytes: 0 }));
     expect(half).not.toBe(leafDirColor({ size: 100, cloudBytes: 100 }));
@@ -144,5 +146,21 @@ describe('leaf directory colouring', () => {
     const d: TreemapNode = { ...dir([]), size: 100, cloudBytes: 40 };
     const [r] = layoutNested({ ...dir([d]), size: 100 }, { x: 0, y: 0, w: 100, h: 100 });
     expect(r!.cloudBytes).toBe(40);
+  });
+});
+
+describe('tile palette', () => {
+  it('maps extensions to fixed categories and unknown ones to other', () => {
+    expect(fileCategory('a.PDF')).toBe('document');
+    expect(fileCategory('clip.mp4')).toBe('media');
+    expect(fileCategory('x.bin')).toBe('data');
+    expect(fileCategory('README')).toBe('otherFile');
+    expect(fileColor('a.pdf', 'dark')).toBe(tileColor('document', 'dark'));
+    expect(tileColor('onlineOnly')).toBe(tileColor('cloud'));
+  });
+  it('picks the label colour with the higher contrast', () => {
+    expect(textOn('#f2a600')).toBe('#111418');
+    expect(textOn('#6a4ce2')).toBe('#ffffff');
+    expect(textOn('rgb(201, 191, 178)')).toBe('#111418');
   });
 });
