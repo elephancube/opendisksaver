@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
+  import { results } from '../lib/stores/results.svelte';
   import { api, type PreviewFilter, type PreviewRow } from '../lib/api';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { notRecyclableMessage, PAGE_SIZE } from '../lib/preview';
@@ -72,7 +74,7 @@
       </thead>
       <tbody>
         {#each rows as r (r.node)}
-          <tr>
+          <tr use:itemMenu={{ scanId: results.scanId, node: r.node }}>
             <td class="path" title={r.path}>{r.isDir ? '📁' : '📄'} {r.path}</td>
             <td class="notes">
               {#if r.recyclability.kind === 'notRecyclable'}

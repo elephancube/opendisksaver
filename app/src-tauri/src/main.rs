@@ -91,6 +91,7 @@ fn main() {
             history::history_acknowledge,
             history::history_list,
             history::history_items,
+            history::history_reveal,
             history::history_export_csv,
             history::history_restore,
             history::history_repin,

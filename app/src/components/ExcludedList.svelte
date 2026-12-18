@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
+  import { results } from '../lib/stores/results.svelte';
   import { api, type Excluded } from '../lib/api';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { excludedMessages, PAGE_SIZE } from '../lib/preview';
@@ -43,7 +45,7 @@
 {/if}
 <ul class="excluded">
   {#each rows as x (x.node)}
-    <li>
+    <li use:itemMenu={{ scanId: results.scanId, node: x.node }}>
       <span class="path" title={x.path}>{x.path || `#${x.node}`}</span>
       <span class="why">
         {#each excludedMessages(x) as m, i (i)}

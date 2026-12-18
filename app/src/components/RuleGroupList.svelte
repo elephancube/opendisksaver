@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
   import { api, type RuleFolder, type RuleGroup } from '../lib/api';
   import type { SizeTally } from '../lib/bindings/SizeTally';
   import { fmt, locale, t, type MessageKey } from '../lib/i18n/index.svelte';
@@ -84,7 +85,7 @@
       {#if loaded}
         <ul class="folders">
           {#each loaded.items as f (f.node)}
-            <li>
+            <li use:itemMenu={{ scanId: results.scanId, node: f.node }}>
               {#if results.scanId !== null}
                 {@const scanId = results.scanId}
                 <input

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
   import { api, type CloudCaches, type RuleGroup, type VerdictSummary } from '../lib/api';
   import type { SizeTally } from '../lib/bindings/SizeTally';
   import type { KeepBreakdown } from '../lib/bindings/KeepBreakdown';
@@ -221,7 +222,7 @@
         <p class="muted">{t('summary.sync.note')}</p>
         <ul class="sync">
           {#each summary.syncRoots as root (root.path + root.provider)}
-            <li>
+            <li use:itemMenu={{ scanId: results.scanId, node: root.node }}>
               <span class="strong">{root.name}</span>
               <span class="muted path" title={root.path}>{root.path}</span>
               <span class="muted">

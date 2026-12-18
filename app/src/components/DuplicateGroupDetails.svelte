@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
   import { api, type DuplicateFileRow, type KeepPlan } from '../lib/api';
   import { FILE_PAGE, fileHints, fileRole } from '../lib/duplicates';
   import { fmt, t } from '../lib/i18n/index.svelte';
@@ -80,7 +81,11 @@
     <tbody>
       {#each files as f (f.node)}
         {@const role = fileRole(plan, group, f.node)}
-        <tr class:keep={role === 'keep'} class:remove={role === 'remove'}>
+        <tr
+          class:keep={role === 'keep'}
+          class:remove={role === 'remove'}
+          use:itemMenu={{ scanId, node: f.node }}
+        >
           <td>
             <input
               type="radio"

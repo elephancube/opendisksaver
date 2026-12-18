@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
   import type { CloudCaches, SyncRootSummary, VerdictSummary } from '../lib/api';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import {
@@ -58,7 +59,7 @@
 
     {#each groups.offered as root (root.path + root.provider)}
       {@const choices = ageChoices(root)}
-      <div class="root">
+      <div class="root" use:itemMenu={{ scanId: results.scanId, node: root.node }}>
         <p class="line">
           <span class="strong">{root.name}</span>
           <span class="muted path" title={root.path}>({root.path})</span>
@@ -120,7 +121,7 @@
     {/each}
 
     {#each groups.infoOnly as root (root.path + root.provider)}
-      <div class="root">
+      <div class="root" use:itemMenu={{ scanId: results.scanId, node: root.node }}>
         <p class="line">
           <span class="strong">{root.name}</span>
           <span class="muted path" title={root.path}>({root.path})</span>
@@ -131,7 +132,7 @@
     {/each}
 
     {#each groups.untouched as root (root.path + root.provider)}
-      <div class="root">
+      <div class="root" use:itemMenu={{ scanId: results.scanId, node: root.node }}>
         <p class="line">
           <span class="strong">{root.name}</span>
           <span class="muted path" title={root.path}>({root.path})</span>

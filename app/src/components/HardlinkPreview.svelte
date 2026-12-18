@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
   import { untrack } from 'svelte';
   import {
     api,
@@ -238,7 +239,7 @@
           {#if showExcluded}
             <ul class="rows">
               {#each excluded as x (`${x.keep}:${x.node}`)}
-                <li>
+                <li use:itemMenu={{ scanId: results.scanId, node: x.node }}>
                   <span class="path" title={x.path}>{x.path || `#${x.node}`}</span>
                   <span class="why">
                     {#each hardlinkExcludedMessages(x) as m, i (i)}
@@ -266,7 +267,7 @@
         {#if showPairs}
           <ul class="rows">
             {#each pairs as r (`${r.keep}:${r.node}`)}
-              <li>
+              <li use:itemMenu={{ scanId: results.scanId, node: r.node }}>
                 <span class="path" title={r.path}>{r.path}</span>
                 <span class="why">
                   {t('duplicates.hardlink.linkTo', { path: r.keepPath })}

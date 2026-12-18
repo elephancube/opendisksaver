@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { historyMenu } from '../lib/itemMenu';
   import {
     api,
     type HardlinkUndoReport,
@@ -343,7 +344,7 @@
       <tbody>
         {#each rows as row (row.index)}
           {@const reason = reasonMessage(row.outcome)}
-          <tr>
+          <tr use:historyMenu={{ opId: op.id, index: row.index }}>
             <td class="path">
               {#if row.action !== op.kind}
                 <span class="badge">{t(actionKey(row.action))}</span>

@@ -1006,6 +1006,49 @@ pub async fn history_items(
     .await
 }
 
+/// The journal path of one item of an operation.
+fn item_path(
+    journal: &JournalService,
+    op: &OperationId,
+    index: u32,
+) -> Result<String, ErrorPayload> {
+    let idx = load_index(journal)?;
+    let mut offset = 0;
+    loop {
+        let page = idx
+            .operation_items(op, offset, MAX_PAGE)
+            .ok_or_else(|| err("history.unknownOperation"))?;
+        if let Some(i) = page.items.iter().find(|i| i.index == index) {
+            return Ok(i.path.clone());
+        }
+        offset += MAX_PAGE;
+        if offset >= page.total {
+            return Err(ErrorPayload::new("reveal.notFound", serde_json::json!({})));
+        }
+    }
+}
+
+/// Shows a history item in Explorer. The path comes from the journal on this side (the
+/// WebView sends only the operation id and item index); a path that no longer exists falls
+/// back to its nearest existing parent folder. Only attributes are read.
+#[tauri::command]
+pub async fn history_reveal(
+    app: AppHandle,
+    op_id: OperationId,
+    index: u32,
+) -> Result<(), ErrorPayload> {
+    use crate::commands::{launch_explorer, reveal_error};
+    use crate::reveal;
+    blocking(app, move |app| {
+        let path = item_path(&app.state::<JournalService>(), &op_id, index)?;
+        let (target, ancestors) = reveal::plan_path(&path).map_err(reveal_error)?;
+        let target = reveal::resolve_existing(target, ancestors, reveal::exists_on_disk)
+            .map_err(reveal_error)?;
+        launch_explorer(&reveal::explorer_arg(&target))
+    })
+    .await
+}
+
 /// Exports one operation (or all with `null`) as CSV into the Downloads folder; returns the
 /// file path.
 #[tauri::command]

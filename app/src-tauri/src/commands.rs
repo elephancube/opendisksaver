@@ -360,7 +360,7 @@ pub async fn reveal_in_explorer(
     scan_id: u64,
     node: u32,
 ) -> Result<(), ErrorPayload> {
-    use crate::reveal::{self, RevealError, RevealTarget};
+    use crate::reveal;
     let r = result_for(&service, scan_id)?;
     let id = NodeId(node);
     let details = query::node_details(&r.tree, id)?;
@@ -377,29 +377,38 @@ pub async fn reveal_in_explorer(
         parent_path.as_deref(),
         !parent.is_some(),
     )
-    .map_err(|e| match e {
-        RevealError::UnsupportedName => {
-            ErrorPayload::new("reveal.unsupportedName", serde_json::json!({}))
-        }
-        RevealError::NoPath => ErrorPayload::new("reveal.notFound", serde_json::json!({})),
-    })?;
-    let (path, want_dir) = match &target {
-        RevealTarget::Folder(p) => (p.as_str(), true),
-        RevealTarget::Select(p) => (p.as_str(), false),
-    };
-    // Attributes only: never opens file contents.
-    let exists = std::fs::symlink_metadata(path).is_ok_and(|m| !want_dir || m.is_dir());
-    if !exists {
-        return Err(ErrorPayload::new(
-            "reveal.notFound",
-            serde_json::json!({ "path": path }),
-        ));
-    }
+    .map_err(reveal_error)?;
+    // Attributes only. If the item is gone, show its nearest existing parent folder instead.
+    let tree = &r.tree;
+    let next = |c: NodeId| Some(tree.table().parent(c)).filter(|p| p.is_some());
+    let ancestors = std::iter::successors(next(id), |&c| next(c)).filter_map(|c| {
+        let d = query::node_details(tree, c).ok()?;
+        Some(reveal::Ancestor {
+            name: d.row.name,
+            path: d.path,
+            is_root: !tree.table().parent(c).is_some(),
+        })
+    });
+    let target = reveal::resolve_existing(target, ancestors, reveal::exists_on_disk)
+        .map_err(reveal_error)?;
     launch_explorer(&reveal::explorer_arg(&target))
 }
 
+/// Maps a planning failure to the error code shown in the UI.
+pub(crate) fn reveal_error(e: crate::reveal::RevealError) -> ErrorPayload {
+    use crate::reveal::RevealError;
+    match e {
+        RevealError::UnsupportedName => {
+            ErrorPayload::new("reveal.unsupportedName", serde_json::json!({}))
+        }
+        RevealError::NoPath | RevealError::NotFound => {
+            ErrorPayload::new("reveal.notFound", serde_json::json!({}))
+        }
+    }
+}
+
 #[cfg(windows)]
-fn launch_explorer(arg: &str) -> Result<(), ErrorPayload> {
+pub(crate) fn launch_explorer(arg: &str) -> Result<(), ErrorPayload> {
     use std::os::windows::process::CommandExt;
     // Full path: a bare name would also be looked up next to this executable.
     let exe = ods_win::canon::windows_folder()
@@ -418,7 +427,7 @@ fn launch_explorer(arg: &str) -> Result<(), ErrorPayload> {
 }
 
 #[cfg(not(windows))]
-fn launch_explorer(_arg: &str) -> Result<(), ErrorPayload> {
+pub(crate) fn launch_explorer(_arg: &str) -> Result<(), ErrorPayload> {
     Err(ErrorPayload::new(
         "reveal.unsupported",
         serde_json::json!({}),

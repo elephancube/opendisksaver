@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
+  import { results } from '../lib/stores/results.svelte';
   import { api, type ItemResult, type ResultFilter } from '../lib/api';
   import { hardlinkSkipMessage } from '../lib/duplicates';
   import { failureMessage } from '../lib/history';
@@ -103,7 +105,7 @@
   {:else}
     <ul>
       {#each rows as r (r.node)}
-        <li>
+        <li use:itemMenu={{ scanId: results.scanId, node: r.node }}>
           <span class="path" title={r.path}>{r.isDir ? '📁' : '📄'} {r.path}</span>
           <span class="muted">{outcomeText(r)}</span>
           <span class="num">{fmt.bytes(r.logical)}</span>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { itemMenu } from '../lib/itemMenu';
   import { untrack } from 'svelte';
   import {
     api,
@@ -331,7 +332,7 @@
           {#if showFiles}
             <ul class="rows">
               {#each files as f (f.node)}
-                <li>
+                <li use:itemMenu={{ scanId: results.scanId, node: f.node }}>
                   <span class="path" title={f.path}>{f.path}</span>
                   {#if f.pinned}<span class="bad">{t('online.pinnedFile')}</span>{/if}
                   <span class="num">{fmt.bytes(f.allocated)}</span>
@@ -511,7 +512,7 @@
                 <ul class="rows">
                   {#each followRows as r (r.index)}
                     {@const m = followUpStatusMessage(r.status)}
-                    <li>
+                    <li use:itemMenu={{ scanId: results.scanId, node: r.node }}>
                       <span class="path" title={r.path}>{r.path}</span>
                       <span class="muted">{t(m.key, m.params)}</span>
                       <span class="num">{fmt.bytes(r.allocated)}</span>

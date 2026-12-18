@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { allowsNativeMenu, placeMenu } from './contextMenu';
+import { isMenuKey } from './itemMenu';
 
 describe('allowsNativeMenu', () => {
   it('allows inputs, textareas and contenteditable (also ancestors)', () => {
@@ -27,5 +28,19 @@ describe('placeMenu', () => {
   });
   it('never goes negative', () => {
     expect(placeMenu(-5, -5, 900, 700, 800, 600)).toEqual({ x: 4, y: 4 });
+  });
+});
+
+describe('isMenuKey', () => {
+  const k = (
+    key: string,
+    o: Partial<{ shiftKey: boolean; ctrlKey: boolean; altKey: boolean }> = {},
+  ) => isMenuKey({ key, shiftKey: false, ctrlKey: false, altKey: false, ...o });
+  it('accepts the Menu key and Shift+F10 only', () => {
+    expect(k('ContextMenu')).toBe(true);
+    expect(k('F10', { shiftKey: true })).toBe(true);
+    expect(k('F10')).toBe(false);
+    expect(k('F10', { shiftKey: true, ctrlKey: true })).toBe(false);
+    expect(k('Enter')).toBe(false);
   });
 });

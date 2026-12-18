@@ -63,11 +63,7 @@
     onkeydown={onKeydown}
     oncontextmenu={(e) => e.preventDefault()}
   >
-    <button
-      type="button"
-      role="menuitem"
-      onclick={() => void contextMenu.reveal(menu.scanId, menu.node)}
-    >
+    <button type="button" role="menuitem" onclick={() => void contextMenu.reveal(menu.target)}>
       {t('contextMenu.reveal')}
     </button>
   </div>

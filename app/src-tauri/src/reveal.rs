@@ -18,8 +18,10 @@ pub enum RevealTarget {
 pub enum RevealError {
     /// The name would reach Explorer altered (trailing dot, reserved device name, ...).
     UnsupportedName,
-    /// No path to show (no parent for a synthetic row).
+    /// No path to show (no parent for a synthetic row, or not an absolute path).
     NoPath,
+    /// The item and all its ancestors are gone.
+    NotFound,
 }
 
 /// Decides what to show for a node of `kind` at `path`. `parent_path` is the parent folder's
@@ -52,6 +54,82 @@ pub fn plan(
         _ if is_root => RevealTarget::Folder(path.to_owned()),
         _ => RevealTarget::Select(path.to_owned()),
     })
+}
+
+/// One ancestor folder of an item, nearest first when iterated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ancestor {
+    /// Last path component (for the Win32 name check).
+    pub name: String,
+    /// Full path.
+    pub path: String,
+    /// True for the scan root or a drive root, whose name is not a single component.
+    pub is_root: bool,
+}
+
+/// Picks what to show: `target` itself if `exists` says so, otherwise the nearest existing
+/// ancestor folder (nothing is selected then). `exists` must read attributes only. Ancestors
+/// that Explorer would receive altered or that contain a quote are skipped.
+pub fn resolve_existing(
+    target: RevealTarget,
+    ancestors: impl IntoIterator<Item = Ancestor>,
+    exists: impl Fn(&RevealTarget) -> bool,
+) -> Result<RevealTarget, RevealError> {
+    if exists(&target) {
+        return Ok(target);
+    }
+    for a in ancestors {
+        if a.path.contains('"') || (!a.is_root && win32_alters_name(&a.name)) {
+            continue;
+        }
+        let folder = RevealTarget::Folder(a.path);
+        if exists(&folder) {
+            return Ok(folder);
+        }
+    }
+    Err(RevealError::NotFound)
+}
+
+/// Attribute-only existence check (never opens file contents): a folder target must be a
+/// directory, a selected item may be anything.
+pub fn exists_on_disk(target: &RevealTarget) -> bool {
+    let (path, want_dir) = match target {
+        RevealTarget::Folder(p) => (p, true),
+        RevealTarget::Select(p) => (p, false),
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|m| !want_dir || m.is_dir())
+}
+
+/// For a bare path from the journal (kind unknown): the item to select plus its ancestor
+/// folders, nearest first. The path must be absolute and free of quotes.
+pub fn plan_path(path: &str) -> Result<(RevealTarget, Vec<Ancestor>), RevealError> {
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return Err(RevealError::NoPath);
+    }
+    if path.contains('"') {
+        return Err(RevealError::UnsupportedName);
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+    // A drive root has no file name and is shown as a folder.
+    let target = match &name {
+        Some(n) if win32_alters_name(n) => return Err(RevealError::UnsupportedName),
+        Some(_) => RevealTarget::Select(path.to_owned()),
+        None => RevealTarget::Folder(path.to_owned()),
+    };
+    let ancestors = p
+        .ancestors()
+        .skip(1)
+        .map(|a| Ancestor {
+            name: a
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: a.to_string_lossy().into_owned(),
+            is_root: a.parent().is_none(),
+        })
+        .collect();
+    Ok((target, ancestors))
 }
 
 /// The single raw argument passed to `explorer.exe`. Explorer parses its command line itself
@@ -116,6 +194,73 @@ mod tests {
         assert_eq!(
             plan(NodeKind::File, "NUL", "C:\\NUL", None, false),
             Err(RevealError::UnsupportedName)
+        );
+    }
+
+    fn anc(name: &str, path: &str, is_root: bool) -> Ancestor {
+        Ancestor {
+            name: name.into(),
+            path: path.into(),
+            is_root,
+        }
+    }
+
+    #[test]
+    fn existing_target_is_kept() {
+        let t = RevealTarget::Select("C:\\a\\x.txt".into());
+        let r = resolve_existing(t.clone(), [anc("a", "C:\\a", false)], |_| true);
+        assert_eq!(r, Ok(t));
+    }
+
+    #[test]
+    fn missing_item_falls_back_to_nearest_existing_parent() {
+        let gone = RevealTarget::Select("C:\\a\\b\\x.txt".into());
+        let ancestors = vec![
+            anc("b", "C:\\a\\b", false),
+            anc("a", "C:\\a", false),
+            anc("", "C:\\", true),
+        ];
+        let r = resolve_existing(
+            gone,
+            ancestors,
+            |t| matches!(t, RevealTarget::Folder(p) if p == "C:\\a" || p == "C:\\"),
+        );
+        assert_eq!(r, Ok(RevealTarget::Folder("C:\\a".into())));
+    }
+
+    #[test]
+    fn nothing_left_is_not_found() {
+        let gone = RevealTarget::Folder("C:\\a".into());
+        let r = resolve_existing(gone, [anc("", "C:\\", true)], |_| false);
+        assert_eq!(r, Err(RevealError::NotFound));
+    }
+
+    #[test]
+    fn unsafe_ancestors_are_skipped() {
+        let gone = RevealTarget::Select("C:\\q\\x".into());
+        let ancestors = vec![
+            anc("foo.", "C:\\foo.", false),
+            anc("a\"b", "C:\\a\"b", false),
+            anc("", "C:\\", true),
+        ];
+        let r = resolve_existing(gone, ancestors, |t| matches!(t, RevealTarget::Folder(_)));
+        assert_eq!(r, Ok(RevealTarget::Folder("C:\\".into())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn journal_path_plan() {
+        let (t, anc) = plan_path("C:\\a\\b\\x.txt").unwrap();
+        assert_eq!(t, RevealTarget::Select("C:\\a\\b\\x.txt".into()));
+        let paths: Vec<&str> = anc.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(paths, ["C:\\a\\b", "C:\\a", "C:\\"]);
+        assert!(anc[2].is_root && !anc[0].is_root);
+        assert_eq!(plan_path("relative\\x"), Err(RevealError::NoPath));
+        assert_eq!(plan_path("C:\\a\\\"x"), Err(RevealError::UnsupportedName));
+        assert_eq!(plan_path("C:\\a\\foo."), Err(RevealError::UnsupportedName));
+        assert_eq!(
+            plan_path("C:\\").unwrap().0,
+            RevealTarget::Folder("C:\\".into())
         );
     }
 }

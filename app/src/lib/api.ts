@@ -179,6 +179,8 @@ export interface Api {
   getBreadcrumbs(scanId: ScanId, node: number): Promise<Crumb[]>;
   /** Opens a folder in Explorer, or selects a file in its parent folder (path resolved in Rust). */
   revealInExplorer(scanId: ScanId, node: number): Promise<void>;
+  /** Same for a history item; the journal path is resolved in Rust (missing: nearest parent). */
+  historyReveal(opId: OperationId, index: number): Promise<void>;
   /** Verdict totals of a completed scan; rejects with `verdicts.unavailable` if not classified. */
   getVerdictSummary(scanId: ScanId): Promise<VerdictSummary>;
   /** Rules that decided files in the scan, largest first. */
@@ -386,6 +388,7 @@ export const tauriApi: Api = {
   getNode: (scanId, node) => invoke<NodeDetails>('get_node', { scanId, node }),
   getBreadcrumbs: (scanId, node) => invoke<Crumb[]>('get_breadcrumbs', { scanId, node }),
   revealInExplorer: (scanId, node) => invoke<void>('reveal_in_explorer', { scanId, node }),
+  historyReveal: (opId, index) => invoke<void>('history_reveal', { opId, index }),
   getVerdictSummary: (scanId) => invoke<VerdictSummary>('get_verdict_summary', { scanId }),
   getRuleGroups: (scanId) => invoke<RuleGroup[]>('get_rule_groups', { scanId }),
   getCloudCaches: () => invoke<CloudCaches>('get_cloud_caches'),

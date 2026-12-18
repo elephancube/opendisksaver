@@ -191,6 +191,8 @@ export const mockControl: { fallbackReason: string | null } = { fallbackReason: 
 export const openedUrls: string[] = [];
 /** Nodes passed to `revealInExplorer` in mock mode. */
 export const revealed: { scanId: number; node: number }[] = [];
+/** History items passed to `historyReveal` in mock mode. */
+export const revealedHistory: { opId: unknown; index: number }[] = [];
 
 export const mockApi: Api = {
   ...historyMock,
@@ -303,6 +305,10 @@ export const mockApi: Api = {
   },
   revealInExplorer(scanId, node) {
     revealed.push({ scanId, node });
+    return Promise.resolve();
+  },
+  historyReveal(opId, index) {
+    revealedHistory.push({ opId, index });
     return Promise.resolve();
   },
   getBreadcrumbs: (_scanId, node) =>
