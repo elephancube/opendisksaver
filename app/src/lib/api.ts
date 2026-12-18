@@ -199,6 +199,8 @@ export interface Api {
    * other schemes are rejected here as well.
    */
   openExternalUrl(url: string): Promise<void>;
+  /** Opens the project page (a fixed URL held by the backend) in the default browser. */
+  openProjectPage(): Promise<void>;
   /** Operations of earlier launches interrupted by an abnormal termination (not yet shown). */
   historyStartupReport(): Promise<StartupReport>;
   /** Marks interrupted operations as shown so they are not reported again. */
@@ -394,6 +396,7 @@ export const tauriApi: Api = {
       return Promise.reject(new Error('only https URLs can be opened'));
     return openUrl(url);
   },
+  openProjectPage: () => invoke<void>('open_project_page'),
   historyStartupReport: () => invoke<StartupReport>('history_startup_report'),
   historyAcknowledge: (ids) => invoke<void>('history_acknowledge', { ids }),
   historyList: (offset, limit) => invoke<Page<OperationSummary>>('history_list', { offset, limit }),

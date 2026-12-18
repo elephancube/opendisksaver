@@ -70,6 +70,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::open_project_page,
             commands::list_volumes,
             commands::scan_start,
             commands::scan_cancel,

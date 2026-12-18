@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from '../lib/api';
-  import ErrorBanner from '../components/ErrorBanner.svelte';
+  import ErrorBanner from './ErrorBanner.svelte';
   import { defaultTemplates, MAX_TEMPLATES, validateTemplates } from '../lib/askai/providers';
   import { locale, t, type MessageKey } from '../lib/i18n/index.svelte';
   import {
@@ -13,7 +13,8 @@
     type SettingsForm,
   } from '../lib/settings';
   import { settings } from '../lib/stores/settings.svelte';
-  import { view } from '../lib/stores/view.svelte';
+
+  let { onclose }: { onclose: () => void } = $props();
 
   let form = $state<SettingsForm | null>(null);
   let saveError = $state<unknown>(null);
@@ -86,12 +87,11 @@
     reload();
     saved = false;
     saveError = null;
-    view.show('scan');
+    onclose();
   }
 </script>
 
 <section class="settings">
-  <h2>{t('settings.heading')}</h2>
   {#if form === null}
     <p>{t('tree.loading')}</p>
   {:else}
@@ -274,12 +274,6 @@
 </section>
 
 <style>
-  .settings {
-    max-width: 40rem;
-  }
-  h2 {
-    margin-top: 0;
-  }
   form {
     display: flex;
     flex-direction: column;

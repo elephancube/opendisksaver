@@ -278,6 +278,10 @@ export const mockApi: Api = {
     openedUrls.push(url);
     return Promise.resolve();
   },
+  openProjectPage() {
+    openedUrls.push('https://github.com/elephancube/opendisksaver');
+    return Promise.resolve();
+  },
   getVerdictSummary: () => Promise.resolve(structuredClone(verdictSummary)),
   getRuleGroups: () => Promise.resolve(structuredClone(ruleGroups)),
   getCloudCaches: () => Promise.resolve({ caches: [], warnings: [] }),

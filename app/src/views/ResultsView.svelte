@@ -13,7 +13,43 @@
   import { formatElapsed } from '../lib/scan';
   import { fmt, t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
+  import { layout } from '../lib/stores/layout.svelte';
+  import { KEY_STEP, clampRatio, ratioFromPointer } from '../lib/splitter';
   import { selection } from '../lib/stores/selection.svelte';
+
+  let panes: HTMLDivElement | undefined = $state();
+  let panesWidth = $state(0);
+  let dragging = $state(false);
+  const SPLITTER_PX = 12;
+  /** Ratio actually applied: the stored one limited so both panes stay usable. */
+  const ratio = $derived(clampRatio(layout.splitRatio, Math.max(panesWidth - SPLITTER_PX, 0)));
+
+  function onSplitterDown(e: PointerEvent) {
+    dragging = true;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+  function onSplitterMove(e: PointerEvent) {
+    if (!dragging || !panes) return;
+    const rect = panes.getBoundingClientRect();
+    const total = rect.width - SPLITTER_PX;
+    layout.splitRatio = ratioFromPointer(e.clientX - rect.left - SPLITTER_PX / 2, total);
+  }
+  function onSplitterUp(e: PointerEvent) {
+    dragging = false;
+    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+  }
+  function onSplitterKey(e: KeyboardEvent) {
+    const total = Math.max(panesWidth - SPLITTER_PX, 0);
+    let next: number | null = null;
+    if (e.key === 'ArrowLeft') next = ratio - KEY_STEP;
+    else if (e.key === 'ArrowRight') next = ratio + KEY_STEP;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = 1;
+    if (next === null) return;
+    e.preventDefault();
+    layout.splitRatio = clampRatio(next, total);
+  }
 
   let open = $state(false);
   let verdictsOpen = $state(true);
@@ -127,8 +163,31 @@
     {#if onlineNodes !== null}
       <OnlineOnlyPreview nodes={onlineNodes} onclose={() => (onlineNodes = null)} />
     {/if}
-    <div class="panes">
+    <div
+      class="panes"
+      bind:this={panes}
+      bind:clientWidth={panesWidth}
+      style:grid-template-columns="minmax(0, {ratio}fr) {SPLITTER_PX}px minmax(0, {1 - ratio}fr)"
+    >
       <div class="tree-pane"><FolderTree /></div>
+      <!-- A focusable separator is an interactive widget (WAI-ARIA window splitter). -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div
+        class="splitter"
+        class:dragging
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('results.split.label')}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(ratio * 100)}
+        tabindex="0"
+        onpointerdown={onSplitterDown}
+        onpointermove={onSplitterMove}
+        onpointerup={onSplitterUp}
+        onpointercancel={onSplitterUp}
+        onkeydown={onSplitterKey}
+      ></div>
       <div class="map-pane" aria-label={t('results.treemapLabel')}>
         <Treemap />
       </div>
@@ -191,10 +250,19 @@
   }
   .panes {
     display: grid;
-    grid-template-columns: minmax(20rem, 2fr) 3fr;
-    gap: 0.75rem;
+    gap: 0;
     flex: 1;
     min-height: 0;
+  }
+  .splitter {
+    cursor: col-resize;
+    touch-action: none;
+    background: linear-gradient(var(--border), var(--border)) center / 2px 100% no-repeat;
+  }
+  .splitter:hover,
+  .splitter.dragging,
+  .splitter:focus-visible {
+    background-color: color-mix(in srgb, var(--accent) 25%, transparent);
   }
   .tree-pane,
   .map-pane {

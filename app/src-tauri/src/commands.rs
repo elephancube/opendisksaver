@@ -100,6 +100,23 @@ pub fn app_info() -> AppInfo {
     }
 }
 
+/// The only URL `open_project_page` opens; the WebView cannot choose another.
+const PROJECT_PAGE_URL: &str = "https://github.com/elephancube/opendisksaver";
+
+/// Opens the project page in the default browser (help dialog link).
+#[tauri::command]
+pub fn open_project_page(app: tauri::AppHandle) -> Result<(), ErrorPayload> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(PROJECT_PAGE_URL, None::<&str>)
+        .map_err(|e| {
+            ErrorPayload::new(
+                "open.failed",
+                serde_json::json!({ "detail": e.to_string() }),
+            )
+        })
+}
+
 #[tauri::command]
 pub async fn list_volumes() -> Result<Vec<VolumeEntry>, ErrorPayload> {
     // Drive queries can block (sleeping network drives): keep them off the async workers.

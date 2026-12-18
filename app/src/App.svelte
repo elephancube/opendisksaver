@@ -1,12 +1,13 @@
 <script lang="ts">
   import AskAiDialog from './components/AskAiDialog.svelte';
+  import HelpDialog from './components/HelpDialog.svelte';
+  import SettingsDialog from './components/SettingsDialog.svelte';
   import Header from './components/Header.svelte';
   import StartupNotice from './components/StartupNotice.svelte';
   import DuplicatesView from './views/DuplicatesView.svelte';
   import HistoryView from './views/HistoryView.svelte';
   import ResultsView from './views/ResultsView.svelte';
   import ScanView from './views/ScanView.svelte';
-  import SettingsView from './views/SettingsView.svelte';
   import { settings } from './lib/stores/settings.svelte';
   import { startupNotice } from './lib/stores/startup.svelte';
   import { view } from './lib/stores/view.svelte';
@@ -26,8 +27,6 @@
   <StartupNotice />
   {#if view.value === 'scan'}
     <ScanView />
-  {:else if view.value === 'settings'}
-    <SettingsView />
   {:else if view.value === 'duplicates'}
     <DuplicatesView />
   {:else if view.value === 'history'}
@@ -37,6 +36,8 @@
   {/if}
 </main>
 <AskAiDialog />
+<SettingsDialog />
+<HelpDialog />
 
 <style>
   main {

@@ -1,6 +1,9 @@
 <script lang="ts">
   import { t } from '../lib/i18n/index.svelte';
   import { view, type ViewName } from '../lib/stores/view.svelte';
+  import { dialogs } from '../lib/stores/dialogs.svelte';
+  import { formatStamp, truncateTarget } from '../lib/resultsLabel';
+  import { locale } from '../lib/i18n/index.svelte';
   import { scan } from '../lib/scan.svelte';
   import { results } from '../lib/stores/results.svelte';
   import { settings } from '../lib/stores/settings.svelte';
@@ -20,10 +23,37 @@
   const views: ViewName[] = ['scan', 'results'];
   const languages: Settings['language'][] = ['system', 'en', 'ja'];
   const languageKey = {
-    system: 'settings.language.system',
+    system: 'header.language.system',
     en: 'settings.language.en',
     ja: 'settings.language.ja',
   } as const;
+
+  const dryRun = $derived(settings.view);
+  const dryRunTitle = $derived(
+    dryRun?.dryRunForced
+      ? t('header.dryRun.forcedTitle')
+      : dryRun?.effectiveDryRun
+        ? t('header.dryRun.onTitle')
+        : t('header.dryRun.offTitle'),
+  );
+
+  /** Nav label of the results step: whether a result exists, when it was made and of what. */
+  const resultsLabel = $derived(
+    results.scanId !== null && results.summary
+      ? t('nav.results.with', {
+          stamp: formatStamp(locale.value, results.summary.finishedAtMs),
+          target: truncateTarget(results.target || results.summary.volumeLabel),
+        })
+      : t('nav.results.none'),
+  );
+  const resultsTitle = $derived(
+    results.scanId !== null && results.summary
+      ? t('nav.results.with', {
+          stamp: formatStamp(locale.value, results.summary.finishedAtMs),
+          target: results.target || results.summary.volumeLabel,
+        })
+      : undefined,
+  );
 
   function changeLanguage(e: Event & { currentTarget: HTMLSelectElement }) {
     // The UI switches immediately; a failed save only means it is not remembered.
@@ -34,21 +64,40 @@
 <header>
   <h1>{t('app.title')}</h1>
   <nav aria-label={t('nav.label')}>
-    {#each views as name (name)}
-      <button
-        type="button"
-        aria-current={view.value === name ? 'page' : undefined}
-        onclick={() => view.show(name)}
-      >
-        {t(name === 'scan' ? 'nav.scan' : 'nav.results')}
-      </button>
-    {/each}
+    <ol>
+      {#each views as name, i (name)}
+        <li>
+          {#if i > 0}<span class="sep" aria-hidden="true">›</span>{/if}
+          <button
+            type="button"
+            aria-current={view.value === name ? 'step' : undefined}
+            title={name === 'results' ? resultsTitle : undefined}
+            onclick={() => view.show(name)}
+          >
+            <span class="num" aria-hidden="true">{i + 1}</span>
+            <span class="text">{name === 'scan' ? t('nav.scan') : resultsLabel}</span>
+          </button>
+        </li>
+      {/each}
+    </ol>
   </nav>
   <div class="badges">
     <span class="badge">
       {t(elevated ? 'header.privilege.admin' : 'header.privilege.standard')}
     </span>
     <span class="badge">{t(method === 'walk' ? 'header.method.walk' : 'header.method.mft')}</span>
+    {#if dryRun}
+      <button
+        type="button"
+        class="badge dry"
+        class:off={!dryRun.effectiveDryRun}
+        title={dryRunTitle}
+        onclick={() => dialogs.show('settings')}
+      >
+        {#if dryRun.dryRunForced}<span aria-hidden="true">🔒</span>{/if}
+        {t(dryRun.effectiveDryRun ? 'header.dryRun.on' : 'header.dryRun.off')}
+      </button>
+    {/if}
     <label>
       <span class="visually-hidden">{t('settings.language')}</span>
       <select value={settings.value?.language ?? 'system'} onchange={changeLanguage}>
@@ -68,11 +117,15 @@
     <button
       type="button"
       class="gear"
-      aria-current={view.value === 'settings' ? 'page' : undefined}
-      onclick={() => view.show('settings')}
+      aria-haspopup="dialog"
+      onclick={() => dialogs.show('settings')}
     >
       <span aria-hidden="true">⚙</span>
       {t('nav.settings')}
+    </button>
+    <button type="button" class="gear" aria-haspopup="dialog" onclick={() => dialogs.show('help')}>
+      <span aria-hidden="true">?</span>
+      {t('nav.help')}
     </button>
   </div>
 </header>
@@ -91,22 +144,56 @@
     margin: 0;
     font-size: 1.15rem;
   }
-  nav {
+  nav ol {
     display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  nav li {
+    display: flex;
+    align-items: center;
     gap: 0.25rem;
   }
+  .sep {
+    opacity: 0.6;
+    font-size: 1.2rem;
+  }
   nav button {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    max-width: 22rem;
     font: inherit;
     color: inherit;
     background: transparent;
-    border: 1px solid transparent;
-    border-radius: var(--radius);
-    padding: 0.3rem 0.8rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.2rem 0.8rem 0.2rem 0.3rem;
     cursor: pointer;
   }
-  nav button[aria-current='page'] {
+  nav .num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.4rem;
+    height: 1.4rem;
+    border-radius: 50%;
+    font-size: 0.8rem;
+    font-weight: 600;
+    border: 1px solid currentcolor;
+  }
+  nav .text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  nav button[aria-current='step'] {
     background: var(--accent);
     color: var(--accent-fg);
+    border-color: var(--accent);
   }
   .badges {
     margin-left: auto;
@@ -120,6 +207,19 @@
     border: 1px solid var(--border);
     border-radius: 999px;
     background: var(--bg);
+  }
+  .dry {
+    font: inherit;
+    font-size: 0.8rem;
+    color: inherit;
+    cursor: pointer;
+    border-color: var(--accent);
+  }
+  .dry.off {
+    background: var(--danger-bg);
+    color: var(--danger-fg);
+    border-color: var(--danger-fg);
+    font-weight: 600;
   }
   .gear {
     font: inherit;

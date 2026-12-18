@@ -13,6 +13,8 @@ interface ResultsState {
   scanId: ScanId | null;
   /** Summary of that scan (totals, skips, method, elevation). */
   summary: ScanSummary | null;
+  /** What was scanned (mount path or folder), as the user chose it. */
+  target: string;
   /** Which size the views rank and draw by. */
   sizeMode: SizeMode;
   /** Folder whose contents the treemap draws (drill-down position). */
@@ -26,6 +28,7 @@ const ROOT = 0;
 const state = $state<ResultsState>({
   scanId: null,
   summary: null,
+  target: '',
   sizeMode: 'allocated',
   focusNode: ROOT,
   selectedNode: null,
@@ -37,6 +40,9 @@ export const results = {
   },
   get summary() {
     return state.summary;
+  },
+  get target() {
+    return state.target;
   },
   get sizeMode() {
     return state.sizeMode;
@@ -52,8 +58,9 @@ export const results = {
   },
 
   /** Load a newly completed scan; resets navigation to its root. */
-  load(scanId: ScanId, summary: ScanSummary) {
+  load(scanId: ScanId, summary: ScanSummary, target = '') {
     state.scanId = scanId;
+    state.target = target;
     state.summary = summary;
     state.focusNode = ROOT;
     state.selectedNode = null;
@@ -62,6 +69,7 @@ export const results = {
   clear() {
     state.scanId = null;
     state.summary = null;
+    state.target = '';
     state.focusNode = ROOT;
     state.selectedNode = null;
   },

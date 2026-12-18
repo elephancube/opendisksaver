@@ -15,6 +15,7 @@ import type { ProgressEvent } from './bindings/ProgressEvent';
 let state = $state<ScanState>(initialScanState());
 let startedAt = $state(0);
 let now = $state(0);
+let target = '';
 let timer: ReturnType<typeof setInterval> | null = null;
 
 function stopTimer() {
@@ -27,7 +28,7 @@ function onEvent(event: ProgressEvent) {
   if (state.phase === 'scanning') return;
   stopTimer();
   if (state.phase === 'done' && state.scanId !== null && state.summary) {
-    results.load(state.scanId, state.summary);
+    results.load(state.scanId, state.summary, target);
     view.show('results');
   }
 }
@@ -43,6 +44,7 @@ export const scan = {
   async start(mountPath: string, fast = false) {
     if (state.phase === 'scanning') return;
     results.clear();
+    target = mountPath;
     state = startScan(state, fast);
     startedAt = now = Date.now();
     stopTimer();
