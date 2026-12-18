@@ -316,9 +316,9 @@
   .legend {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.2rem 0.8rem;
+    gap: 0.45rem 1.1rem;
     margin: 0;
-    padding: 0;
+    padding: 0.5rem 0.6rem 0.4rem;
     list-style: none;
     font-size: 0.78rem;
     opacity: 0.9;
@@ -326,7 +326,8 @@
   .legend li {
     display: inline-flex;
     align-items: center;
-    gap: 0.3rem;
+    gap: 0.4rem;
+    line-height: 1.4;
   }
   .swatch {
     width: 0.8rem;
