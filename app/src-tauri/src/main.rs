@@ -12,6 +12,7 @@ mod logging;
 mod online_actions;
 mod platform;
 mod recycle_service;
+mod reveal;
 mod scan_service;
 mod settings;
 mod verdicts;
@@ -78,6 +79,7 @@ fn main() {
             commands::get_treemap,
             commands::get_node,
             commands::get_breadcrumbs,
+            commands::reveal_in_explorer,
             commands::get_verdict_summary,
             commands::get_cloud_caches,
             commands::get_rule_groups,

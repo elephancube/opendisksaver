@@ -641,6 +641,11 @@ pub fn known_folder(id: &GUID) -> Option<PathBuf> {
     Some(path)
 }
 
+/// The Windows folder (`%SystemRoot%`), e.g. to start `explorer.exe` by full path.
+pub fn windows_folder() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Windows)
+}
+
 /// The current user's Downloads folder (follows a relocated folder).
 pub fn downloads_folder() -> Option<PathBuf> {
     known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)

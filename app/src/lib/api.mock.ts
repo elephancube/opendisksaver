@@ -189,6 +189,8 @@ export const mockControl: { fallbackReason: string | null } = { fallbackReason: 
 
 /** URLs the mock "opened" (nothing is opened in a browser or in tests). */
 export const openedUrls: string[] = [];
+/** Nodes passed to `revealInExplorer` in mock mode. */
+export const revealed: { scanId: number; node: number }[] = [];
 
 export const mockApi: Api = {
   ...historyMock,
@@ -298,6 +300,10 @@ export const mockApi: Api = {
       total: items.length,
       offset,
     });
+  },
+  revealInExplorer(scanId, node) {
+    revealed.push({ scanId, node });
+    return Promise.resolve();
   },
   getBreadcrumbs: (_scanId, node) =>
     Promise.resolve([

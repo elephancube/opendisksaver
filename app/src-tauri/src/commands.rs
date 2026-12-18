@@ -351,6 +351,80 @@ pub async fn get_breadcrumbs(
     Ok(query::breadcrumbs(&r.tree, NodeId(node))?)
 }
 
+/// Shows a node in Explorer: a folder is opened, a file is selected in its parent folder.
+/// The path is resolved from the stored scan; only attributes are read (no file contents, no
+/// cloud hydration), and Explorer runs as this (non-elevated) process's child.
+#[tauri::command]
+pub async fn reveal_in_explorer(
+    service: State<'_, ScanService>,
+    scan_id: u64,
+    node: u32,
+) -> Result<(), ErrorPayload> {
+    use crate::reveal::{self, RevealError, RevealTarget};
+    let r = result_for(&service, scan_id)?;
+    let id = NodeId(node);
+    let details = query::node_details(&r.tree, id)?;
+    let parent = r.tree.table().parent(id);
+    let parent_path = if parent.is_some() {
+        Some(query::path_of(&r.tree, parent)?)
+    } else {
+        None
+    };
+    let target = reveal::plan(
+        details.row.kind,
+        &details.row.name,
+        &details.path,
+        parent_path.as_deref(),
+        !parent.is_some(),
+    )
+    .map_err(|e| match e {
+        RevealError::UnsupportedName => {
+            ErrorPayload::new("reveal.unsupportedName", serde_json::json!({}))
+        }
+        RevealError::NoPath => ErrorPayload::new("reveal.notFound", serde_json::json!({})),
+    })?;
+    let (path, want_dir) = match &target {
+        RevealTarget::Folder(p) => (p.as_str(), true),
+        RevealTarget::Select(p) => (p.as_str(), false),
+    };
+    // Attributes only: never opens file contents.
+    let exists = std::fs::symlink_metadata(path).is_ok_and(|m| !want_dir || m.is_dir());
+    if !exists {
+        return Err(ErrorPayload::new(
+            "reveal.notFound",
+            serde_json::json!({ "path": path }),
+        ));
+    }
+    launch_explorer(&reveal::explorer_arg(&target))
+}
+
+#[cfg(windows)]
+fn launch_explorer(arg: &str) -> Result<(), ErrorPayload> {
+    use std::os::windows::process::CommandExt;
+    // Full path: a bare name would also be looked up next to this executable.
+    let exe = ods_win::canon::windows_folder()
+        .map(|w| w.join("explorer.exe"))
+        .ok_or_else(|| ErrorPayload::new("reveal.failed", serde_json::json!({})))?;
+    std::process::Command::new(exe)
+        .raw_arg(arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            ErrorPayload::new(
+                "reveal.failed",
+                serde_json::json!({ "detail": e.to_string() }),
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn launch_explorer(_arg: &str) -> Result<(), ErrorPayload> {
+    Err(ErrorPayload::new(
+        "reveal.unsupported",
+        serde_json::json!({}),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

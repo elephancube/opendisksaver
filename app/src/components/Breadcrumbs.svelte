@@ -1,33 +1,8 @@
 <script lang="ts">
-  import { api, type Crumb } from '../lib/api';
-  import { isBackendError } from '../lib/errors';
   import { t } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
 
-  let crumbs = $state.raw<Crumb[]>([]);
-
-  $effect(() => {
-    const scanId = results.scanId;
-    const node = results.focusNode;
-    if (scanId === null) {
-      crumbs = [];
-      return;
-    }
-    let cancelled = false;
-    api
-      .getBreadcrumbs(scanId, node)
-      .then((list) => {
-        if (!cancelled) crumbs = list;
-      })
-      .catch((e: unknown) => {
-        if (cancelled) return;
-        crumbs = [];
-        if (isBackendError(e) && e.code === 'scan.stale') results.clear();
-      });
-    return () => {
-      cancelled = true;
-    };
-  });
+  const crumbs = $derived(results.crumbs);
 </script>
 
 <nav class="crumbs" aria-label={t('results.breadcrumbs')}>

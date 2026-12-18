@@ -922,5 +922,16 @@
   "header.tip.history": "History: past operations and undo",
   "header.tip.settings": "Settings",
   "header.tip.help": "Help: how to use OpenDiskSaver",
-  "scan.dialog.title": "Scanning"
+  "scan.dialog.title": "Scanning",
+  "nav.label": "Folder navigation",
+  "nav.back": "Back",
+  "nav.up": "Up",
+  "nav.backTitle": "Back to the previous folder (Alt+Left)",
+  "nav.upTitle": "Go to the parent folder (Alt+Up)",
+  "contextMenu.label": "Item actions",
+  "contextMenu.reveal": "Open in Explorer",
+  "error.reveal.notFound": "That item no longer exists on disk.",
+  "error.reveal.unsupportedName": "This item's name cannot be passed to Explorer safely.",
+  "error.reveal.failed": "Explorer could not be started.",
+  "error.reveal.unsupported": "Opening Explorer is only available on Windows."
 }

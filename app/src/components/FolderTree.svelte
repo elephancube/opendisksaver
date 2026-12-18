@@ -1,11 +1,12 @@
 <script lang="ts">
   /* eslint-disable svelte/prefer-svelte-reactivity -- plain Map/Set held in $state.raw and replaced immutably */
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { api, type NodeRow, type SizeMode } from '../lib/api';
   import { isBackendError } from '../lib/errors';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { results } from '../lib/stores/results.svelte';
   import { selection } from '../lib/stores/selection.svelte';
+  import { contextMenu } from '../lib/stores/contextMenu.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
   import {
     flattenTree,
@@ -178,6 +179,76 @@
     untrack(() => void refresh(scanId, mode));
   });
 
+  /**
+   * Expands every ancestor of the current folder (loading more pages until its row exists),
+   * puts the cursor on it and scrolls it into view. Keeps the tree in step with the treemap.
+   */
+  async function revealCurrent(chain: number[]) {
+    const gen = generation;
+    const target = chain[chain.length - 1]!;
+    for (let i = 0; i < chain.length - 1; i++) {
+      const id = chain[i]!;
+      const child = chain[i + 1]!;
+      if (!expanded.has(id)) {
+        const next = new Set(expanded);
+        next.add(id);
+        expanded = next;
+      }
+      if (!pages.has(id)) await loadMore(id);
+      for (;;) {
+        if (gen !== generation) return;
+        const page = pages.get(id);
+        if (!page || page.rows.some((r) => r.id === child) || page.rows.length >= page.total) break;
+        const before = page.rows.length;
+        await loadMore(id);
+        if ((pages.get(id)?.rows.length ?? 0) <= before) break;
+      }
+    }
+    if (gen !== generation) return;
+    await tick();
+    const index = indexOfKey(flat, nodeKey(target));
+    if (index < 0) return;
+    cursorKey = nodeKey(target);
+    if (viewport) {
+      const top = scrollToReveal(index, viewport.scrollTop, viewport.clientHeight, ROW_HEIGHT);
+      if (top !== viewport.scrollTop) viewport.scrollTop = top;
+    }
+  }
+
+  $effect(() => {
+    const crumbs = results.crumbs;
+    const focus = results.focusNode;
+    const loaded = root !== null;
+    const last = crumbs[crumbs.length - 1];
+    if (!loaded || !last || last.id !== focus) return;
+    const chain = crumbs.map((c) => c.id);
+    untrack(() => void revealCurrent(chain));
+  });
+
+  function openMenu(e: MouseEvent) {
+    const scanId = results.scanId;
+    if (scanId === null) return;
+    const el = (e.target as Element).closest<HTMLElement>('[data-node-id]');
+    let node: number;
+    let x = e.clientX;
+    let y = e.clientY;
+    if (el) {
+      node = Number(el.dataset.nodeId);
+      cursorKey = nodeKey(node);
+    } else {
+      // Keyboard (Menu key / Shift+F10): anchor at the cursor row.
+      const cur = flat[cursorIndex];
+      if (!cur || cur.type !== 'node') return;
+      node = cur.row.id;
+      const rowEl = document.getElementById(rowId(cur));
+      const box = (rowEl ?? viewport)?.getBoundingClientRect();
+      x = (box?.left ?? 0) + 24;
+      y = (box?.bottom ?? 0) - 4;
+    }
+    e.preventDefault();
+    contextMenu.show(scanId, node, x, y);
+  }
+
   function activate(row: NodeRow) {
     results.select(row.id);
     if (row.kind === 'dir') results.focus(row.id);
@@ -283,6 +354,7 @@
     bind:this={viewport}
     onscroll={onScroll}
     onkeydown={onKeydown}
+    oncontextmenu={openMenu}
   >
     {#if !root}
       <p class="state">{t('tree.loading')}</p>
@@ -320,6 +392,9 @@
                 class="row"
                 class:cursor={cursorKey === r.key}
                 class:selected={results.selectedNode === row.id}
+                class:current={results.focusNode === row.id}
+                data-node-id={row.id}
+                aria-current={results.focusNode === row.id ? 'location' : undefined}
                 class:removed={row.removed}
                 role="treeitem"
                 aria-selected={results.selectedNode === row.id}
@@ -451,6 +526,10 @@
   }
   .row.selected {
     background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .row.current {
+    box-shadow: inset 3px 0 0 var(--accent);
+    font-weight: 600;
   }
   .viewport:focus-visible .row.cursor {
     outline: 2px solid var(--accent);

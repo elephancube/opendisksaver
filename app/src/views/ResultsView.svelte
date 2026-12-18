@@ -1,5 +1,6 @@
 <script lang="ts">
   import ActionPreview from '../components/ActionPreview.svelte';
+  import NavButtons from '../components/NavButtons.svelte';
   import Breadcrumbs from '../components/Breadcrumbs.svelte';
   import FolderTree from '../components/FolderTree.svelte';
   import FallbackNotice from '../components/FallbackNotice.svelte';
@@ -15,6 +16,7 @@
   import { results } from '../lib/stores/results.svelte';
   import { layout } from '../lib/stores/layout.svelte';
   import { KEY_STEP, clampRatio, ratioFromPointer } from '../lib/splitter';
+  import { allowsNativeMenu } from '../lib/contextMenu';
   import { selection } from '../lib/stores/selection.svelte';
 
   let panes: HTMLDivElement | undefined = $state();
@@ -49,6 +51,29 @@
     if (next === null) return;
     e.preventDefault();
     layout.splitRatio = clampRatio(next, total);
+  }
+
+  /** Back/Up shortcuts; ignored while typing or inside a dialog. */
+  function onKeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || !(e.target instanceof Element)) return;
+    if (allowsNativeMenu(e.target) || e.target.closest('dialog, select')) return;
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (e.key === 'ArrowLeft') results.back();
+      else if (e.key === 'ArrowRight') results.forward();
+      else if (e.key === 'ArrowUp') results.up();
+      else return;
+    } else if (e.key === 'Backspace' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      results.up();
+    } else return;
+    e.preventDefault();
+  }
+  /** Mouse back (button 3) and forward (button 4) buttons. */
+  function onMouseUp(e: MouseEvent) {
+    if (e.button !== 3 && e.button !== 4) return;
+    if (e.target instanceof Element && e.target.closest('dialog')) return;
+    e.preventDefault();
+    if (e.button === 3) results.back();
+    else results.forward();
   }
 
   let open = $state(false);
@@ -88,13 +113,18 @@
   });
 </script>
 
+<svelte:window onkeydown={onKeydown} onmouseup={onMouseUp} />
+
 <section class="results">
   <h2 class="visually-hidden">{t('results.heading')}</h2>
   {#if results.scanId === null}
     <p class="empty">{t('results.empty')}</p>
   {:else}
     <div class="toolbar">
-      <Breadcrumbs />
+      <div class="nav-row">
+        <NavButtons />
+        <Breadcrumbs />
+      </div>
       <SizeModeToggle />
     </div>
     {#if results.summary}
@@ -216,6 +246,12 @@
     justify-content: space-between;
     align-items: center;
     gap: 1rem;
+  }
+  .nav-row {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
   }
   .strip-toggle {
     display: flex;

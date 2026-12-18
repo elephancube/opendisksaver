@@ -3,6 +3,7 @@
   import { api } from '../lib/api';
   import type { TreemapNode } from '../lib/bindings/TreemapNode';
   import { fmt, t } from '../lib/i18n/index.svelte';
+  import { contextMenu } from '../lib/stores/contextMenu.svelte';
   import { results } from '../lib/stores/results.svelte';
   import {
     hitTest,
@@ -207,6 +208,14 @@
     results.select(id);
   }
 
+  function onContext(e: MouseEvent) {
+    e.preventDefault();
+    const scanId = results.scanId;
+    const r = hitTest(rects, pointer(e).x, pointer(e).y);
+    if (scanId === null || !r || r.id === null || r.kind === 'other') return;
+    contextMenu.show(scanId, r.id, e.clientX, e.clientY);
+  }
+
   function onClick(e: MouseEvent) {
     const p = pointer(e);
     const r = hitTest(rects, p.x, p.y);
@@ -223,6 +232,7 @@
     onmousemove={onMove}
     onmouseleave={() => (hover = null)}
     onclick={onClick}
+    oncontextmenu={onContext}
   ></canvas>
   {#if hover}
     <div

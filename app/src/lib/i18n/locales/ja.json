@@ -922,5 +922,16 @@
   "header.tip.history": "履歴：これまでの操作と取り消し",
   "header.tip.settings": "設定",
   "header.tip.help": "ヘルプ：使い方とアプリについて",
-  "scan.dialog.title": "スキャン中"
+  "scan.dialog.title": "スキャン中",
+  "nav.label": "フォルダの移動",
+  "nav.back": "戻る",
+  "nav.up": "上へ",
+  "nav.backTitle": "前のフォルダに戻る (Alt+←)",
+  "nav.upTitle": "親フォルダへ移動 (Alt+↑)",
+  "contextMenu.label": "項目の操作",
+  "contextMenu.reveal": "エクスプローラーで開く",
+  "error.reveal.notFound": "この項目はディスク上にもう存在しません。",
+  "error.reveal.unsupportedName": "この項目の名前はエクスプローラーに安全に渡せません。",
+  "error.reveal.failed": "エクスプローラーを起動できませんでした。",
+  "error.reveal.unsupported": "エクスプローラーで開く機能は Windows でのみ利用できます。"
 }
