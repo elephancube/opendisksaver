@@ -7,7 +7,6 @@
     <linearGradient id="lift" x1="632" y1="153" x2="863" y2="390" gradientUnits="userSpaceOnUse"><stop stop-color="#FFE6A3"/><stop offset="1" stop-color="#F2B33D"/></linearGradient>
     <radialGradient id="hub"><stop stop-color="#E5FAF4"/><stop offset="1" stop-color="#9DD9D6"/></radialGradient>
   </defs>
-  <ellipse cx="488" cy="842" rx="289" ry="34" fill="#092B40" opacity=".12"/>
   <path d="M487 216A326 326 0 1 0 813 542L589 542A102 102 0 1 1 487 440Z" fill="url(#body)" transform="translate(0 26)"/>
   <path d="M487 216A326 326 0 1 0 813 542L589 542A102 102 0 1 1 487 440Z" fill="url(#surface)"/>
   <path d="M487 216A326 326 0 1 0 813 542" stroke="#C5FFF0" stroke-opacity=".65" stroke-width="10"/>
@@ -16,7 +15,6 @@
   <path d="M487 360A182 182 0 1 0 669 542" stroke="#D6FFF3" stroke-opacity=".36" stroke-width="4"/>
   <circle cx="487" cy="542" r="69" fill="url(#hub)"/>
   <circle cx="487" cy="542" r="30" fill="#174C63"/>
-  <path d="M614 182A298 298 0 0 1 912 480H708A94 94 0 0 0 614 386Z" fill="#174C63" opacity=".15" transform="translate(-8 29)"/>
   <path d="M614 158A298 298 0 0 1 912 456H708A94 94 0 0 0 614 362Z" fill="#C9861C" transform="translate(0 18)"/>
   <path d="M614 158A298 298 0 0 1 912 456H708A94 94 0 0 0 614 362Z" fill="url(#lift)"/>
   <path d="M629 173A278 278 0 0 1 897 441" stroke="#FFF6D8" stroke-width="8" stroke-linecap="round"/>
