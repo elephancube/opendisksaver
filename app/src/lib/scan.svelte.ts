@@ -15,7 +15,7 @@ import type { ProgressEvent } from './bindings/ProgressEvent';
 let state = $state<ScanState>(initialScanState());
 let startedAt = $state(0);
 let now = $state(0);
-let target = '';
+let target = $state('');
 let timer: ReturnType<typeof setInterval> | null = null;
 
 function stopTimer() {
@@ -37,6 +37,10 @@ function onEvent(event: ProgressEvent) {
 export const scan = {
   get state() {
     return state;
+  },
+  /** Mount path of the scan in progress (or the last one). */
+  get target() {
+    return target;
   },
   get elapsedMs() {
     return Math.max(0, now - startedAt);

@@ -921,5 +921,6 @@
   "help.github": "Project page on GitHub",
   "header.tip.history": "History: past operations and undo",
   "header.tip.settings": "Settings",
-  "header.tip.help": "Help: how to use OpenDiskSaver"
+  "header.tip.help": "Help: how to use OpenDiskSaver",
+  "scan.dialog.title": "Scanning"
 }

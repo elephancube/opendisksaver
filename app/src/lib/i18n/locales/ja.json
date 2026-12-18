@@ -921,5 +921,6 @@
   "help.github": "GitHubのプロジェクトページ",
   "header.tip.history": "履歴：これまでの操作と取り消し",
   "header.tip.settings": "設定",
-  "header.tip.help": "ヘルプ：使い方とアプリについて"
+  "header.tip.help": "ヘルプ：使い方とアプリについて",
+  "scan.dialog.title": "スキャン中"
 }

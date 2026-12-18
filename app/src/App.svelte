@@ -2,6 +2,7 @@
   import AskAiDialog from './components/AskAiDialog.svelte';
   import HelpDialog from './components/HelpDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
+  import ScanDialog from './components/ScanDialog.svelte';
   import Header from './components/Header.svelte';
   import StartupNotice from './components/StartupNotice.svelte';
   import DuplicatesView from './views/DuplicatesView.svelte';
@@ -36,6 +37,7 @@
   {/if}
 </main>
 <AskAiDialog />
+<ScanDialog />
 <SettingsDialog />
 <HelpDialog />
 
