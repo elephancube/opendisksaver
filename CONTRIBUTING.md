@@ -1,6 +1,6 @@
 # Contributing to OpenDiskSaver
 
-Thank you for your interest. OpenDiskSaver is in pre-alpha, so the structure and tooling are still settling. Please open an issue to discuss larger changes before starting work.
+Thank you for your interest. OpenDiskSaver is under active development and has no release yet, so the structure and tooling may still change. Please open an issue to discuss larger changes before starting work.
 
 ## Language
 
@@ -14,6 +14,7 @@ OpenDiskSaver is MIT-licensed. **Do not copy code from GPL-licensed projects** (
 
 Rule files decide what the app may suggest deleting, so they are treated as security-sensitive changes:
 
+- The format, matching rules and a worked example are in [docs/rules.md](docs/rules.md). Validate with `cargo test -p ods-core rules`.
 - Pull requests that touch `rules/` require review by a maintainer.
 - Explain why each rule is safe, and what it matches.
 - Rule descriptions need both English and Japanese text.
@@ -28,7 +29,44 @@ Code that decides what can be acted on (deny lists, classification, the action p
 
 ## Before opening a pull request
 
-Run the project's tests and lints locally and make sure they pass. The exact commands are to be documented once the project skeleton lands.
+Run these from the repository root and make sure they pass. CI runs the same checks. `pnpm build` must run before any cargo build of the app crate, because the Tauri build embeds `app/dist`.
+
+```sh
+pnpm install
+pnpm build
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+pnpm lint
+pnpm typecheck
+pnpm format:check          # `pnpm format` fixes formatting
+pnpm test                  # vitest
+pnpm i18n:check            # en.json and ja.json have the same keys and placeholders
+pnpm licenses:check
+pnpm notices:check
+
+cargo deny check           # needs: cargo install cargo-deny --locked
+```
+
+To run a single test: `cargo test -p <crate> <test name>`, or `pnpm --dir app exec vitest run <file> -t "<name>"`. After changing types exchanged with the UI, regenerate the TypeScript bindings with `cargo test -p ods-core -p opendisksaver export_bindings` and commit the result. `pnpm tauri dev` opens a development window.
+
+### End-to-end test
+
+`pnpm e2e` drives the real app through `tauri-driver` and WebdriverIO. It needs a **scratch volume**, because the app scans whole drives and the test creates a small fixture folder on one. Either:
+
+- run it from an **elevated** shell, and it creates, formats and removes a small VHDX with `diskpart`; or
+- set `ODS_E2E_DRIVE` to an existing non-system scratch drive such as `X:`.
+
+The system drive is always refused, and the test only touches its own temporary profile and fixture folder (the app starts with dry run on). See `app/e2e/lib/sandbox.mjs`. You also need:
+
+- the e2e build: `pnpm e2e:build` (builds into `target/e2e`);
+- `tauri-driver` on the `PATH` (`cargo install tauri-driver --locked`);
+- `msedgedriver.exe` matching your installed WebView2 Runtime, in `app/e2e/.drivers/edgedriver` or pointed to by `ODS_E2E_EDGEDRIVER`;
+- no running `opendisksaver.exe`.
+
+CI also runs this test on a Windows runner. Run it locally when you change the UI flow.
 
 ## Code of conduct
 
