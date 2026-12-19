@@ -8,6 +8,7 @@
 // Needs `cargo install cargo-about --locked --features cli` and an installed pnpm tree.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAllowed } from './check-npm-licenses.mjs';
@@ -237,17 +238,19 @@ export function collectNpm(dir = appDir, crateLicenseText = () => undefined) {
 }
 
 function runCargoAbout() {
-  const out = execFileSync(
-    'cargo',
-    ['about', 'generate', '--workspace', '--format', 'json', '--locked'],
-    {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'inherit'],
-    },
-  );
-  return JSON.parse(out);
+  // Through a file: cargo-about refuses to write to a redirected stdout under PowerShell (CI).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ods-notices-'));
+  try {
+    const out = path.join(dir, 'about.json');
+    execFileSync(
+      'cargo',
+      ['about', 'generate', '--workspace', '--format', 'json', '--locked', '-o', out],
+      { cwd: repoRoot, stdio: ['ignore', 'inherit', 'inherit'] },
+    );
+    return JSON.parse(fs.readFileSync(out, 'utf8'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** License texts that cargo-about collected for one crate, joined. */
