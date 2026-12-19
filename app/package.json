@@ -9,6 +9,7 @@
     "build": "vite build",
     "build:helper": "node scripts/build-helper.mjs",
     "build:portable": "node scripts/build-portable.mjs",
+    "release:files": "node scripts/release-files.mjs",
     "tauri": "tauri",
     "e2e:build": "node e2e/build.mjs",
     "e2e": "wdio run e2e/wdio.conf.mjs",

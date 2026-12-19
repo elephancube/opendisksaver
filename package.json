@@ -8,6 +8,7 @@
     "build": "pnpm --dir app build",
     "build:helper": "pnpm --dir app build:helper",
     "build:portable": "pnpm --dir app build:portable",
+    "release:files": "pnpm --dir app release:files",
     "tauri": "pnpm --dir app tauri",
     "e2e:build": "pnpm --dir app e2e:build",
     "e2e": "pnpm --dir app e2e",

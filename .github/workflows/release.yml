@@ -1,0 +1,86 @@
+name: Release
+
+# Pushing a tag `v<version>` (the version in app/src-tauri/tauri.conf.json) builds the installer
+# and the portable zip and creates a DRAFT release. A maintainer checks and publishes it.
+#
+# The files are not code-signed yet. They come with SHA-256 checksums and a build provenance
+# attestation (`gh attestation verify <file> --repo elephancube/opendisksaver`). When signing is
+# added, both executables must be signed before they are packed, and the installer after that.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write # attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      # No dependency caches here: a release is built from the locked sources only.
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+      - run: cargo test --workspace --locked
+      - run: pnpm tauri build --ci -- --locked
+      - run: pnpm build:portable
+      - name: Collect files, check the tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: pnpm release:files --tag "$TAG"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            target/release/dist/*.exe
+            target/release/dist/*.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: target/release/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winget-manifests
+          path: target/release/winget/
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft release
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - name: Check the checksums
+        run: cd dist && sha256sum -c SHA256SUMS.txt
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --draft --verify-tag --title "OpenDiskSaver $TAG" --generate-notes
