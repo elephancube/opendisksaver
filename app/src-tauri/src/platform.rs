@@ -63,6 +63,19 @@ pub fn walk_scanner(volume: VolumeInfo, mount: &Path) -> Arc<dyn Scanner> {
     }
 }
 
+/// The native handle of `window` as an integer (`HWND`), for parenting the UAC prompt.
+pub fn window_handle(window: &tauri::WebviewWindow) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        window.hwnd().ok().map(|h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 /// The fast scanner (elevated MFT helper) for `volume`, or `None` where it does not exist.
 /// `parent_window` is the native window handle the permission prompt attaches to.
 pub fn mft_scanner(volume: VolumeInfo, parent_window: Option<isize>) -> Option<Arc<dyn Scanner>> {

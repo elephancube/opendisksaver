@@ -170,7 +170,7 @@ pub async fn scan_start(
     let (scanner, method, fallback) = if fast {
         check_fast_scan(&volume.info)?;
         // The prompt belongs to the main window; the handle is only an integer to Windows.
-        let hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+        let hwnd = platform::window_handle(&window);
         match platform::mft_scanner(volume.info, hwnd) {
             Some(mft) => (
                 mft,
