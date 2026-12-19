@@ -126,7 +126,12 @@ export function createFixtureVolume(baseDir) {
       fixture,
       cleanup: () => {
         detach();
-        fs.rmSync(dir, { recursive: true, force: true });
+        try {
+          // Windows may hold the image file for a moment after detaching.
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+        } catch (e) {
+          console.error(`cleanup: ${e.message}`);
+        }
       },
     };
   } catch (e) {
@@ -137,7 +142,8 @@ export function createFixtureVolume(baseDir) {
 }
 
 export function makeBaseDir() {
-  const base = path.join(os.tmpdir(), `ods-e2e-${process.pid}`);
+  // TEMP may be an 8.3 path (`RUNNER~1`); use the long one everywhere.
+  const base = path.join(fs.realpathSync.native(os.tmpdir()), `ods-e2e-${process.pid}`);
   fs.mkdirSync(base, { recursive: true });
   return base;
 }
