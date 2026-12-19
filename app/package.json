@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "build:helper": "node scripts/build-helper.mjs",
+    "build:portable": "node scripts/build-portable.mjs",
     "tauri": "tauri",
     "lint": "eslint .",
     "format": "prettier --write .",
@@ -15,7 +16,9 @@
     "typecheck": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
     "i18n:check": "node scripts/check-i18n.mjs",
-    "licenses:check": "node scripts/check-npm-licenses.mjs"
+    "licenses:check": "node scripts/check-npm-licenses.mjs",
+    "notices": "node scripts/generate-notices.mjs",
+    "notices:check": "node scripts/generate-notices.mjs --check"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

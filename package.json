@@ -7,6 +7,7 @@
     "dev": "pnpm --dir app dev",
     "build": "pnpm --dir app build",
     "build:helper": "pnpm --dir app build:helper",
+    "build:portable": "pnpm --dir app build:portable",
     "tauri": "pnpm --dir app tauri",
     "lint": "pnpm --dir app lint",
     "format": "pnpm --dir app format",
@@ -14,6 +15,8 @@
     "typecheck": "pnpm --dir app typecheck",
     "test": "pnpm --dir app test",
     "i18n:check": "pnpm --dir app i18n:check",
-    "licenses:check": "pnpm --dir app licenses:check"
+    "licenses:check": "pnpm --dir app licenses:check",
+    "notices": "pnpm --dir app notices",
+    "notices:check": "pnpm --dir app notices:check"
   }
 }

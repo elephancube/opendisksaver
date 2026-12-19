@@ -8,7 +8,7 @@ Code, comments, commit messages, issues, and pull requests should be written in 
 
 ## Licensing rules
 
-OpenDiskSaver is MIT-licensed. **Do not copy code from GPL-licensed projects** (for example Czkawka) or from any source whose license is incompatible with MIT. Reading such projects for ideas is fine; copying or closely translating their code is not. Dependencies are audited for license compatibility, so check before adding a new one.
+OpenDiskSaver is MIT-licensed. **Do not copy code from GPL-licensed projects** (for example Czkawka) or from any source whose license is incompatible with MIT. Reading such projects for ideas is fine; copying or closely translating their code is not. Dependencies are audited for license compatibility, so check before adding a new one. `THIRD_PARTY_NOTICES.md` is generated: after changing Rust or npm dependencies run `pnpm notices` (needs `cargo install cargo-about --locked --features cli`) and commit the result; CI fails if it is stale.
 
 ## Rule files (`rules/`)
 
