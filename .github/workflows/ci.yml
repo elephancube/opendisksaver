@@ -61,8 +61,8 @@ jobs:
           git diff --exit-code -- app/src/lib/bindings
           test -z "$(git ls-files --others --exclude-standard app/src/lib/bindings)"
 
-  # Installer, portable zip and the end-to-end test: other build profiles than the job above, so
-  # nothing is compiled twice and both jobs report on their own.
+  # Installer and portable zip. The Windows jobs use different build profiles, so nothing is
+  # compiled twice and each job reports on its own.
   package:
     runs-on: windows-latest
     steps:
@@ -92,11 +92,42 @@ jobs:
         run: |
           pnpm build:portable
           ls target/release/bundle/portable/*_x64-portable.zip
-      # M6-02: drives the real app (debug build with the embedded frontend) through
-      # tauri-driver + msedgedriver (EDGEWEBDRIVER is preset on the runner). The test scans a
-      # small VHDX fixture and only runs a dry run; the app gets a temp profile.
+
+  # M6-02: drives the real app (debug build with the embedded frontend) through tauri-driver and
+  # msedgedriver. The test scans a small VHDX fixture and only runs a dry run; the app gets a temp
+  # profile.
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/e2e"
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Install tauri-driver
         run: cargo install tauri-driver --locked
+      # The runner's own driver matches Edge, which can be a version ahead of WebView2.
+      - name: Download the msedgedriver that matches WebView2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $version = (Get-ItemProperty $key).pv
+          $zip = Join-Path $env:RUNNER_TEMP 'edgedriver.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'edgedriver'
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile $zip
+          Expand-Archive $zip $dir
+          & "$dir\msedgedriver.exe" --version
+          "ODS_E2E_EDGEDRIVER=$dir\msedgedriver.exe" >> $env:GITHUB_ENV
       - name: Build the app for the e2e test
         run: pnpm e2e:build
       - name: End-to-end test (dry run)
