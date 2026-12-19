@@ -666,7 +666,11 @@ mod tests {
         let sid = current_user_sid().unwrap();
         let name = unique_name("dacl");
         let pipe = Pipe::create_server(&name, &sid).unwrap();
-        let dacl = sddl_of(&pipe, DACL_SECURITY_INFORMATION);
+        let mut dacl = sddl_of(&pipe, DACL_SECURITY_INFORMATION);
+        // The built-in administrator (the user on CI runners) is printed as its alias.
+        if sid.ends_with("-500") {
+            dacl = dacl.replace(";;;LA)", &format!(";;;{sid})"));
+        }
         assert_eq!(dacl, format!("D:P(A;;0x100083;;;{sid})(A;;RC;;;OW)"));
         let label = sddl_of(&pipe, LABEL_SECURITY_INFORMATION);
         // The system may add the auto-inherited flag (`S:AI(...)`); one medium label ACE.

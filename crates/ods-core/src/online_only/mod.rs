@@ -25,7 +25,8 @@
 //! left unchanged.
 
 pub mod mock;
-#[cfg(test)]
+// The tests use `C:\\...` paths, which only Windows splits into components.
+#[cfg(all(test, windows))]
 mod tests;
 
 use std::collections::BTreeMap;

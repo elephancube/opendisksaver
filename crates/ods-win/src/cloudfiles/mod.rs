@@ -602,6 +602,18 @@ mod tests {
         assert_eq!(pin_of_attrs(FileAttrs::NONE), PinState::Unspecified);
     }
 
+    /// The refusal expected for a plain file. Where the cloud files filter is not attached
+    /// (Windows Server, CI runners) the state cannot be queried (`ERROR_INVALID_FUNCTION`), and
+    /// an unknown state must be refused as well.
+    fn plain_file_refusal(status: PlaceholderStatus) -> ods_core::online_only::Refusal {
+        use ods_core::online_only::Refusal;
+        match status {
+            PlaceholderStatus::NotPlaceholder => Refusal::NotPlaceholder,
+            PlaceholderStatus::Unknown { code: 1 } => Refusal::StateUnknown,
+            other => panic!("plain file reported as {other:?}"),
+        }
+    }
+
     #[test]
     fn plain_temp_file_is_not_a_placeholder_and_not_unpinned() {
         let dir = tempfile::tempdir().unwrap();
@@ -609,14 +621,12 @@ mod tests {
         std::fs::write(&f, b"data").unwrap();
         let ops = WinOnlineOnly::new();
         let c = ops.check(&f).unwrap();
-        assert_eq!(c.placeholder, PlaceholderStatus::NotPlaceholder);
+        let refusal = plain_file_refusal(c.placeholder);
         assert!(c.observed.fs_id.is_some());
         assert!(c.parent_attrs.is_some());
         assert_eq!(
             ops.unpin_file(&f, UnpinPolicy { allow_pinned: true }, &UnpinExpect::NONE),
-            Err(OnlineOnlyError::Refused(
-                ods_core::online_only::Refusal::NotPlaceholder
-            ))
+            Err(OnlineOnlyError::Refused(refusal))
         );
         let a = std::fs::metadata(&f).unwrap();
         use std::os::windows::fs::MetadataExt;
@@ -636,6 +646,7 @@ mod tests {
         let ops = WinOnlineOnly::new();
         let cf = ops.check(&f).unwrap();
         let cg = ops.check(&g).unwrap();
+        let refusal = plain_file_refusal(cf.placeholder);
         let policy = UnpinPolicy { allow_pinned: true };
         // The identity is checked before the eligibility rules (which would say
         // `NotPlaceholder` here) and before anything is changed.
@@ -666,9 +677,7 @@ mod tests {
         // The right identity reaches the eligibility rules.
         assert_eq!(
             ops.unpin_file(&f, policy, &UnpinExpect::of(&cf.observed)),
-            Err(OnlineOnlyError::Refused(
-                ods_core::online_only::Refusal::NotPlaceholder
-            ))
+            Err(OnlineOnlyError::Refused(refusal))
         );
     }
 
