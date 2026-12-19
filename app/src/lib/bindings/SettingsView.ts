@@ -6,14 +6,10 @@ import type { Settings } from "./Settings";
  */
 export type SettingsView = { 
 /**
- * The stored settings (the user's dry-run choice is kept even when forced).
+ * The stored settings.
  */
 settings: Settings, 
 /**
- * Dry-run is forced on by this build; the toggle must be shown disabled.
- */
-dryRunForced: boolean, 
-/**
- * What actually applies: `dry_run_forced || settings.dry_run`.
+ * Whether actions run dry.
  */
 effectiveDryRun: boolean, };

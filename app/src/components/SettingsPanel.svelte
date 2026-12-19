@@ -21,7 +21,6 @@
   let saved = $state(false);
   let busy = $state(false);
 
-  const forced = $derived(settings.view?.dryRunForced ?? false);
   const errors = $derived(form ? validate(form) : {});
   const templateErrors = $derived(form ? validateTemplates(form.aiTemplates) : []);
   const valid = $derived(
@@ -176,16 +175,12 @@
         <label class="check">
           <input
             type="checkbox"
-            disabled={forced}
-            checked={forced || form.dryRun}
+            checked={form.dryRun}
             onchange={(e) => (form!.dryRun = e.currentTarget.checked)}
           />
           <span>{t('settings.dryRun.label')}</span>
         </label>
         <p class="hint">{t('settings.dryRun.hint')}</p>
-        {#if forced}
-          <p class="notice" role="status">{t('settings.dryRun.forced')}</p>
-        {/if}
       </fieldset>
 
       <fieldset>
@@ -333,13 +328,6 @@
     margin: 0;
     font-size: 0.85rem;
     color: var(--danger, #c0392b);
-  }
-  .notice {
-    margin: 0;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--border);
-    border-left: 4px solid var(--accent);
-    border-radius: var(--radius);
   }
   .actions {
     display: flex;

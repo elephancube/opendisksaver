@@ -18,11 +18,7 @@
 
   const dryRun = $derived(settings.view);
   const dryRunTitle = $derived(
-    dryRun?.dryRunForced
-      ? t('header.dryRun.forcedTitle')
-      : dryRun?.effectiveDryRun
-        ? t('header.dryRun.onTitle')
-        : t('header.dryRun.offTitle'),
+    dryRun?.effectiveDryRun ? t('header.dryRun.onTitle') : t('header.dryRun.offTitle'),
   );
 
   /** Nav label of the results step: whether a result exists, when it was made and of what. */
@@ -78,7 +74,6 @@
         title={dryRunTitle}
         onclick={() => dialogs.show('settings')}
       >
-        {#if dryRun.dryRunForced}<span aria-hidden="true">🔒</span>{/if}
         {t(dryRun.effectiveDryRun ? 'header.dryRun.on' : 'header.dryRun.off')}
       </button>
     {/if}

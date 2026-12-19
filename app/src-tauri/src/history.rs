@@ -61,7 +61,7 @@ use crate::execution::ExecutionGate;
 use crate::journal_service::{JournalService, JournalServiceError};
 use crate::recycle_service::RecycleService;
 use crate::scan_service::ErrorPayload;
-use crate::settings::{SettingsStore, dry_run_forced};
+use crate::settings::SettingsStore;
 
 /// Items per journal batch when restoring.
 const RESTORE_BATCH: usize = 1000;
@@ -1078,7 +1078,7 @@ pub async fn history_restore(
             .state::<ExecutionGate>()
             .try_acquire()
             .ok_or_else(|| err("history.busy"))?;
-        let dry_run = dry_run_forced() || app.state::<SettingsStore>().get().dry_run;
+        let dry_run = app.state::<SettingsStore>().get().dry_run;
         let bin = if dry_run {
             None
         } else {
@@ -1115,7 +1115,7 @@ pub async fn history_repin(
             .state::<ExecutionGate>()
             .try_acquire()
             .ok_or_else(|| err("history.busy"))?;
-        let dry_run = dry_run_forced() || app.state::<SettingsStore>().get().dry_run;
+        let dry_run = app.state::<SettingsStore>().get().dry_run;
         let ops = if dry_run {
             None
         } else {

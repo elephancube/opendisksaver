@@ -7,8 +7,7 @@
 //! - `unpin_execute` checks the confirmations synchronously, then runs the pipeline on a
 //!   dedicated thread holding the [`ExecutionGate`] shared with recycle/delete and undo,
 //!   streaming [`UnpinEvent`]s. A preview executes at most once. The effective dry run is
-//!   re-read from the settings and ORed with the preview's; release builds always run dry
-//!   ([`dry_run_forced`]).
+//!   re-read from the settings and ORed with the preview's.
 //! - **Follow-up**: after a real execution, the unpinned files are polled on a background
 //!   thread (attribute-only probes via `OnlineOnlyOps::poll`; never on the UI thread) until
 //!   every file is final or the configured time (`online_only_follow_up_minutes`) is over.
@@ -47,7 +46,7 @@ use crate::actions::{context, scan_result};
 use crate::execution::ExecutionGate;
 use crate::journal_service::{JournalService, JournalServiceError};
 use crate::scan_service::{ErrorPayload, ScanResult};
-use crate::settings::{SettingsStore, dry_run_forced};
+use crate::settings::SettingsStore;
 
 /// Previews kept per launch (older ones are dropped; executing them reports `actions.stale`).
 const MAX_PREVIEWS: usize = 4;
@@ -364,7 +363,7 @@ pub fn online_platform() -> Result<OnlinePlatformImpl, ErrorPayload> {
 }
 
 fn effective_dry_run(app: &AppHandle) -> bool {
-    dry_run_forced() || app.state::<SettingsStore>().get().dry_run
+    app.state::<SettingsStore>().get().dry_run
 }
 
 async fn blocking<T: Send + 'static>(

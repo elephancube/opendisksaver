@@ -44,38 +44,21 @@ pub fn default_settings_dir() -> PathBuf {
     }
 }
 
-/// Whether the effective dry-run is forced on regardless of the setting. Until the cloud
-/// features (M4) are done, release builds never change files (plan M3 risk).
-///
-/// TODO(M4, M4-05): lift this only once sync-folder discovery is complete for every
-/// provider the spec names (§9.5: Google Drive mirroring via M4-05, legacy Dropbox, …).
-/// Until then a sync folder that discovery misses is not protected: its files may be
-/// classified and recycled like local files. Execution already refuses to run when discovery
-/// reported a warning (`ExecuteError::SyncDiscoveryIncomplete`), but a provider discovery
-/// does not know at all produces no warning.
-pub fn dry_run_forced() -> bool {
-    !cfg!(debug_assertions)
-}
-
 /// What `get_settings` / `update_settings` return.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SettingsView {
-    /// The stored settings (the user's dry-run choice is kept even when forced).
+    /// The stored settings.
     pub settings: Settings,
-    /// Dry-run is forced on by this build; the toggle must be shown disabled.
-    pub dry_run_forced: bool,
-    /// What actually applies: `dry_run_forced || settings.dry_run`.
+    /// Whether actions run dry.
     pub effective_dry_run: bool,
 }
 
 impl SettingsView {
     fn new(settings: Settings) -> Self {
-        let forced = dry_run_forced();
         Self {
-            effective_dry_run: forced || settings.dry_run,
-            dry_run_forced: forced,
+            effective_dry_run: settings.dry_run,
             settings,
         }
     }

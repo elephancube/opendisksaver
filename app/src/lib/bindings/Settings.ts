@@ -30,8 +30,7 @@ bulk: BulkThresholds,
  */
 duplicate_min_size_bytes: number, 
 /**
- * Record what would happen without changing any file (spec 10.3). Release builds are
- * forced into dry-run until the cloud features are done; see the app's `dry_run_forced`.
+ * Record what would happen without changing any file (spec 10.3).
  */
 dry_run: boolean, 
 /**

@@ -123,8 +123,7 @@ pub struct Settings {
     /// Duplicate detection ignores files smaller than this (bytes). Default 1 MiB: smaller
     /// duplicates free little space but dominate hashing time.
     pub duplicate_min_size_bytes: u64,
-    /// Record what would happen without changing any file (spec 10.3). Release builds are
-    /// forced into dry-run until the cloud features are done; see the app's `dry_run_forced`.
+    /// Record what would happen without changing any file (spec 10.3).
     pub dry_run: bool,
     /// "Ask AI" templates. A missing field gets the spec defaults; an explicit list is kept.
     pub ai_templates: Vec<AiTemplate>,

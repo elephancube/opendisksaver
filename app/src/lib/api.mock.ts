@@ -180,7 +180,6 @@ const defaultSettings: Settings = {
 let storedSettings = structuredClone(defaultSettings);
 const settingsView = (settings: Settings): SettingsView => ({
   settings: structuredClone(settings),
-  dryRunForced: false,
   effectiveDryRun: settings.dry_run,
 });
 

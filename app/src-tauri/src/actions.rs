@@ -7,7 +7,7 @@
 //!   per-operation permanent-delete consent are enforced here, not only in the UI), then runs
 //!   the pipeline on a dedicated thread, streaming [`ActionEvent`]s. A preview executes at most
 //!   once. The effective dry run is re-read from the settings at execution time and ORed with
-//!   the preview's; release builds always run dry ([`dry_run_forced`]).
+//!   the preview's.
 //! - Removed nodes are recorded in the scan's `RemovedNodes`, so tree rows show them as removed.
 //! - One file-changing run at a time: an execution holds the [`ExecutionGate`] (shared with
 //!   undo) until its worker ends.
@@ -41,7 +41,7 @@ use crate::execution::ExecutionGate;
 use crate::journal_service::{JournalService, JournalServiceError};
 use crate::recycle_service::RecycleService;
 use crate::scan_service::{ErrorPayload, ScanId, ScanResult, ScanService};
-use crate::settings::{SettingsStore, dry_run_forced};
+use crate::settings::SettingsStore;
 
 /// Previews kept per launch (older ones are dropped; executing them reports `actions.stale`).
 const MAX_PREVIEWS: usize = 4;
@@ -281,7 +281,7 @@ pub(crate) fn scan_result(app: &AppHandle, scan_id: u64) -> Result<Arc<ScanResul
 }
 
 fn effective_dry_run(app: &AppHandle) -> bool {
-    dry_run_forced() || app.state::<SettingsStore>().get().dry_run
+    app.state::<SettingsStore>().get().dry_run
 }
 
 async fn blocking<T: Send + 'static>(

@@ -6,7 +6,7 @@
 //! - `hardlink_execute` checks the bulk confirmation synchronously, then runs the pipeline on
 //!   a dedicated thread holding the [`ExecutionGate`], streaming [`ActionEvent`]s. A preview
 //!   executes at most once. The effective dry run is re-read at execution time and ORed with
-//!   the preview's; release builds always run dry ([`dry_run_forced`]).
+//!   the preview's.
 //! - `history_hardlink_undo` turns replaced files back into independent files (the original
 //!   file is restored from the Recycle Bin; refused, never copied, if it is no longer there).
 //! - `hardlink_recover` resolves replacements and undos interrupted by a crash (also run
@@ -37,7 +37,7 @@ use crate::history::RestoreGuards;
 use crate::journal_service::JournalService;
 use crate::recycle_service::RecycleService;
 use crate::scan_service::{ErrorPayload, ScanResult};
-use crate::settings::{SettingsStore, dry_run_forced};
+use crate::settings::SettingsStore;
 
 /// Previews kept per launch.
 const MAX_PREVIEWS: usize = 4;
@@ -176,7 +176,7 @@ fn platform_fs() -> Result<PlatformFs, ErrorPayload> {
 }
 
 fn effective_dry_run(app: &AppHandle) -> bool {
-    dry_run_forced() || app.state::<SettingsStore>().get().dry_run
+    app.state::<SettingsStore>().get().dry_run
 }
 
 async fn blocking<T: Send + 'static>(
