@@ -84,8 +84,9 @@ pub struct BuiltTree {
 /// any more, so every name of a hardlinked file is counted. The switch is checked between
 /// batches, so the table may overshoot the limit by one batch plus any parked subtrees.
 ///
-/// The default, 5 million nodes, is the spec target "5M files in at most 1 GB" (about
-/// 120-160 B per node plus aggregation).
+/// The default keeps the spec target "5M files in at most 1 GB" also at the peak: while
+/// switching, the old table and the new one exist together, which at 5.0 million nodes took
+/// 1040 MiB (about 130 B per node plus the maps of the new table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildLimits {
     /// Node count above which the builder goes folder-only. `usize::MAX` disables the switch.
@@ -94,7 +95,7 @@ pub struct BuildLimits {
 
 impl BuildLimits {
     /// Default [`Self::max_nodes`].
-    pub const DEFAULT_MAX_NODES: usize = 5_000_000;
+    pub const DEFAULT_MAX_NODES: usize = 4_750_000;
 }
 
 impl Default for BuildLimits {

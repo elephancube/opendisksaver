@@ -9,7 +9,7 @@
 //! ```
 //!
 //! Environment: `ODS_SYNTH_FILES` (default 1000000), `ODS_MAX_NODES` (folder-only switch-over,
-//! default 5000000), `ODS_SYNTH_LATE_PARENT_PCT` (files listed before their directory, default 5).
+//! default 4750000), `ODS_SYNTH_LATE_PARENT_PCT` (files listed before their directory, default 5).
 //!
 //! Real C: drive through the elevated helper (shows ONE UAC prompt; build the helper first so
 //! it sits next to the test executable):

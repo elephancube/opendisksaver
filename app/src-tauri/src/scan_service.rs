@@ -27,7 +27,7 @@ use crate::verdicts::{ClassifyEnv, VerdictData};
 /// and diagnostics.
 pub const MAX_NODES_ENV: &str = "ODS_MAX_NODES";
 
-/// Builder limits: 5M nodes unless [`MAX_NODES_ENV`] holds a valid number.
+/// Builder limits: the default unless [`MAX_NODES_ENV`] holds a valid number.
 fn build_limits() -> BuildLimits {
     std::env::var(MAX_NODES_ENV)
         .ok()
