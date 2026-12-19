@@ -386,6 +386,12 @@ fn sizes(agg: &AggregatedTree, path: &[&str]) -> (u64, u64) {
     )
 }
 
+/// What a directory listing may report as the allocation of a resident file of `len` bytes: its
+/// size rounded up to 8. The data lives inside the MFT record, so the MFT scan reports 0.
+fn resident_rounded(len: u64) -> u64 {
+    len.next_multiple_of(8)
+}
+
 fn flags(agg: &AggregatedTree, path: &[&str]) -> NodeFlags {
     let id = common::lookup(agg, path).unwrap_or_else(|| panic!("{path:?} missing"));
     agg.table().flags(id)
@@ -462,9 +468,15 @@ fn vhdx_mft_matches_walk() {
             "{folder}: files / dirs / logical differ (MFT {m:?}, walk {w:?})"
         );
         if folder != "wof" {
-            assert_eq!(
-                m.allocated, w.allocated,
-                "{folder}: allocated differs (MFT {m:?}, walk {w:?})"
+            let resident = match folder {
+                "many" => resident_rounded(100) * (0..MANY).filter(|i| i % 3 == 1).count() as u64,
+                "ads" => resident_rounded(11),
+                "tiny" => resident_rounded(5),
+                _ => 0,
+            };
+            assert!(
+                w.allocated == m.allocated || w.allocated == m.allocated + resident,
+                "{folder}: allocated differs (MFT {m:?}, walk {w:?}, resident {resident})"
             );
         }
     }
@@ -481,7 +493,16 @@ fn vhdx_mft_matches_walk() {
         &["ads", "host.txt"],
         &["tiny", "t.txt"],
     ] {
-        assert_eq!(sizes(&mft, p), sizes(&walk, p), "{p:?}");
+        let (m, w) = (sizes(&mft, p), sizes(&walk, p));
+        let resident = match p[0] {
+            "ads" | "tiny" => resident_rounded(m.0),
+            _ => 0,
+        };
+        assert_eq!(m.0, w.0, "{p:?}");
+        assert!(
+            w.1 == m.1 || w.1 == m.1 + resident,
+            "{p:?}: {m:?}, walk {w:?}"
+        );
     }
     let (logical, allocated) = sizes(&mft, &["sparse", "s.bin"]);
     assert_eq!(logical, 64 << 20);

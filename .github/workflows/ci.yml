@@ -91,7 +91,7 @@ jobs:
         shell: bash
         run: |
           pnpm build:portable
-          ls target/release/bundle/portable/*-x64-portable.zip
+          ls target/release/bundle/portable/*_x64-portable.zip
       # M6-02: drives the real app (debug build with the embedded frontend) through
       # tauri-driver + msedgedriver (EDGEWEBDRIVER is preset on the runner). The test scans a
       # small VHDX fixture and only runs a dry run; the app gets a temp profile.
