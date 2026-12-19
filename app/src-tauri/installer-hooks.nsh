@@ -25,3 +25,15 @@
   Delete /REBOOTOK "$INSTDIR\ods-mft-helper.exe"
   Delete /REBOOTOK "$INSTDIR\ods-mft-helper.exe.old"
 !macroend
+
+; The "delete the application data" checkbox of Tauri's uninstaller only covers the folders named
+; after the bundle identifier (WebView2 data). The app keeps its settings, journal and logs in
+; OpenDiskSaver folders, so remove those too, under the same conditions (ticked, not an update).
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    SetShellVarContext current
+    RmDir /r "$APPDATA\OpenDiskSaver"
+    RmDir /r "$LOCALAPPDATA\OpenDiskSaver"
+  ${EndIf}
+!macroend
