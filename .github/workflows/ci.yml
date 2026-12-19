@@ -60,6 +60,23 @@ jobs:
           cargo test -p ods-core -p opendisksaver export_bindings
           git diff --exit-code -- app/src/lib/bindings
           test -z "$(git ls-files --others --exclude-standard app/src/lib/bindings)"
+
+  # Installer, portable zip and the end-to-end test: other build profiles than the job above, so
+  # nothing is compiled twice and both jobs report on their own.
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       # beforeBuildCommand builds ods-mft-helper.exe (release) next to opendisksaver.exe; the
       # NSIS hook packs it into the per-machine installer and fails the build if it is missing.
       - name: Build installer (bundles the MFT helper)
