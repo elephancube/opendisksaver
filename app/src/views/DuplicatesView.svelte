@@ -203,6 +203,9 @@
       </section>
     {:else if phase === 'done' && summary}
       <div class="hero">
+        <button type="button" class="again" onclick={() => void duplicates.start(scanId)}>
+          {t('duplicates.startAgain')}
+        </button>
         <span class="hero-label">{t('duplicates.hero.label')}</span>
         <span class="hero-number">{fmt.bytes(summary.reclaimable)}</span>
         <span class="muted">
@@ -404,6 +407,7 @@
     border-left-color: #d97706;
   }
   .hero {
+    position: relative;
     display: flex;
     flex-direction: column;
     padding: 0.5rem 0.9rem;
@@ -412,7 +416,13 @@
     border-left: 4px solid #16a34a;
     border-radius: var(--radius);
   }
+  .again {
+    position: absolute;
+    top: 0.6rem;
+    right: 0.75rem;
+  }
   .hero-label {
+    padding-right: 9rem;
     font-weight: 600;
   }
   .hero-number {
