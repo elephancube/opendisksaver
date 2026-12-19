@@ -55,7 +55,7 @@ const PHRASES: Record<QuestionLang, Phrases> = {
   },
   ja: {
     askFile: 'このファイルは何ですか？削除しても問題ないか、簡潔に教えてください。',
-    askFolder: 'このフォルダは何ですか？削除しても問題ないか、簡潔に教えてください。',
+    askFolder: 'このフォルダーは何ですか？削除しても問題ないか、簡潔に教えてください。',
     name: '名前',
     location: '場所',
     size: '容量',

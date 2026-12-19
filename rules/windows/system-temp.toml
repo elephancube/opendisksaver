@@ -9,7 +9,7 @@ pattern = "%TEMP%/**"
 category = "SafeToDelete"
 risk = "medium"
 regenerable = false
-description = { en = "Your temporary folder. Files that are in use cannot be deleted; running installers or apps may still need recent files here.", ja = "ユーザーの一時フォルダです。使用中のファイルは削除できません。実行中のインストーラーやアプリが最近のファイルを使っていることがあります。" }
+description = { en = "Your temporary folder. Files that are in use cannot be deleted; running installers or apps may still need recent files here.", ja = "ユーザーの一時フォルダーです。使用中のファイルは削除できません。実行中のインストーラーやアプリが最近のファイルを使っていることがあります。" }
 tests = [
   { path = "%TEMP%/tmp1234.tmp", expect = "match" },
   { path = "%TEMP%/some folder/inner.dat", expect = "match" },
@@ -23,7 +23,7 @@ pattern = "%SystemRoot%/Temp/**"
 category = "SafeToDelete"
 risk = "medium"
 regenerable = false
-description = { en = "The system-wide temporary folder. Files in use cannot be deleted.", ja = "システム共通の一時フォルダです。使用中のファイルは削除できません。" }
+description = { en = "The system-wide temporary folder. Files in use cannot be deleted.", ja = "システム共通の一時フォルダーです。使用中のファイルは削除できません。" }
 tests = [
   { path = "%SystemRoot%/Temp/setup.log", expect = "match" },
   { path = "%SystemRoot%/System32/config/SAM", expect = "no-match" },

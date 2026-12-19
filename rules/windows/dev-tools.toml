@@ -27,7 +27,7 @@ pattern = "**/target/**"
 category = "Review"
 risk = "medium"
 regenerable = true
-description = { en = "Build output folder named `target` (Cargo, Maven, ...). Rebuilt by the build tool, but a full rebuild can take long; check that it is really a build folder.", ja = "`target`という名前のビルド成果物のフォルダです（Cargo、Mavenなど）。ビルドで再生成できますが、再ビルドに時間がかかることがあります。本当にビルド用のフォルダか確認してください。" }
+description = { en = "Build output folder named `target` (Cargo, Maven, ...). Rebuilt by the build tool, but a full rebuild can take long; check that it is really a build folder.", ja = "`target`という名前のビルド成果物のフォルダーです（Cargo、Mavenなど）。ビルドで再生成できますが、再ビルドに時間がかかることがあります。本当にビルド用のフォルダーか確認してください。" }
 tests = [
   { path = "C:/Users/test/src/mytool/target/debug/mytool.exe", expect = "match" },
   { path = "C:/Users/test/src/mytool/Cargo.toml", expect = "no-match" },
@@ -150,7 +150,7 @@ pattern = "%USERPROFILE%/.nuget/packages/**"
 category = "Review"
 risk = "medium"
 regenerable = true
-description = { en = "NuGet global packages folder. Restored on the next restore, which needs the network (or a local feed).", ja = "NuGetのグローバルパッケージフォルダです。次回の復元で再取得されます（ネットワークまたはローカルのフィードが必要です）。" }
+description = { en = "NuGet global packages folder. Restored on the next restore, which needs the network (or a local feed).", ja = "NuGetのグローバルパッケージフォルダーです。次回の復元で再取得されます（ネットワークまたはローカルのフィードが必要です）。" }
 tests = [
   { path = "%USERPROFILE%/.nuget/packages/newtonsoft.json/13.0.3/lib/a.dll", expect = "match" },
   { path = "%USERPROFILE%/.nuget/NuGet/NuGet.Config", expect = "no-match" },
