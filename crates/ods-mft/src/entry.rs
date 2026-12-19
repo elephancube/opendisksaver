@@ -11,6 +11,8 @@ pub const EXTEND_RECORD: u64 = 11;
 
 /// Records below this number are reserved for NTFS metafiles.
 pub const FIRST_USER_RECORD: u64 = 16;
+/// Metafile records that NTFS marks as in use although they hold no file and have no name.
+pub(crate) const NAMELESS_RESERVED_RECORDS: std::ops::RangeInclusive<u64> = 12..=15;
 
 /// `IO_REPARSE_TAG_WOF`: Windows Overlay Filter (CompactOS / `compact /exe`) compression.
 pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
@@ -142,7 +144,8 @@ pub struct MftStats {
     pub skipped_corrupt_attribute: u64,
     /// Skipped: extension record whose base record is missing, stale or does not list it.
     pub skipped_orphan_extension: u64,
-    /// Skipped: in-use base record without any (non-DOS) `$FILE_NAME`.
+    /// Skipped: in-use base record without any (non-DOS) `$FILE_NAME`. The reserved records
+    /// 12–15, which never have one, are not counted.
     pub skipped_no_name: u64,
     /// Skipped: records in a sparse or unmapped part of the `$MFT`.
     pub skipped_unmapped: u64,

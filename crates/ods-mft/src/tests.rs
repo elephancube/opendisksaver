@@ -124,6 +124,17 @@ fn basic_entries_and_stats() {
 }
 
 #[test]
+fn nameless_reserved_records_are_not_counted_as_skipped() {
+    let recs: Vec<_> = [11, 12, 13, 14, 15, 16]
+        .map(|r| (r, RecordBuilder::new(RS).si(0, [0; 3]).build()))
+        .into();
+    let (entries, stats) = run(&recs);
+    assert!(entries.is_empty());
+    // Only 11 ($Extend, which has a name) and 16 (a user record).
+    assert_eq!(stats.skipped_no_name, 2);
+}
+
+#[test]
 fn attributes_and_sizes_are_finalized() {
     let wof = file("wof.exe")
         .reparse(IO_REPARSE_TAG_WOF)

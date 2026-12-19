@@ -38,7 +38,7 @@ use std::ops::ControlFlow;
 
 use crate::entry::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FRN_RECORD_MASK,
-    IO_REPARSE_TAG_WOF, MftEntry, MftStats, make_frn,
+    IO_REPARSE_TAG_WOF, MftEntry, MftStats, NAMELESS_RESERVED_RECORDS, make_frn,
 };
 use crate::error::MftError;
 use crate::record::{self, Accum, AttrList, RecordError, RecordInfo};
@@ -402,7 +402,9 @@ impl MftParser {
                 }
             }
             None => {
-                self.stats.skipped_no_name += 1;
+                if !NAMELESS_RESERVED_RECORDS.contains(&record) {
+                    self.stats.skipped_no_name += 1;
+                }
                 Ok(())
             }
         }
