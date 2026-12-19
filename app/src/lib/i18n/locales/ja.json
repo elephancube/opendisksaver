@@ -142,7 +142,6 @@
   "settings.save": "保存",
   "settings.cancel": "キャンセル",
   "settings.reset": "初期値に戻す",
-  "settings.saved": "保存しました。",
   "settings.error.required": "数値を入力してください。",
   "settings.error.integer": "整数を入力してください。",
   "settings.error.range": "{min}～{max}の値を入力してください。",

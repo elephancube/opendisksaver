@@ -6,6 +6,7 @@
   import type { KeepBreakdown } from '../lib/bindings/KeepBreakdown';
   import { fmt, t, type MessageKey } from '../lib/i18n/index.svelte';
   import { groupsOf } from '../lib/preview';
+  import { duplicates } from '../lib/stores/duplicates.svelte';
   import { results } from '../lib/stores/results.svelte';
   import { view } from '../lib/stores/view.svelte';
   import ErrorBanner from './ErrorBanner.svelte';
@@ -13,6 +14,12 @@
   import OnlineProposal from './OnlineProposal.svelte';
   import type { OnlineLaunch } from '../lib/online';
   import RuleGroupList from './RuleGroupList.svelte';
+
+  /** Opens the duplicates screen and searches right away; an existing result is kept. */
+  function findDuplicates() {
+    if (results.scanId !== null) duplicates.ensureStarted(results.scanId);
+    view.show('duplicates');
+  }
 
   /**
    * Results summary (spec 12, item 2): the big "safe to delete" number, then the categories in
@@ -159,7 +166,7 @@
         <h3 id="cat-dupes">{t('summary.dupes.title')}</h3>
       </header>
       <p class="body">{t('summary.dupes.body')}</p>
-      <button type="button" class="toggle" onclick={() => view.show('duplicates')}>
+      <button type="button" class="toggle" onclick={findDuplicates}>
         {t('summary.dupes.open')}
       </button>
     </section>

@@ -230,7 +230,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
-    height: calc(100vh - 7rem);
+    height: 100%;
     min-height: 20rem;
   }
   .notice {

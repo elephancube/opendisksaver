@@ -24,6 +24,13 @@
     startupNotice.load().catch(() => {});
   });
 
+  let main = $state<HTMLElement | null>(null);
+  $effect(() => {
+    // Another view starts at its top, not where the previous one was scrolled to.
+    void view.value;
+    main?.scrollTo(0, 0);
+  });
+
   /** Replace the WebView's default menu (Inspect etc.); text fields keep the native one. */
   function onContextMenu(e: MouseEvent) {
     if (e.target instanceof Element && allowsNativeMenu(e.target)) return;
@@ -33,7 +40,7 @@
 
 <svelte:window oncontextmenu={onContextMenu} />
 <Header />
-<main>
+<main bind:this={main}>
   <StartupNotice />
   {#if view.value === 'scan'}
     <ScanView />
@@ -53,6 +60,9 @@
 
 <style>
   main {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
     padding: 1.25rem;
   }
 </style>

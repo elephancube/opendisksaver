@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DuplicateEvent, HardlinkSummary, KeepPlan } from './api';
 import { mockApi } from './api.mock';
 import {
@@ -20,7 +20,7 @@ import {
 } from './duplicates';
 import { resetMockDuplicates } from './duplicates.mock';
 import { translate } from './i18n/core';
-import { applyDuplicateEvent } from './stores/duplicates.svelte';
+import { applyDuplicateEvent, duplicates } from './stores/duplicates.svelte';
 
 const plan = (groups: KeepPlan['groups']): KeepPlan => ({
   groups,
@@ -221,6 +221,27 @@ async function detect(): Promise<void> {
       .catch(reject);
   });
 }
+
+describe('opening the duplicates screen', () => {
+  beforeEach(() => {
+    resetMockDuplicates();
+    duplicates.syncWith(null);
+  });
+
+  it('searches right away, once, and keeps an existing result', async () => {
+    const start = vi.spyOn(mockApi, 'duplicatesStart');
+    duplicates.ensureStarted(1);
+    expect(duplicates.phase).toBe('running');
+    duplicates.ensureStarted(1);
+    await vi.waitFor(() => expect(duplicates.phase).toBe('done'), 10_000);
+    const version = duplicates.version;
+    duplicates.ensureStarted(1);
+    expect(duplicates.phase).toBe('done');
+    expect(duplicates.version).toBe(version);
+    expect(start).toHaveBeenCalledTimes(1);
+    start.mockRestore();
+  });
+});
 
 describe('mock duplicates and hardlinks', () => {
   beforeEach(() => resetMockDuplicates());

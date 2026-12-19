@@ -142,7 +142,6 @@
   "settings.save": "Save",
   "settings.cancel": "Cancel",
   "settings.reset": "Reset to defaults",
-  "settings.saved": "Saved.",
   "settings.error.required": "Enter a number.",
   "settings.error.integer": "Enter a whole number.",
   "settings.error.range": "Enter a value from {min} to {max}.",

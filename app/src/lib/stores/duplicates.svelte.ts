@@ -85,6 +85,11 @@ export const duplicates = {
   invalidate() {
     state.version++;
   },
+  /** Starts the search unless `scanId` already has a result or is being searched. */
+  ensureStarted(scanId: ScanId) {
+    this.syncWith(scanId);
+    if (state.phase !== 'running' && state.phase !== 'done') void this.start(scanId);
+  },
   async start(scanId: ScanId) {
     if (state.phase === 'running') return;
     state.scanId = scanId;

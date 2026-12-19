@@ -18,7 +18,6 @@
 
   let form = $state<SettingsForm | null>(null);
   let saveError = $state<unknown>(null);
-  let saved = $state(false);
   let busy = $state(false);
 
   const errors = $derived(form ? validate(form) : {});
@@ -50,11 +49,9 @@
     if (!form || !base || !valid) return;
     busy = true;
     saveError = null;
-    saved = false;
     try {
       await settings.save(fromForm(form, base));
-      reload();
-      saved = true;
+      onclose();
     } catch (e) {
       saveError = e;
     } finally {
@@ -65,7 +62,6 @@
   async function resetToDefaults() {
     const defaults = await api.getDefaultSettings();
     form = toForm(defaults.settings);
-    saved = false;
   }
 
   function addTemplate() {
@@ -84,7 +80,6 @@
 
   function cancel() {
     reload();
-    saved = false;
     saveError = null;
     onclose();
   }
@@ -260,9 +255,6 @@
         <button type="button" onclick={() => void resetToDefaults()}>
           {t('settings.reset')}
         </button>
-        {#if saved}
-          <span role="status">{t('settings.saved')}</span>
-        {/if}
       </div>
     </form>
   {/if}

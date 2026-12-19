@@ -24,6 +24,13 @@
   }
 }
 
+/* The window itself never scrolls: the header stays and <main> scrolls below it. */
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
 body {
   margin: 0;
   font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', system-ui, sans-serif;
