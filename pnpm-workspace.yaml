@@ -2,3 +2,6 @@ packages:
   - app
 allowBuilds:
   esbuild: true
+  # Pulled in by webdriverio (e2e only); their postinstall would download browser drivers.
+  edgedriver: false
+  geckodriver: false

@@ -10,6 +10,8 @@
     "build:helper": "node scripts/build-helper.mjs",
     "build:portable": "node scripts/build-portable.mjs",
     "tauri": "tauri",
+    "e2e:build": "node e2e/build.mjs",
+    "e2e": "wdio run e2e/wdio.conf.mjs",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -28,6 +30,11 @@
     "@eslint/js": "^10",
     "@sveltejs/vite-plugin-svelte": "^7",
     "@tauri-apps/cli": "^2",
+    "@wdio/cli": "^10.2.0",
+    "@wdio/globals": "^10.2.0",
+    "@wdio/local-runner": "^10.2.0",
+    "@wdio/mocha-framework": "^10.2.0",
+    "@wdio/spec-reporter": "^10.2.0",
     "eslint": "^10",
     "eslint-plugin-svelte": "^3",
     "globals": "^17",
@@ -38,6 +45,7 @@
     "typescript": "^6",
     "typescript-eslint": "^8",
     "vite": "^8",
-    "vitest": "^5"
+    "vitest": "^5",
+    "webdriverio": "^10.2.0"
   }
 }

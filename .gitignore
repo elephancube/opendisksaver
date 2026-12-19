@@ -23,3 +23,7 @@ Thumbs.db
 
 # Local feasibility spikes (never committed)
 spikes/
+
+# E2E: downloaded msedgedriver and test output
+app/e2e/.drivers/
+app/e2e/.tmp/

@@ -2,3 +2,5 @@ dist
 src-tauri
 pnpm-lock.yaml
 src/lib/bindings
+e2e/.drivers
+e2e/.tmp

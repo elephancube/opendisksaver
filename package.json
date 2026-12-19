@@ -9,6 +9,8 @@
     "build:helper": "pnpm --dir app build:helper",
     "build:portable": "pnpm --dir app build:portable",
     "tauri": "pnpm --dir app tauri",
+    "e2e:build": "pnpm --dir app e2e:build",
+    "e2e": "pnpm --dir app e2e",
     "lint": "pnpm --dir app lint",
     "format": "pnpm --dir app format",
     "format:check": "pnpm --dir app format:check",
