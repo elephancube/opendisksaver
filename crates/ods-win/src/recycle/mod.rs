@@ -24,6 +24,7 @@ use ods_core::scan::CancelToken;
 
 mod bitbucket;
 mod fileop;
+mod inherit;
 mod mapping;
 pub(crate) mod path;
 mod permanent;

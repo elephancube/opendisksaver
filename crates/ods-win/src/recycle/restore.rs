@@ -15,6 +15,8 @@
 //! overwrites — an existing item at the target fails the call, which closes the race between
 //! the conflict check and the move), followed by deleting the `$I…` file, which is what
 //! Explorer's "Restore" does. Missing parent folders are recreated, as Explorer does.
+//! Then the inherited permissions, which the shell replaced by the bin's when it recycled the
+//! item, are computed again from the original folder ([`super::inherit`]).
 //!
 //! Using Explorer's "Restore" verb through the Recycle Bin shell folder was rejected: it shows
 //! its own "replace or skip" dialog on conflicts (we must refuse without asking) and needs a
@@ -220,6 +222,15 @@ pub fn restore(
                 code: e.code().0 as u32,
             },
         });
+    }
+    // The data is back; wrong permissions are reported but do not undo the restore.
+    let acl = super::inherit::reinherit(&target_v);
+    if acl.failed > 0 {
+        tracing::warn!(
+            updated = acl.updated,
+            failed = acl.failed,
+            "could not restore all inherited permissions"
+        );
     }
     if let Err(e) = std::fs::remove_file(&i)
         && e.kind() != io::ErrorKind::NotFound

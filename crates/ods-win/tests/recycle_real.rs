@@ -540,3 +540,135 @@ fn system_volume_bin_facts() {
     assert!(vb.capacity.is_some());
     assert!(vb.used.is_some(), "SHQueryRecycleBinW");
 }
+
+/// The DACL of `p` (a link itself, not its target) as SDDL, without the auto-inherit flags,
+/// which do not change who has access.
+fn dacl(p: &Path) -> String {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::core::PWSTR;
+
+    // READ_CONTROL; FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+    let h = fs::OpenOptions::new()
+        .access_mode(0x0002_0000)
+        .custom_flags(0x0020_0000 | 0x0200_0000)
+        .open(p)
+        .unwrap();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut s = PWSTR::null();
+    // SAFETY: valid handle; out pointers are writable; both buffers are freed once below.
+    let sddl = unsafe {
+        let r = GetSecurityInfo(
+            HANDLE(h.as_raw_handle()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut s,
+            None,
+        )
+        .unwrap();
+        let text = s.to_string().unwrap();
+        LocalFree(Some(HLOCAL(s.0.cast())));
+        LocalFree(Some(HLOCAL(sd.0)));
+        text
+    };
+    let (flags, aces) = sddl.split_at(sddl.find('(').unwrap_or(sddl.len()));
+    format!("{}{aces}", if flags.contains('P') { "P" } else { "" })
+}
+
+fn icacls(p: &Path, args: &[&str]) {
+    let out = std::process::Command::new("icacls")
+        .arg(p)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "icacls {args:?}: {out:?}");
+}
+
+/// Windows replaces inherited permissions by those of the Recycle Bin folder when it recycles
+/// an item; restoring must bring back the ones inherited from the original folder.
+#[test]
+fn restore_brings_back_inherited_permissions() {
+    let Some(f) = Fixture::new("acl") else {
+        return;
+    };
+    // An inheritable entry the Recycle Bin folder does not have (Users: read), as on the root
+    // of a data drive.
+    icacls(&f.dir, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
+    let plain = f.file("plain.txt", "plain");
+    let explicit = f.file("explicit.txt", "explicit");
+    icacls(&explicit, &["/grant", "*S-1-5-11:R"]);
+    let protected = f.file("protected.txt", "protected");
+    icacls(&protected, &["/inheritance:d"]);
+    icacls(&protected, &["/remove:g", "*S-1-5-32-545"]);
+    let child = f.file("tree/sub/child.txt", "child");
+    let inner_protected = f.file("tree/locked/inner.txt", "inner");
+    let locked = inner_protected.parent().unwrap().to_path_buf();
+    icacls(&locked, &["/inheritance:d"]);
+    icacls(&locked, &["/remove:g", "*S-1-5-32-545"]);
+    // A junction inside the recycled folder: its target must never be touched.
+    let outside = f.file("outside/kept.txt", "kept");
+    icacls(&outside, &["/grant", "*S-1-5-11:R"]);
+    let junction = f.dir.join("tree").join("link");
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(outside.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let tree = f.dir.join("tree");
+    let sub = child.parent().unwrap().to_path_buf();
+    let watched = [
+        &plain,
+        &explicit,
+        &protected,
+        &tree,
+        &sub,
+        &child,
+        &locked,
+        &inner_protected,
+        &junction,
+        &outside,
+        &outside.parent().unwrap().to_path_buf(),
+    ]
+    .map(|p| (p.clone(), dacl(p)));
+
+    let top = [
+        plain.clone(),
+        explicit.clone(),
+        protected.clone(),
+        tree.clone(),
+    ];
+    let r = f.bin.recycle(&items(&top), &CancelToken::new());
+    let ids: Vec<String> = r.outcomes.iter().map(id_of).collect();
+    for (id, orig) in ids.iter().zip(&top) {
+        f.bin.restore(id, orig, &no_check()).unwrap();
+    }
+    let wrong: Vec<String> = watched
+        .iter()
+        .filter(|(p, before)| dacl(p) != *before)
+        .map(|(p, before)| {
+            let rel = p.strip_prefix(&f.dir).unwrap().display();
+            format!("{rel}:\n  before {before}\n  after  {}", dacl(p))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
