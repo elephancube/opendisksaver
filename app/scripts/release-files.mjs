@@ -15,7 +15,7 @@ import { readVersion, zipName } from './build-portable.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const REPO = 'https://github.com/elephancube/opendisksaver';
 const PACKAGE_ID = 'Elephancube.OpenDiskSaver';
-const MANIFEST_VERSION = '1.10.0';
+const MANIFEST_VERSION = '1.28.0';
 
 export function setupName(version) {
   return `OpenDiskSaver_${version}_x64-setup.exe`;
