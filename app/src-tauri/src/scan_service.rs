@@ -664,7 +664,7 @@ mod tests {
         };
         assert_eq!(scan_id, id);
         assert_eq!(summary.method, ScanMethod::Walk);
-        assert!(!summary.elevated);
+        assert_eq!(summary.elevated, crate::platform::is_elevated());
         assert_eq!(summary.totals.files, 2);
         let r = svc.result(id).expect("result stored");
         assert_eq!(r.scan_id, id);

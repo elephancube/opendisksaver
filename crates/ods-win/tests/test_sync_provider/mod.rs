@@ -206,16 +206,31 @@ impl TestSyncRoot {
             PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
         };
         let wroot = wide(&s.root);
-        // SAFETY: all pointers are valid NUL-terminated strings / buffers for the call.
-        if let Err(e) = unsafe {
-            CfRegisterSyncRoot(
-                PCWSTR(wroot.as_ptr()),
-                &reg,
-                &policies,
-                CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
-                    | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
-            )
-        } {
+        let register = || {
+            // SAFETY: all pointers are valid NUL-terminated strings / buffers for the call.
+            unsafe {
+                CfRegisterSyncRoot(
+                    PCWSTR(wroot.as_ptr()),
+                    &reg,
+                    &policies,
+                    CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+                        | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
+                )
+            }
+        };
+        // The first use on a machine starts the filter on demand (CI runners); until it is
+        // ready, registering fails with ERROR_NOT_FOUND.
+        let mut result = register();
+        for _ in 0..20 {
+            match &result {
+                Err(e) if e.code().0 as u32 == 0x8007_0490 => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    result = register();
+                }
+                _ => break,
+            }
+        }
+        if let Err(e) = result {
             return Err(classify_setup_error("CfRegisterSyncRoot", &e));
         }
         s.registered = true;
