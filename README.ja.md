@@ -4,7 +4,7 @@
 
 OpenDiskSaverは、Windows向けのオープンソースのディスク容量ツールです。ドライブの容量を何が使っているかを見せ、当てずっぽうではなく根拠をもとに空き容量を増やせるようにします。すべての項目に判定と理由が付き、変更はどれもプレビューを経て履歴に記録され、Windowsの仕組みが許す範囲で取り消せます。
 
-> **状況:** 以下の機能は実装済みですが、リリースはまだ公開されていません。最初のリリースを準備中です。それまでは、自分でビルドして使えます（[ビルド](#ビルド)を参照）。
+> **状況:** 初期バージョン（0.x）を[Releases](https://github.com/elephancube/opendisksaver/releases)で公開しています。コード署名はまだありません（下の説明を参照）。
 
 ## できること
 
@@ -20,7 +20,7 @@ OpenDiskSaverは、Windows向けのオープンソースのディスク容量ツ
 
 ## ダウンロードとインストール
 
-このリポジトリの[GitHub Releases](https://github.com/elephancube/opendisksaver/releases)からのみダウンロードしてください（最初のリリースが公開された後）。
+このリポジトリの[GitHub Releases](https://github.com/elephancube/opendisksaver/releases)からのみダウンロードしてください。
 
 - **インストーラー版**（`OpenDiskSaver_<バージョン>_x64-setup.exe`）: 推奨です。すべてのユーザー向けに`Program Files`へインストールされ、インストール時に一度だけ管理者権限が必要です。
 - **ポータブル版**（`OpenDiskSaver_<バージョン>_x64-portable.zip`）: 展開して`opendisksaver.exe`を実行します。下のヘルパーに関する注意をご覧ください。

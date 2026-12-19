@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 OpenDiskSaver is an open-source disk space tool for Windows. It shows what is using your drive and helps you free space without guessing: every item gets a verdict with a reason, and every change is previewed, recorded, and undoable where Windows allows it.
 
-> **Status:** the features below are implemented, but no release has been published yet. The first release is being prepared. Until then you can build the app yourself (see [Building](#building)).
+> **Status:** early releases (0.x) are available on the [Releases](https://github.com/elephancube/opendisksaver/releases) page. They are not code-signed yet (see [Download and install](#download-and-install)).
 
 ## What it does
 
@@ -20,7 +20,7 @@ The interface is available in English and Japanese. See the [user guide](docs/us
 
 ## Download and install
 
-Download only from this repository's [GitHub Releases](https://github.com/elephancube/opendisksaver/releases) page, once the first release is there.
+Download only from this repository's [GitHub Releases](https://github.com/elephancube/opendisksaver/releases) page.
 
 - **Installer** (`OpenDiskSaver_<version>_x64-setup.exe`): recommended. It installs for all users under `Program Files` and needs administrator rights once.
 - **Portable** (`OpenDiskSaver_<version>_x64-portable.zip`): unzip and run `opendisksaver.exe`. See the helper note below.

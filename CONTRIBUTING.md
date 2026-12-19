@@ -1,6 +1,6 @@
 # Contributing to OpenDiskSaver
 
-Thank you for your interest. OpenDiskSaver is under active development and has no release yet, so the structure and tooling may still change. Please open an issue to discuss larger changes before starting work.
+Thank you for your interest. OpenDiskSaver is under active development, so the structure and tooling may still change. Please open an issue to discuss larger changes before starting work.
 
 ## Language
 

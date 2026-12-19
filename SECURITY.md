@@ -6,7 +6,7 @@ Please use GitHub private vulnerability reporting: open the repository's **Secur
 
 ## Supported versions
 
-No release has been published yet, so only the latest `main` branch is supported. Once releases exist, the latest release will be supported as well.
+Only the latest release and the latest `main` branch are supported.
 
 ## Scope
 
